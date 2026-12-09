@@ -112,13 +112,15 @@ export async function sendMessage({
 
 export async function transcribeAudio(audioBlob, language = "hinglish") {
   const formData = new FormData();
-  formData.append("audio", audioBlob, "voice-input.webm");
+  const ext = audioBlob?.type?.includes("wav") ? "wav" : "webm";
+  formData.append("audio", audioBlob, `voice-input.${ext}`);
   formData.append("language", language);
 
   const response = await http.post("/speech/transcribe/", formData, {
     headers: {
       "Content-Type": "multipart/form-data",
     },
+    timeout: 45000,
   });
 
   return {
@@ -168,11 +170,13 @@ export async function fetchVoiceProfileStatus() {
 
 export async function enrollVoiceSample(audioBlob, reset = false) {
   const formData = new FormData();
-  formData.append("audio", audioBlob, "voice-enroll.webm");
+  const ext = audioBlob?.type?.includes("wav") ? "wav" : "webm";
+  formData.append("audio", audioBlob, `voice-enroll.${ext}`);
   formData.append("reset", reset ? "true" : "false");
 
   const response = await http.post("/speech/voice/enroll/", formData, {
     headers: { "Content-Type": "multipart/form-data" },
+    timeout: 30000,
   });
   return response.data || {};
 }

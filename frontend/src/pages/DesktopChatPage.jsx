@@ -37,6 +37,7 @@ import {
 } from "@/services/chatService";
 import { fetchSecurityStatus, lockLaptopNow } from "@/services/securityService";
 import { useChatStore } from "@/store/chatStore";
+import { startWavStreamRecorder } from "@/utils/audioCapture";
 
 const CAPABILITY_CARDS = [
   {
@@ -82,17 +83,6 @@ function getSpeechRecognition() {
 function resolveSpeechLanguage(language) {
   if (language === "hinglish") return "en-IN";
   return language || "en-IN";
-}
-
-function getPreferredAudioMimeType() {
-  if (typeof window === "undefined" || typeof MediaRecorder === "undefined") return "";
-  const candidates = [
-    "audio/webm;codecs=opus",
-    "audio/webm",
-    "audio/mp4",
-    "audio/ogg;codecs=opus",
-  ];
-  return candidates.find((type) => MediaRecorder.isTypeSupported?.(type)) || "";
 }
 
 function describePendingAction(rawText) {
@@ -183,9 +173,7 @@ export default function DesktopChatPage() {
   const transcriptRef = useRef(null);
   const composerRef = useRef(null);
   const recognitionRef = useRef(null);
-  const mediaRecorderRef = useRef(null);
-  const mediaStreamRef = useRef(null);
-  const audioChunksRef = useRef([]);
+  const wavRecorderRef = useRef(null);
 
   const {
     sessions,
@@ -393,7 +381,7 @@ export default function DesktopChatPage() {
     setSttSupported(
       typeof navigator !== "undefined" &&
         Boolean(navigator.mediaDevices?.getUserMedia) &&
-        typeof MediaRecorder !== "undefined",
+        typeof (window.AudioContext || window.webkitAudioContext) !== "undefined",
     );
     if (!window.speechSynthesis) return undefined;
 
@@ -409,8 +397,8 @@ export default function DesktopChatPage() {
   useEffect(() => {
     return () => {
       recognitionRef.current?.stop?.();
-      mediaRecorderRef.current?.stop?.();
-      mediaStreamRef.current?.getTracks?.().forEach((track) => track.stop());
+      wavRecorderRef.current?.cancel?.();
+      wavRecorderRef.current = null;
       if (typeof window !== "undefined") {
         window.speechSynthesis?.cancel();
       }
@@ -590,95 +578,69 @@ export default function DesktopChatPage() {
 
   const startVoiceInput = async () => {
     if (transcribing) return;
-    if (mediaRecorderRef.current && listening) {
-      mediaRecorderRef.current.stop();
+
+    if (wavRecorderRef.current && listening) {
+      const activeRecorder = wavRecorderRef.current;
+      wavRecorderRef.current = null;
+      setListening(false);
+      setTranscribing(true);
+      setVoiceStatus("Transcribing");
+
+      const { blob, durationSec } = activeRecorder.stop();
+      if (!blob || durationSec < 0.25) {
+        setTranscribing(false);
+        setVoiceStatus("Recording too short");
+        return;
+      }
+
+      try {
+        const result = await transcribeAudio(blob, speechLanguage);
+        const transcriptText = (result.text || "").trim();
+        if (!transcriptText) {
+          setVoiceStatus("No speech detected");
+          return;
+        }
+        setCommandInput(transcriptText);
+        setVoiceStatus(`Transcribed ${result.language || "audio"}`);
+        if (autoSendVoice) {
+          setCommandInput("");
+          await sendPrompt(transcriptText);
+        }
+      } catch (err) {
+        setVoiceStatus(err?.message || "Backend STT failed");
+        startBrowserSpeechFallback();
+      } finally {
+        setTranscribing(false);
+      }
       return;
     }
-    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof (window.AudioContext || window.webkitAudioContext) === "undefined"
+    ) {
       startBrowserSpeechFallback();
       return;
     }
 
+    setListening(true);
+    setVoiceStatus("Starting mic...");
+
     try {
-      const constraints = selectedInputDeviceId
-        ? {
-            audio: {
-              deviceId: { exact: selectedInputDeviceId },
-              channelCount: 1,
-              noiseSuppression: true,
-              echoCancellation: true,
-            },
-          }
-        : {
-            audio: {
-              channelCount: 1,
-              noiseSuppression: true,
-              echoCancellation: true,
-            },
-          };
-
-      const stream = await navigator.mediaDevices.getUserMedia(constraints);
-      const mimeType = getPreferredAudioMimeType();
-      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
-      mediaStreamRef.current = stream;
-      mediaRecorderRef.current = recorder;
-      audioChunksRef.current = [];
-
-      recorder.ondataavailable = (event) => {
-        if (event.data && event.data.size > 0) {
-          audioChunksRef.current.push(event.data);
-        }
-      };
-
-      recorder.onerror = async () => {
-        setListening(false);
-        setVoiceStatus("Mic error");
-        stream.getTracks().forEach((track) => track.stop());
-        mediaRecorderRef.current = null;
-        mediaStreamRef.current = null;
-        await refreshAudioDevices();
-      };
-
-      recorder.onstop = async () => {
-        setListening(false);
-        setTranscribing(true);
-        setVoiceStatus("Transcribing");
-
-        const audioBlob = new Blob(audioChunksRef.current, {
-          type: mimeType || "audio/webm",
-        });
-
-        stream.getTracks().forEach((track) => track.stop());
-        mediaRecorderRef.current = null;
-        mediaStreamRef.current = null;
-
-        try {
-          const result = await transcribeAudio(audioBlob, speechLanguage);
-          const transcriptText = (result.text || "").trim();
-          if (!transcriptText) {
-            setVoiceStatus("No speech detected");
-            return;
-          }
-          setCommandInput(transcriptText);
-          setVoiceStatus(`Transcribed ${result.language || "audio"}`);
-          if (autoSendVoice) {
-            setCommandInput("");
-            await sendPrompt(transcriptText);
-          }
-        } catch {
-          setVoiceStatus("Backend STT failed");
-          startBrowserSpeechFallback();
-        } finally {
-          setTranscribing(false);
-          audioChunksRef.current = [];
-        }
-      };
-
-      recorder.start();
-      setListening(true);
-      setVoiceStatus("Recording");
+      // Allow always-on mic sentinel to release the mic stream cleanly first
+      await new Promise((resolve) => setTimeout(resolve, 240));
+      const controller = await startWavStreamRecorder({
+        deviceId: selectedInputDeviceId,
+        echoCancellation: true,
+      });
+      wavRecorderRef.current = controller;
+      setVoiceStatus("Listening — tap to stop");
     } catch {
+      setListening(false);
+      wavRecorderRef.current = null;
       setVoiceStatus("Mic unavailable");
+      await refreshAudioDevices();
       startBrowserSpeechFallback();
     }
   };

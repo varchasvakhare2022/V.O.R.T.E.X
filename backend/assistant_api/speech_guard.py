@@ -8,6 +8,7 @@ import re
 import threading
 import time
 from typing import Optional
+import wave
 
 import av
 import numpy as np
@@ -71,12 +72,48 @@ def _l2_norm(vec: np.ndarray) -> np.ndarray:
     return (arr / denom).astype(np.float32)
 
 
+def is_cuda_runtime_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("cublas", "cudnn", "cuda", "curand", "cufft"))
+
+
+def _decode_pcm_wav_16k(audio_bytes: bytes) -> Optional[tuple[np.ndarray, float]]:
+    if len(audio_bytes) < 44 or audio_bytes[:4] != b"RIFF" or audio_bytes[8:12] != b"WAVE":
+        return None
+    try:
+        with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
+            channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            rate = wf.getframerate()
+            frames = wf.getnframes()
+            if frames <= 0 or rate != 16000 or sampwidth not in (2, 4):
+                return None
+            raw = wf.readframes(frames)
+        if sampwidth == 2:
+            arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        else:
+            arr = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+        if channels > 1:
+            arr = arr.reshape(-1, channels).mean(axis=1).astype(np.float32)
+        return arr, float(arr.size) / 16000.0
+    except Exception:
+        return None
+
+
 def decode_audio_to_16k_mono(audio_bytes: bytes) -> tuple[np.ndarray, float]:
     """Decode compressed browser audio (webm/opus/wav/mp4) to 16kHz float32 mono."""
     if not audio_bytes:
         return np.empty(0, dtype=np.float32), 0.0
 
-    container = av.open(io.BytesIO(audio_bytes))
+    wav_fast = _decode_pcm_wav_16k(audio_bytes)
+    if wav_fast is not None:
+        return wav_fast
+
+    try:
+        container = av.open(io.BytesIO(audio_bytes))
+    except Exception:
+        return np.empty(0, dtype=np.float32), 0.0
+
     resampler = av.audio.resampler.AudioResampler(format="flt", layout="mono", rate=16000)
     chunks: list[np.ndarray] = []
 
@@ -91,6 +128,16 @@ def decode_audio_to_16k_mono(audio_bytes: bytes) -> tuple[np.ndarray, float]:
                 if arr.ndim > 1:
                     arr = arr.reshape(-1)
                 chunks.append(arr.astype(np.float32, copy=False))
+        tail = resampler.resample(None)
+        if tail:
+            tail_frames = tail if isinstance(tail, list) else [tail]
+            for out_frame in tail_frames:
+                arr = out_frame.to_ndarray()
+                if arr.ndim > 1:
+                    arr = arr.reshape(-1)
+                chunks.append(arr.astype(np.float32, copy=False))
+    except Exception:
+        pass
     finally:
         container.close()
 
@@ -100,6 +147,87 @@ def decode_audio_to_16k_mono(audio_bytes: bytes) -> tuple[np.ndarray, float]:
     audio = np.concatenate(chunks, axis=0)
     duration = float(audio.size) / 16000.0
     return audio, duration
+
+
+def analyze_speech_energy(audio_16k: np.ndarray) -> dict[str, float]:
+    """Measure frame-level active speech RMS/duration so silent pauses don't fail quiet laptop mics."""
+    if audio_16k is None or audio_16k.size == 0:
+        return {
+            "duration": 0.0,
+            "peak": 0.0,
+            "rms": 0.0,
+            "active_rms": 0.0,
+            "active_seconds": 0.0,
+            "noise_floor": 0.0,
+        }
+
+    arr = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
+    arr = arr - float(np.mean(arr))
+    duration = float(arr.size) / 16000.0
+    peak = float(np.max(np.abs(arr)))
+    rms = float(np.sqrt(np.mean(arr ** 2)))
+
+    frame_len = 320  # 20ms at 16kHz
+    usable = (arr.size // frame_len) * frame_len
+    if usable < frame_len:
+        return {
+            "duration": duration,
+            "peak": peak,
+            "rms": rms,
+            "active_rms": rms,
+            "active_seconds": duration if rms >= 0.0012 else 0.0,
+            "noise_floor": rms,
+        }
+
+    frames = arr[:usable].reshape(-1, frame_len)
+    frame_rms = np.sqrt(np.mean(frames ** 2, axis=1))
+    noise_floor = float(np.percentile(frame_rms, 15))
+    # Cap adaptive threshold relative to signal peak so continuous clean speech isn't penalized
+    active_thresh = max(0.0007, min(noise_floor * 2.5, peak * 0.22))
+    voiced_mask = frame_rms >= active_thresh
+    active_seconds = float(np.sum(voiced_mask)) * 0.02
+
+    top_k = max(1, int(np.ceil(frame_rms.size * 0.35)))
+    top_rms = float(np.sqrt(np.mean(np.sort(frame_rms)[-top_k:] ** 2)))
+    voiced_rms = float(np.sqrt(np.mean(frame_rms[voiced_mask] ** 2))) if np.any(voiced_mask) else top_rms
+    active_rms = max(voiced_rms, top_rms)
+
+    return {
+        "duration": duration,
+        "peak": peak,
+        "rms": rms,
+        "active_rms": active_rms,
+        "active_seconds": active_seconds,
+        "noise_floor": noise_floor,
+    }
+
+
+def normalize_quiet_speech(
+    audio_16k: np.ndarray,
+    *,
+    target_rms: float = 0.08,
+    max_gain: float = 18.0,
+) -> np.ndarray:
+    """Boost clean low-gain laptop mic speech gently before WebRTC VAD / Whisper / Resemblyzer."""
+    if audio_16k is None or audio_16k.size == 0:
+        return np.empty(0, dtype=np.float32)
+
+    arr = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
+    arr = arr - float(np.mean(arr))
+    metrics = analyze_speech_energy(arr)
+    if metrics["peak"] < 0.001 or metrics["active_rms"] < 0.0006:
+        return arr
+
+    if metrics["active_rms"] < target_rms:
+        gain = min(
+            max_gain,
+            target_rms / max(metrics["active_rms"], 1e-6),
+            0.92 / max(metrics["peak"], 1e-6),
+        )
+        if gain > 1.05:
+            arr = arr * gain
+
+    return np.clip(arr, -0.98, 0.98).astype(np.float32)
 
 
 @dataclass
@@ -315,9 +443,10 @@ class VoiceIdentityService:
         from resemblyzer import preprocess_wav
 
         encoder = self._ensure_encoder()
-        wav = preprocess_wav(audio_16k.astype(np.float32), source_sr=16000)
+        prepared = normalize_quiet_speech(audio_16k)
+        wav = preprocess_wav(prepared, source_sr=16000)
         if wav.size < 1600:
-            wav = audio_16k.astype(np.float32)
+            wav = prepared
         emb = encoder.embed_utterance(wav)
         return _l2_norm(emb)
 
@@ -338,9 +467,25 @@ class VoiceIdentityService:
         return score >= eff_thresh, score
 
     def enroll_sample(self, audio_16k: np.ndarray, *, reset: bool = False) -> tuple[bool, str, dict]:
-        rms = float(np.sqrt(np.mean(audio_16k ** 2))) if audio_16k.size else 0.0
-        if audio_16k.size < 16000 * 0.9 or rms < 0.006:
-            return False, "Speak clearly for at least 1.5 seconds closer to the mic.", self.get_status()
+        metrics = analyze_speech_energy(audio_16k)
+        if metrics["duration"] < 0.70:
+            return (
+                False,
+                f"Recording was too short ({metrics['duration']:.1f}s). Speak clearly for 2-3 seconds.",
+                self.get_status(),
+            )
+        if metrics["peak"] < 0.0018 or metrics["active_rms"] < 0.0008:
+            return (
+                False,
+                f"No clear voice detected (mic level {metrics['active_rms']:.4f}). Check your selected microphone in Device Diagnostics and speak normally.",
+                self.get_status(),
+            )
+        if metrics["active_seconds"] < 0.35:
+            return (
+                False,
+                f"Captured mostly silence ({metrics['active_seconds']:.1f}s speech). Speak a full phrase while recording.",
+                self.get_status(),
+            )
 
         emb = self.embed_audio(audio_16k)
         with self._lock:
@@ -348,7 +493,11 @@ class VoiceIdentityService:
                 self._staging.clear()
             self._staging.append(emb)
             count = len(self._staging)
-        return True, f"Voice sample #{count} captured.", self.get_status()
+        return (
+            True,
+            f"Voice sample #{count} captured ({metrics['active_seconds']:.1f}s clear speech).",
+            self.get_status(),
+        )
 
     def complete_enrollment(self, *, mode: str = "replace") -> tuple[bool, str, dict]:
         with self._lock:
@@ -394,18 +543,30 @@ class AlwaysOnSpeechService:
         self._followup_until: float = 0.0
         self.voice_id = VoiceIdentityService(data_dir=Path(settings.REPO_ROOT) / "data")
 
-    def _get_wake_model(self):
-        if self._model is None:
+    def _get_wake_model(self, *, force_cpu: bool = False):
+        if force_cpu or self._model is None:
             with self._model_lock:
-                if self._model is None:
+                if force_cpu or self._model is None:
                     from faster_whisper import WhisperModel
 
                     model_name = getattr(settings, "VORTEX_WAKE_STT_MODEL", "tiny")
-                    self._model = WhisperModel(
-                        model_name,
-                        device=settings.VORTEX_STT_DEVICE,
-                        compute_type=settings.VORTEX_STT_COMPUTE_TYPE,
-                    )
+                    device = "cpu" if force_cpu else settings.VORTEX_STT_DEVICE
+                    compute_type = "int8" if force_cpu else settings.VORTEX_STT_COMPUTE_TYPE
+                    try:
+                        self._model = WhisperModel(
+                            model_name,
+                            device=device,
+                            compute_type=compute_type,
+                        )
+                    except Exception as exc:
+                        if not force_cpu and device != "cpu" and is_cuda_runtime_error(exc):
+                            self._model = WhisperModel(
+                                model_name,
+                                device="cpu",
+                                compute_type="int8",
+                            )
+                        else:
+                            raise
         return self._model
 
     def is_followup_active(self) -> bool:
@@ -428,9 +589,14 @@ class AlwaysOnSpeechService:
         camera_presence: str = "owner",
     ) -> dict:
         audio_16k, duration = decode_audio_to_16k_mono(audio_bytes)
-        rms = float(np.sqrt(np.mean(audio_16k ** 2))) if audio_16k.size else 0.0
+        metrics = analyze_speech_energy(audio_16k)
 
-        if duration < 0.35 or rms < 0.004:
+        if (
+            duration < 0.35
+            or metrics["peak"] < 0.0018
+            or metrics["active_rms"] < 0.0008
+            or metrics["active_seconds"] < 0.16
+        ):
             return {
                 "accepted": False,
                 "action": "ignored",
@@ -455,23 +621,34 @@ class AlwaysOnSpeechService:
                 "followup_active": False,
             }
 
-        model = self._get_wake_model()
+        norm_audio = normalize_quiet_speech(audio_16k)
         lang = None if language_hint in {"hinglish", "mixed", "auto"} else ("hi" if "hi" in language_hint.lower() else "en")
-        segments, _info = model.transcribe(
-            audio_16k,
-            task="transcribe",
-            language=lang,
-            beam_size=2,
-            vad_filter=True,
-            condition_on_previous_text=False,
-            initial_prompt=(
+        transcribe_kwargs = {
+            "task": "transcribe",
+            "language": lang,
+            "beam_size": 2,
+            "vad_filter": True,
+            "condition_on_previous_text": False,
+            "initial_prompt": (
                 "Vortex, Hey Vortex, Ok Vortex, open Chrome, lock laptop, increase volume, "
                 "check battery, search the web, kya time hua hai, remember that."
             ),
-        )
+        }
+
+        try:
+            model = self._get_wake_model()
+            segments, _info = model.transcribe(norm_audio, **transcribe_kwargs)
+            segments_list = list(segments)
+        except Exception as exc:
+            if is_cuda_runtime_error(exc):
+                model = self._get_wake_model(force_cpu=True)
+                segments, _info = model.transcribe(norm_audio, **transcribe_kwargs)
+                segments_list = list(segments)
+            else:
+                raise
 
         kept_texts: list[str] = []
-        for seg in segments:
+        for seg in segments_list:
             if getattr(seg, "no_speech_prob", 0.0) > 0.72:
                 continue
             if getattr(seg, "avg_logprob", 0.0) < -1.35:
@@ -509,7 +686,7 @@ class AlwaysOnSpeechService:
             }
 
         # Verify speaker voiceprint if enrolled and enabled
-        speaker_ok, speaker_score = self.voice_id.verify_speaker(audio_16k, duration)
+        speaker_ok, speaker_score = self.voice_id.verify_speaker(norm_audio, duration)
         if not speaker_ok:
             return {
                 "accepted": False,

@@ -6,12 +6,15 @@ const path = require("node:path");
 
 const isDev = Boolean(process.env.VITE_DEV_SERVER_URL);
 const API_ORIGIN = "http://127.0.0.1:8000";
+const OLLAMA_ORIGIN = "http://127.0.0.1:11434";
 const REQUIRED_API_VERSION = 3;
 
 let mainWindow = null;
 let tray = null;
 let backendProcess = null;
 let backendStartedByElectron = false;
+let ollamaProcess = null;
+let ollamaStartedByElectron = false;
 let isQuitting = false;
 let isLocked = true;
 let latestSecurityStatus = null;
@@ -150,6 +153,79 @@ function stopOwnedBackend() {
     // Ignore teardown failures
   }
   backendProcess = null;
+}
+
+function getOllamaPath() {
+  if (process.platform === "win32") {
+    const localCandidate = path.join(
+      process.env.LOCALAPPDATA || "",
+      "Programs",
+      "Ollama",
+      "ollama.exe",
+    );
+    if (fs.existsSync(localCandidate)) {
+      return localCandidate;
+    }
+  }
+  return "ollama";
+}
+
+async function ensureOllamaRunning() {
+  try {
+    await httpGetJson(`${OLLAMA_ORIGIN}/api/tags`, 1000);
+    return true;
+  } catch {
+    // Not running yet; try launching local Ollama quietly.
+  }
+
+  try {
+    if (!ollamaProcess || ollamaProcess.killed) {
+      ollamaProcess = spawn(getOllamaPath(), ["serve"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+      ollamaStartedByElectron = true;
+      ollamaProcess.on("error", () => {
+        ollamaProcess = null;
+        ollamaStartedByElectron = false;
+      });
+      ollamaProcess.on("exit", () => {
+        ollamaProcess = null;
+      });
+    }
+  } catch {
+    return false;
+  }
+
+  const deadline = Date.now() + 4000;
+  while (Date.now() < deadline) {
+    try {
+      await httpGetJson(`${OLLAMA_ORIGIN}/api/tags`, 800);
+      return true;
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    }
+  }
+  return false;
+}
+
+function stopOwnedOllama() {
+  if (!ollamaStartedByElectron || !ollamaProcess) {
+    return;
+  }
+  try {
+    if (process.platform === "win32" && ollamaProcess.pid) {
+      spawn("taskkill", ["/PID", String(ollamaProcess.pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+    } else {
+      ollamaProcess.kill("SIGTERM");
+    }
+  } catch {
+    // Ignore teardown failures
+  }
+  ollamaProcess = null;
 }
 
 function getStartupSettings() {
@@ -577,6 +653,7 @@ app.whenReady().then(async () => {
     return true;
   });
 
+  void ensureOllamaRunning();
   await ensureBackendRunning();
 
   try {
@@ -609,6 +686,7 @@ app.on("before-quit", () => {
   if (blurRefocusTimer) clearTimeout(blurRefocusTimer);
   syncCoverWindows(false);
   stopOwnedBackend();
+  stopOwnedOllama();
 });
 
 app.on("window-all-closed", () => {

@@ -1,73 +1,12 @@
 import { useEffect, useRef } from "react";
 import { sendPassiveListenAudio } from "@/services/chatService";
-
-function downsampleTo16k(buffer, inputSampleRate) {
-  if (inputSampleRate === 16000) return buffer;
-  const ratio = inputSampleRate / 16000;
-  const newLength = Math.max(1, Math.round(buffer.length / ratio));
-  const result = new Float32Array(newLength);
-  let offsetResult = 0;
-  let offsetBuffer = 0;
-  while (offsetResult < result.length) {
-    const nextOffsetBuffer = Math.min(buffer.length, Math.round((offsetResult + 1) * ratio));
-    let accum = 0;
-    let count = 0;
-    for (let i = offsetBuffer; i < nextOffsetBuffer; i += 1) {
-      accum += buffer[i];
-      count += 1;
-    }
-    result[offsetResult] = count > 0 ? accum / count : 0;
-    offsetResult += 1;
-    offsetBuffer = nextOffsetBuffer;
-  }
-  return result;
-}
-
-function encodeWav16k(samples) {
-  const numSamples = samples.length;
-  const buffer = new ArrayBuffer(44 + numSamples * 2);
-  const view = new DataView(buffer);
-
-  const writeString = (offset, str) => {
-    for (let i = 0; i < str.length; i += 1) {
-      view.setUint8(offset + i, str.charCodeAt(i));
-    }
-  };
-
-  writeString(0, "RIFF");
-  view.setUint32(4, 36 + numSamples * 2, true);
-  writeString(8, "WAVE");
-  writeString(12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, 16000, true);
-  view.setUint32(28, 16000 * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  writeString(36, "data");
-  view.setUint32(40, numSamples * 2, true);
-
-  let offset = 44;
-  for (let i = 0; i < numSamples; i += 1) {
-    const clamped = Math.max(-1, Math.min(1, samples[i]));
-    view.setInt16(offset, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
-    offset += 2;
-  }
-  return new Blob([view], { type: "audio/wav" });
-}
-
-function concatFloat32(chunks) {
-  let total = 0;
-  for (const c of chunks) total += c.length;
-  const out = new Float32Array(total);
-  let pos = 0;
-  for (const c of chunks) {
-    out.set(c, pos);
-    pos += c.length;
-  }
-  return out;
-}
+import {
+  computeRms,
+  concatFloat32,
+  downsampleTo16k,
+  encodeWav16k,
+  getMicStreamWithFallback,
+} from "@/utils/audioCapture";
 
 export function useAlwaysOnMic({
   enabled,
@@ -109,7 +48,7 @@ export function useAlwaysOnMic({
     let speechSamples = 0;
     let voiceStreak = 0;
     let lastVoiceAt = 0;
-    let noiseFloor = 0.008;
+    let noiseFloor = 0.0022;
 
     const resetSegment = () => {
       isRecordingSpeech = false;
@@ -180,26 +119,7 @@ export function useAlwaysOnMic({
 
     const start = async () => {
       try {
-        const constraints = deviceId
-          ? {
-              audio: {
-                deviceId: { exact: deviceId },
-                channelCount: 1,
-                noiseSuppression: true,
-                echoCancellation: true,
-                autoGainControl: true,
-              },
-            }
-          : {
-              audio: {
-                channelCount: 1,
-                noiseSuppression: true,
-                echoCancellation: true,
-                autoGainControl: true,
-              },
-            };
-
-        stream = await navigator.mediaDevices.getUserMedia(constraints);
+        stream = await getMicStreamWithFallback(deviceId, { echoCancellation: true });
         if (cancelled) {
           stream.getTracks().forEach((t) => t.stop());
           return;
@@ -207,6 +127,13 @@ export function useAlwaysOnMic({
 
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         audioCtx = new AudioCtx();
+        if (audioCtx.state === "suspended") {
+          try {
+            await audioCtx.resume();
+          } catch {
+            // Ignore resume failures
+          }
+        }
         sourceNode = audioCtx.createMediaStreamSource(stream);
         processorNode = audioCtx.createScriptProcessor(4096, 1, 1);
         const silentGain = audioCtx.createGain();
@@ -230,17 +157,15 @@ export function useAlwaysOnMic({
 
           const raw = event.inputBuffer.getChannelData(0);
           const pcm16k = downsampleTo16k(raw, audioCtx.sampleRate);
+          const copy = new Float32Array(pcm16k.length);
+          copy.set(pcm16k);
 
-          let sumSq = 0;
-          for (let i = 0; i < pcm16k.length; i += 1) {
-            sumSq += pcm16k[i] * pcm16k[i];
-          }
-          const rms = Math.sqrt(sumSq / Math.max(1, pcm16k.length));
-          const speechThresh = Math.max(0.015, noiseFloor * 2.6);
+          const rms = computeRms(copy);
+          const speechThresh = Math.max(0.0045, noiseFloor * 2.8);
 
           if (!isRecordingSpeech) {
-            preRollChunks.push(pcm16k);
-            preRollSamples += pcm16k.length;
+            preRollChunks.push(copy);
+            preRollSamples += copy.length;
             while (preRollSamples > MAX_PREROLL_SAMPLES && preRollChunks.length > 1) {
               const removed = preRollChunks.shift();
               preRollSamples -= removed.length;
@@ -257,14 +182,14 @@ export function useAlwaysOnMic({
               }
             } else {
               voiceStreak = 0;
-              noiseFloor = Math.min(0.03, Math.max(0.004, noiseFloor * 0.96 + rms * 0.04));
+              noiseFloor = Math.min(0.025, Math.max(0.0007, noiseFloor * 0.96 + rms * 0.04));
             }
             return;
           }
 
-          speechChunks.push(pcm16k);
-          speechSamples += pcm16k.length;
-          if (rms > speechThresh * 0.85) {
+          speechChunks.push(copy);
+          speechSamples += copy.length;
+          if (rms > speechThresh * 0.8) {
             lastVoiceAt = now;
           }
 

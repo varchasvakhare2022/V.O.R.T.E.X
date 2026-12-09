@@ -7,6 +7,7 @@ import {
   resetVoiceProfile,
   updateVoiceGuardSettings,
 } from "@/services/chatService";
+import { startWavStreamRecorder } from "@/utils/audioCapture";
 
 export default function VoiceSettingsPanel({
   open,
@@ -42,10 +43,12 @@ export default function VoiceSettingsPanel({
 }) {
   const [voiceProfile, setVoiceProfile] = useState(null);
   const [recordingSample, setRecordingSample] = useState(false);
+  const [sampleLevel, setSampleLevel] = useState(0);
   const [voiceMsg, setVoiceMsg] = useState("");
   const [voiceErr, setVoiceErr] = useState("");
   const [voiceThreshold, setVoiceThreshold] = useState(0.62);
-  const recorderRef = useRef(null);
+  const wavRecorderRef = useRef(null);
+  const sampleTimerRef = useRef(null);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -66,54 +69,68 @@ export default function VoiceSettingsPanel({
     window.addEventListener("keydown", handleKeyDown);
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
-      if (recorderRef.current?.state === "recording") {
-        recorderRef.current.stop();
+      if (sampleTimerRef.current) {
+        clearTimeout(sampleTimerRef.current);
+        sampleTimerRef.current = null;
       }
+      wavRecorderRef.current?.cancel?.();
+      wavRecorderRef.current = null;
+      setRecordingSample(false);
+      setSampleLevel(0);
+      setVoiceEnrollBusy?.(false);
     };
-  }, [open, onClose]);
+  }, [open, onClose, setVoiceEnrollBusy]);
 
   const recordVoiceEnrollSample = async () => {
     if (recordingSample || !navigator.mediaDevices?.getUserMedia) return;
     setVoiceErr("");
-    setVoiceMsg("Speak clearly for 3 seconds: 'Hey Vortex, open Chrome and check my system'...");
+    setVoiceMsg("Preparing microphone...");
+    setSampleLevel(0);
     setRecordingSample(true);
     setVoiceEnrollBusy?.(true);
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia(
-        selectedInputDeviceId
-          ? { audio: { deviceId: { exact: selectedInputDeviceId }, channelCount: 1, noiseSuppression: true } }
-          : { audio: { channelCount: 1, noiseSuppression: true } },
-      );
-      const recorder = new MediaRecorder(stream);
-      recorderRef.current = recorder;
-      const chunks = [];
-      recorder.ondataavailable = (e) => {
-        if (e.data && e.data.size > 0) chunks.push(e.data);
-      };
-      recorder.onstop = async () => {
-        stream.getTracks().forEach((t) => t.stop());
-        const blob = new Blob(chunks, { type: "audio/webm" });
+      // Allow always-on mic hook to release active stream cleanly first
+      await new Promise((resolve) => setTimeout(resolve, 280));
+      const controller = await startWavStreamRecorder({
+        deviceId: selectedInputDeviceId,
+        echoCancellation: false,
+        onLevel: (rms) => {
+          setSampleLevel(Math.min(100, Math.round(rms * 1800)));
+        },
+      });
+      wavRecorderRef.current = controller;
+      setVoiceMsg("Listening now (3s): Speak 'Hey Vortex, open Chrome and check my system'...");
+
+      sampleTimerRef.current = setTimeout(async () => {
+        sampleTimerRef.current = null;
+        const active = wavRecorderRef.current;
+        wavRecorderRef.current = null;
+        if (!active) return;
+
         try {
+          const { blob } = active.stop();
+          setVoiceMsg("Saving voiceprint sample...");
           const isFirst = (voiceProfile?.staging_count || 0) === 0;
           const res = await enrollVoiceSample(blob, isFirst);
           setVoiceProfile(res.voice);
+          setVoiceErr("");
           setVoiceMsg(res.detail || "Sample recorded.");
         } catch (err) {
+          setVoiceMsg("");
           setVoiceErr(err.message || "Failed to enroll voice sample.");
         } finally {
           setRecordingSample(false);
+          setSampleLevel(0);
           setVoiceEnrollBusy?.(false);
         }
-      };
-      recorder.start();
-      setTimeout(() => {
-        if (recorder.state === "recording") recorder.stop();
-      }, 3000);
-    } catch {
+      }, 3200);
+    } catch (err) {
+      setVoiceMsg("");
       setRecordingSample(false);
+      setSampleLevel(0);
       setVoiceEnrollBusy?.(false);
-      setVoiceErr("Could not access microphone for enrollment.");
+      setVoiceErr(err?.message || "Could not access microphone for enrollment.");
     }
   };
 
@@ -409,6 +426,21 @@ export default function VoiceSettingsPanel({
                     : "No voiceprint"}
                 </span>
               </div>
+
+              {recordingSample ? (
+                <div className="mb-3 rounded-xl border border-cyan-400/25 bg-slate-950/60 px-3.5 py-2.5">
+                  <div className="mb-1.5 flex items-center justify-between text-[11px] text-cyan-200">
+                    <span>Live Mic Input</span>
+                    <span>{sampleLevel}%</span>
+                  </div>
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-cyan-400 to-emerald-400 transition-all duration-100"
+                      style={{ width: `${Math.max(4, sampleLevel)}%` }}
+                    />
+                  </div>
+                </div>
+              ) : null}
 
               {voiceMsg ? (
                 <div className="mb-3 rounded-xl border border-emerald-400/25 bg-emerald-400/10 px-3.5 py-2 text-xs text-emerald-100">

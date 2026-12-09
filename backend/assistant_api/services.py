@@ -172,7 +172,7 @@ class BaseLLMProvider:
 class OllamaProvider(BaseLLMProvider):
     name = "ollama"
 
-    def __init__(self, *, base_url: str, model: str, timeout: int = 45):
+    def __init__(self, *, base_url: str, model: str, timeout: int = 90):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout = timeout
@@ -185,8 +185,10 @@ class OllamaProvider(BaseLLMProvider):
                 "system": system_prompt,
                 "prompt": prompt,
                 "stream": False,
+                "keep_alive": "15m",
                 "options": {
                     "temperature": 0.2,
+                    "num_ctx": 2048,
                 },
             },
             timeout=self.timeout,

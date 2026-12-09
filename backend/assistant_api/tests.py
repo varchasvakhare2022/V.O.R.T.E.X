@@ -10,11 +10,19 @@ from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
 from assistant_api.security import SecurityGuardianService
-from assistant_api.speech_guard import VoiceIdentityService, parse_directed_utterance
+from assistant_api.speech import SpeechTranscriptionService
+from assistant_api.speech_guard import (
+    AlwaysOnSpeechService,
+    VoiceIdentityService,
+    analyze_speech_energy,
+    decode_audio_to_16k_mono,
+    parse_directed_utterance,
+)
 from assistant_api.tools.code_repo_reader import CodeRepoReaderTool
 from assistant_api.tools.document_reader import DocumentReaderTool
 from assistant_api.tools.registry import ToolRegistry
 from assistant_api.tools.system_health import SystemHealthTool
+from assistant_api.tools.wikipedia import WikipediaTool
 from vortex.core.face_engine import (
     DetectedFace,
     FaceRecognitionEngine,
@@ -275,5 +283,101 @@ class SpeechGuardTests(TestCase):
                 ok2, score2 = svc.verify_speaker(np.ones(16000, dtype=np.float32), 1.0)
                 self.assertFalse(ok2)
                 self.assertLess(score2, 0.0)
+
+    def test_quiet_mic_enrollment_and_silence_rejection(self) -> None:
+        import io
+        import wave
+
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = VoiceIdentityService(data_dir=Path(tmp))
+
+            # Build 2.4s quiet laptop-mic clip with 0.5s lead/tail silence (active rms ~0.0021)
+            t = np.linspace(0, 2.4, 38400, endpoint=False, dtype=np.float32)
+            tone = (
+                0.55 * np.sin(2 * np.pi * 160 * t)
+                + 0.30 * np.sin(2 * np.pi * 320 * t)
+                + 0.15 * np.sin(2 * np.pi * 480 * t)
+            )
+            env = np.ones_like(t)
+            env[:8000] = 0.01
+            env[-8000:] = 0.01
+            quiet_speech = (tone * env * 0.003).astype(np.float32)
+
+            metrics = analyze_speech_energy(quiet_speech)
+            self.assertGreater(metrics["active_rms"], 0.0012)
+            self.assertGreater(metrics["active_seconds"], 1.0)
+
+            steady_quiet = (tone * 0.004).astype(np.float32)
+            steady_metrics = analyze_speech_energy(steady_quiet)
+            self.assertGreater(steady_metrics["active_seconds"], 1.8)
+
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes((quiet_speech * 32767.0).astype(np.int16).tobytes())
+            decoded, dur = decode_audio_to_16k_mono(buf.getvalue())
+            self.assertAlmostEqual(dur, 2.4, places=2)
+
+            ok, detail, status = svc.enroll_sample(decoded, reset=True)
+            self.assertTrue(ok, detail)
+            self.assertEqual(status["staging_count"], 1)
+
+            # Pure ambient silence (~0.00002 rms) must be rejected cleanly
+            silence = np.full(32000, 0.00002, dtype=np.float32)
+            ok_sil, msg_sil, _ = svc.enroll_sample(silence, reset=False)
+            self.assertFalse(ok_sil)
+            self.assertIn("No clear voice detected", msg_sil)
+
+    def test_whisper_cuda_runtime_falls_back_to_cpu_and_wiki_sanitizes(self) -> None:
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        import io
+        import wave
+
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            t = np.linspace(0, 1.2, 19200, endpoint=False, dtype=np.float32)
+            wf.writeframes((np.sin(2 * np.pi * 220 * t) * 0.1 * 32767).astype(np.int16).tobytes())
+
+        class FakeCudaFailModel:
+            def transcribe(self, *args, **kwargs):
+                raise RuntimeError("Library cublas64_12.dll is not found or cannot be loaded")
+
+        class FakeSeg:
+            text = "Hey Vortex open Chrome"
+            no_speech_prob = 0.05
+            avg_logprob = -0.2
+
+        class FakeInfo:
+            language = "en"
+            duration = 1.2
+
+        class FakeCpuModel:
+            def transcribe(self, *args, **kwargs):
+                return [FakeSeg()], FakeInfo()
+
+        stt = SpeechTranscriptionService()
+        stt._model = FakeCudaFailModel()
+        with patch("faster_whisper.WhisperModel", return_value=FakeCpuModel()) as mk:
+            res = stt.transcribe(SimpleUploadedFile("test.wav", buf.getvalue(), content_type="audio/wav"))
+            self.assertEqual(res.text, "Hey Vortex open Chrome")
+            mk.assert_called_once()
+
+        always_on = AlwaysOnSpeechService()
+        always_on._model = FakeCudaFailModel()
+        with patch("faster_whisper.WhisperModel", return_value=FakeCpuModel()), patch.object(
+            always_on.voice_id, "verify_speaker", return_value=(True, 0.91)
+        ):
+            out = always_on.process_passive_audio(audio_bytes=buf.getvalue(), require_wake_word=True)
+            self.assertTrue(out["accepted"])
+            self.assertEqual(out["command"], "open Chrome")
+
+        wiki = WikipediaTool()
+        self.assertEqual(wiki._clean_search_query("reply in one short sentence: what is the capital of France?"), "capital of France")
+
 
 

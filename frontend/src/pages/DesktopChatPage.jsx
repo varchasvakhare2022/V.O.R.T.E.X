@@ -199,6 +199,10 @@ export default function DesktopChatPage() {
   const lastSecurityEventIdRef = useRef(0);
   const ttsCooldownUntilRef = useRef(0);
   const ttsSafetyTimerRef = useRef(null);
+  const speechStartTimerRef = useRef(null);
+  const speechSeqRef = useRef(0);
+  const closeVoiceSettings = useCallback(() => setSettingsOpen(false), []);
+  const closeSecuritySettings = useCallback(() => setSecurityPanelOpen(false), []);
   const transcriptRef = useRef(null);
   const composerRef = useRef(null);
   const recognitionRef = useRef(null);
@@ -434,6 +438,8 @@ export default function DesktopChatPage() {
       recognitionRef.current?.stop?.();
       wavRecorderRef.current?.cancel?.();
       wavRecorderRef.current = null;
+      if (ttsSafetyTimerRef.current) clearTimeout(ttsSafetyTimerRef.current);
+      if (speechStartTimerRef.current) clearTimeout(speechStartTimerRef.current);
       if (typeof window !== "undefined") {
         window.speechSynthesis?.cancel();
       }
@@ -443,6 +449,17 @@ export default function DesktopChatPage() {
   const speakText = useCallback(
     (text, { interrupt = true } = {}) => {
       if (!speechSupported || !text || typeof window === "undefined" || !window.speechSynthesis) return;
+      const synth = window.speechSynthesis;
+      const seq = (speechSeqRef.current += 1);
+      if (speechStartTimerRef.current) {
+        clearTimeout(speechStartTimerRef.current);
+        speechStartTimerRef.current = null;
+      }
+      if (ttsSafetyTimerRef.current) {
+        clearTimeout(ttsSafetyTimerRef.current);
+        ttsSafetyTimerRef.current = null;
+      }
+
       const utterance = new SpeechSynthesisUtterance(text);
       const preferredVoice =
         voices.find((voice) => voice.voiceURI === selectedVoiceURI) ||
@@ -457,36 +474,66 @@ export default function DesktopChatPage() {
       }
       utterance.rate = speechRate;
       utterance.pitch = speechPitch;
-      utterance.onstart = () => {
-        ttsCooldownUntilRef.current = Date.now() + 15000;
-        setIsSpeaking(true);
-        setVoiceStatus("Speaking");
-        if (ttsSafetyTimerRef.current) clearTimeout(ttsSafetyTimerRef.current);
-        ttsSafetyTimerRef.current = setTimeout(() => {
-          if (!window.speechSynthesis?.speaking) {
-            setIsSpeaking(false);
-            setVoiceStatus("Voice ready");
-          }
-        }, Math.min(22000, Math.max(2500, text.length * 95)));
-      };
-      utterance.onend = () => {
-        if (ttsSafetyTimerRef.current) clearTimeout(ttsSafetyTimerRef.current);
-        ttsCooldownUntilRef.current = Date.now() + 750;
+
+      const finishSpeechState = (statusLabel) => {
+        if (ttsSafetyTimerRef.current) {
+          clearTimeout(ttsSafetyTimerRef.current);
+          ttsSafetyTimerRef.current = null;
+        }
+        ttsCooldownUntilRef.current = Date.now() + 450;
         setIsSpeaking(false);
-        setVoiceStatus("Voice ready");
-      };
-      utterance.onerror = () => {
-        if (ttsSafetyTimerRef.current) clearTimeout(ttsSafetyTimerRef.current);
-        ttsCooldownUntilRef.current = Date.now() + 500;
-        setIsSpeaking(false);
-        setVoiceStatus("Voice unavailable");
+        setVoiceStatus(statusLabel);
       };
 
-      ttsCooldownUntilRef.current = Date.now() + 15000;
-      if (interrupt) {
-        window.speechSynthesis.cancel();
+      const maxExpectedMs = Math.min(10000, Math.max(2000, text.length * 80));
+      utterance.onstart = () => {
+        if (seq !== speechSeqRef.current) return;
+        ttsCooldownUntilRef.current = Date.now() + maxExpectedMs;
+        setIsSpeaking(true);
+        setVoiceStatus("Speaking");
+        ttsSafetyTimerRef.current = setTimeout(() => {
+          if (!synth.speaking) {
+            finishSpeechState("Voice ready");
+          } else {
+            ttsCooldownUntilRef.current = Date.now() + 450;
+            setIsSpeaking(false);
+          }
+        }, maxExpectedMs);
+      };
+      utterance.onend = () => {
+        if (seq !== speechSeqRef.current) return;
+        finishSpeechState("Voice ready");
+      };
+      utterance.onerror = () => {
+        if (seq !== speechSeqRef.current) return;
+        finishSpeechState("Voice ready");
+      };
+
+      const doSpeak = () => {
+        if (seq !== speechSeqRef.current) return;
+        if (synth.paused) {
+          try {
+            synth.resume();
+          } catch {
+            // Ignore resume failures
+          }
+        }
+        ttsCooldownUntilRef.current = Date.now() + 1800;
+        synth.speak(utterance);
+        // Guard against Windows SAPI5 occasionally dropping utterance callbacks cleanly
+        ttsSafetyTimerRef.current = setTimeout(() => {
+          if (!synth.speaking && seq === speechSeqRef.current) {
+            finishSpeechState("Voice ready");
+          }
+        }, 2400);
+      };
+
+      if (interrupt && (synth.speaking || synth.pending)) {
+        synth.cancel();
+        speechStartTimerRef.current = setTimeout(doSpeak, 45);
+      } else {
+        doSpeak();
       }
-      window.speechSynthesis.speak(utterance);
     },
     [speechSupported, voices, selectedVoiceURI, speechLanguage, speechRate, speechPitch],
   );
@@ -507,7 +554,8 @@ export default function DesktopChatPage() {
   );
 
   useAlwaysOnMic({
-    enabled: alwaysOnMic && !isSecurityLocked && !listening && !transcribing && !voiceEnrollBusy && !isSending,
+    enabled: alwaysOnMic && !isSecurityLocked && !listening && !transcribing && !voiceEnrollBusy,
+    paused: isSending,
     deviceId: selectedInputDeviceId,
     language: speechLanguage,
     requireWakeWord,
@@ -632,43 +680,52 @@ export default function DesktopChatPage() {
     recognition.start();
   };
 
+  const finishManualRecording = useCallback(async () => {
+    const activeRecorder = wavRecorderRef.current;
+    if (!activeRecorder) return;
+    wavRecorderRef.current = null;
+    setListening(false);
+    setAudioLevel(0);
+    setTranscribing(true);
+    setVoiceStatus("Transcribing");
+
+    const { blob, durationSec } = activeRecorder.stop();
+    if (!blob || durationSec < 0.25) {
+      setTranscribing(false);
+      setVoiceStatus("Recording too short");
+      return;
+    }
+
+    try {
+      const result = await transcribeAudio(blob, speechLanguage);
+      const transcriptText = (result.text || "").trim();
+      if (!transcriptText) {
+        setVoiceStatus("No clear speech detected");
+        return;
+      }
+      setCommandInput(transcriptText);
+      setVoiceStatus(`Transcribed (${result.language || "audio"})`);
+      if (autoSendVoice) {
+        setCommandInput("");
+        await sendPrompt(transcriptText);
+      } else {
+        composerRef.current?.focus();
+      }
+    } catch (err) {
+      setVoiceStatus(err?.message || "Transcription failed");
+      if (!window.vortexDesktop) {
+        startBrowserSpeechFallback();
+      }
+    } finally {
+      setTranscribing(false);
+    }
+  }, [speechLanguage, autoSendVoice, sendPrompt]);
+
   const startVoiceInput = async () => {
     if (transcribing) return;
 
     if (wavRecorderRef.current && listening) {
-      const activeRecorder = wavRecorderRef.current;
-      wavRecorderRef.current = null;
-      setListening(false);
-      setAudioLevel(0);
-      setTranscribing(true);
-      setVoiceStatus("Transcribing");
-
-      const { blob, durationSec } = activeRecorder.stop();
-      if (!blob || durationSec < 0.25) {
-        setTranscribing(false);
-        setVoiceStatus("Recording too short");
-        return;
-      }
-
-      try {
-        const result = await transcribeAudio(blob, speechLanguage);
-        const transcriptText = (result.text || "").trim();
-        if (!transcriptText) {
-          setVoiceStatus("No speech detected");
-          return;
-        }
-        setCommandInput(transcriptText);
-        setVoiceStatus(`Transcribed ${result.language || "audio"}`);
-        if (autoSendVoice) {
-          setCommandInput("");
-          await sendPrompt(transcriptText);
-        }
-      } catch (err) {
-        setVoiceStatus(err?.message || "Backend STT failed");
-        startBrowserSpeechFallback();
-      } finally {
-        setTranscribing(false);
-      }
+      await finishManualRecording();
       return;
     }
 
@@ -677,7 +734,11 @@ export default function DesktopChatPage() {
       !navigator.mediaDevices?.getUserMedia ||
       typeof (window.AudioContext || window.webkitAudioContext) === "undefined"
     ) {
-      startBrowserSpeechFallback();
+      if (!window.vortexDesktop) {
+        startBrowserSpeechFallback();
+      } else {
+        setVoiceStatus("Microphone API unavailable");
+      }
       return;
     }
 
@@ -686,21 +747,39 @@ export default function DesktopChatPage() {
 
     try {
       // Allow always-on mic sentinel to release the mic stream cleanly first
-      await new Promise((resolve) => setTimeout(resolve, 240));
+      await new Promise((resolve) => setTimeout(resolve, 260));
+      let heardSpeech = false;
+      let speechFrames = 0;
+      let lastSpeechAt = Date.now();
+      const startedAt = Date.now();
+
       const controller = await startWavStreamRecorder({
         deviceId: selectedInputDeviceId,
         echoCancellation: true,
-        onLevel: (rms) => setAudioLevel(Math.min(1, rms / 0.03)),
+        onLevel: (rms) => {
+          setAudioLevel(Math.min(1, rms / 0.025));
+          const now = Date.now();
+          if (rms >= 0.0022) {
+            speechFrames += 1;
+            if (speechFrames >= 2) {
+              heardSpeech = true;
+            }
+            lastSpeechAt = now;
+          } else if (heardSpeech && now - lastSpeechAt >= 1500 && wavRecorderRef.current === controller) {
+            finishManualRecording();
+          } else if (now - startedAt >= 18000 && wavRecorderRef.current === controller) {
+            finishManualRecording();
+          }
+        },
       });
       wavRecorderRef.current = controller;
-      setVoiceStatus("Listening — tap to stop");
-    } catch {
+      setVoiceStatus("Listening — speak now or tap Stop");
+    } catch (err) {
       setListening(false);
       setAudioLevel(0);
       wavRecorderRef.current = null;
-      setVoiceStatus("Mic unavailable");
+      setVoiceStatus(err?.message ? `Mic unavailable: ${err.message}` : "Mic unavailable");
       await refreshAudioDevices();
-      startBrowserSpeechFallback();
     }
   };
 
@@ -768,7 +847,7 @@ export default function DesktopChatPage() {
 
       <VoiceSettingsPanel
         open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
+        onClose={closeVoiceSettings}
         speechSupported={speechSupported}
         sttSupported={sttSupported}
         voiceEnabled={voiceEnabled}
@@ -801,7 +880,7 @@ export default function DesktopChatPage() {
 
       <SecuritySettingsPanel
         open={securityPanelOpen}
-        onClose={() => setSecurityPanelOpen(false)}
+        onClose={closeSecuritySettings}
         security={security}
         onSecurityUpdated={(next) => {
           setSecurity(next);

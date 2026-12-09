@@ -10,6 +10,7 @@ import {
 
 export function useAlwaysOnMic({
   enabled,
+  paused = false,
   deviceId,
   language = "hinglish",
   requireWakeWord = true,
@@ -27,6 +28,8 @@ export function useAlwaysOnMic({
   languageRef.current = language;
   const requireWakeRef = useRef(requireWakeWord);
   requireWakeRef.current = requireWakeWord;
+  const pausedRef = useRef(paused);
+  pausedRef.current = paused;
 
   useEffect(() => {
     if (!enabled || typeof window === "undefined" || !navigator.mediaDevices?.getUserMedia) {
@@ -42,7 +45,7 @@ export function useAlwaysOnMic({
 
     const preRollChunks = [];
     let preRollSamples = 0;
-    const MAX_PREROLL_SAMPLES = 16000 * 0.55;
+    const MAX_PREROLL_SAMPLES = 16000 * 0.65;
 
     let isRecordingSpeech = false;
     let speechChunks = [];
@@ -84,9 +87,10 @@ export function useAlwaysOnMic({
         } else {
           const reason = result.reason || "ignored";
           if (reason === "speaker_mismatch") {
+            const legacyHint = result.profile_source === "legacy_voiceprint" ? " · Re-enroll in Voice Lab" : "";
             callbacksRef.current.onStatus?.({
               state: "filtered",
-              label: `Ignored non-owner voice (${Math.round((result.speaker_score || 0) * 100)}%)`,
+              label: `Ignored non-owner voice (${Math.round((result.speaker_score || 0) * 100)}%)${legacyHint}`,
               followupActive: result.followup_active,
             });
           } else if (reason === "casual_mention") {
@@ -143,11 +147,17 @@ export function useAlwaysOnMic({
         callbacksRef.current.onStatus?.({ state: "standby", label: "Sentinel listening ('Vortex')" });
 
         let lastUiLevelAt = 0;
+        let keepaliveTimer = setInterval(() => {
+          if (!cancelled && audioCtx && audioCtx.state === "suspended") {
+            audioCtx.resume().catch(() => {});
+          }
+        }, 2000);
 
         processorNode.onaudioprocess = (event) => {
           if (cancelled) return;
           const now = Date.now();
           const isTtsActive =
+            pausedRef.current ||
             Boolean(window.speechSynthesis?.speaking) ||
             now < (ttsCooldownUntilRef?.current || 0);
 
@@ -170,7 +180,7 @@ export function useAlwaysOnMic({
           if (now - lastUiLevelAt >= 55) {
             lastUiLevelAt = now;
             // Normalized reactive audio level [0..1] for living core and equalizer bars
-            const normLevel = Math.min(1, Math.max(0, (rms - noiseFloor * 0.7) / 0.028));
+            const normLevel = Math.min(1, Math.max(0, (rms - noiseFloor * 0.7) / 0.025));
             callbacksRef.current.onAudioLevel?.(normLevel);
           }
 
@@ -183,7 +193,7 @@ export function useAlwaysOnMic({
             }
 
             if (rms > speechThresh) {
-              voiceStreak += 1;
+              voiceStreak += rms > speechThresh * 1.45 ? 2 : 1;
               if (voiceStreak >= 2 && !processingInFlight) {
                 isRecordingSpeech = true;
                 speechChunks = [...preRollChunks];
@@ -205,7 +215,7 @@ export function useAlwaysOnMic({
           }
 
           const silenceElapsed = now - lastVoiceAt;
-          if (silenceElapsed >= 780 || speechSamples >= 16000 * 7.5) {
+          if (silenceElapsed >= 720 || speechSamples >= 16000 * 7.5) {
             const payload = speechChunks;
             resetSegment();
             flushSegment(payload);
@@ -215,15 +225,27 @@ export function useAlwaysOnMic({
         sourceNode.connect(processorNode);
         processorNode.connect(silentGain);
         silentGain.connect(audioCtx.destination);
-      } catch {
-        callbacksRef.current.onStatus?.({ state: "error", label: "Always-on mic unavailable" });
+
+        return () => {
+          clearInterval(keepaliveTimer);
+        };
+      } catch (err) {
+        callbacksRef.current.onStatus?.({
+          state: "error",
+          label: err?.message ? `Mic unavailable: ${err.message}` : "Always-on mic unavailable",
+        });
       }
+      return undefined;
     };
 
-    start();
+    let cleanupKeepalive = null;
+    start().then((fn) => {
+      cleanupKeepalive = fn;
+    });
 
     return () => {
       cancelled = true;
+      cleanupKeepalive?.();
       callbacksRef.current.onAudioLevel?.(0);
       try {
         processorNode?.disconnect();

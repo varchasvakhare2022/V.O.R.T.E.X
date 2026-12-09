@@ -316,10 +316,19 @@ class SpeechGuardTests(TestCase):
         self.assertEqual(r4.action, "command")
         self.assertEqual(r4.command, "check battery and RAM")
 
-        # Solo wake -> activates follow-up window
+        # Solo wake -> activates follow-up window (including Whisper duplicate wake echo)
         r5 = parse_directed_utterance("Hey Vortex")
         self.assertTrue(r5.accepted)
         self.assertEqual(r5.action, "wake_only")
+
+        r5b = parse_directed_utterance("Hey Vortex, Hey Vortex,")
+        self.assertTrue(r5b.accepted)
+        self.assertEqual(r5b.action, "wake_only")
+
+        r5c = parse_directed_utterance("Hey Vortex, Vortex, open Chrome")
+        self.assertTrue(r5c.accepted)
+        self.assertEqual(r5c.action, "command")
+        self.assertEqual(r5c.command, "open Chrome")
 
         # Follow-up window accepts direct command, rejects filler, supports sleep
         r6 = parse_directed_utterance("open calculator", in_followup_window=True)

@@ -49,6 +49,10 @@ export default function VoiceSettingsPanel({
   const [voiceThreshold, setVoiceThreshold] = useState(0.62);
   const wavRecorderRef = useRef(null);
   const sampleTimerRef = useRef(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const setVoiceEnrollBusyRef = useRef(setVoiceEnrollBusy);
+  setVoiceEnrollBusyRef.current = setVoiceEnrollBusy;
 
   useEffect(() => {
     if (!open) return undefined;
@@ -62,7 +66,7 @@ export default function VoiceSettingsPanel({
 
     const handleKeyDown = (event) => {
       if (event.key === "Escape") {
-        onClose();
+        onCloseRef.current?.();
       }
     };
 
@@ -77,9 +81,9 @@ export default function VoiceSettingsPanel({
       wavRecorderRef.current = null;
       setRecordingSample(false);
       setSampleLevel(0);
-      setVoiceEnrollBusy?.(false);
+      setVoiceEnrollBusyRef.current?.(false);
     };
-  }, [open, onClose, setVoiceEnrollBusy]);
+  }, [open]);
 
   const recordVoiceEnrollSample = async () => {
     if (recordingSample || !navigator.mediaDevices?.getUserMedia) return;

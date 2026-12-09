@@ -24,6 +24,11 @@ WAKE_ALIASES = (
     "vortix",
     "vortech",
     "vortek",
+    "vorteks",
+    "vortes",
+    "bortex",
+    "warteks",
+    "forteks",
 )
 PREFIX_GREETINGS = r"(?:hey|ok|okay|hi|hello|listen|yo|sun|suno|oye|acha|achha|bhai)"
 WAKE_GROUP = "(?:" + "|".join(WAKE_ALIASES) + ")"
@@ -267,6 +272,12 @@ def parse_directed_utterance(transcript: str, *, in_followup_window: bool = Fals
     prefix_match = PREFIX_WAKE_RE.match(cleaned)
     if prefix_match:
         cmd = prefix_match.group("cmd").strip(" ,.:;!?-")
+        # Whisper tiny can occasionally echo "Hey Vortex, Hey Vortex" on short wake clips; strip repeated wake prefixes
+        while cmd:
+            nested = PREFIX_WAKE_RE.match(cmd)
+            if not nested:
+                break
+            cmd = nested.group("cmd").strip(" ,.:;!?-")
         if not cmd:
             return DirectedParseResult(
                 accepted=True,
@@ -451,7 +462,7 @@ class VoiceIdentityService:
         return _l2_norm(emb)
 
     def verify_speaker(self, audio_16k: np.ndarray, duration_sec: float) -> tuple[bool, float]:
-        gallery, _ = self.load_gallery()
+        gallery, source = self.load_gallery()
         if gallery.shape[0] == 0 or not self.guard_enabled:
             return True, 1.0
 
@@ -462,8 +473,13 @@ class VoiceIdentityService:
         centroid_sim = float(np.dot(mean_emb, probe))
         score = 0.7 * best + 0.3 * centroid_sim if gallery.shape[0] > 1 else best
 
-        # Short utterances (<0.85s) have slightly higher GE2E variance; allow small margin
-        eff_thresh = max(0.50, self.threshold - 0.06) if duration_sec < 0.85 else self.threshold
+        if source == "legacy_voiceprint":
+            # Legacy single-vector voiceprints have wider variance across mics until re-enrolled in Voice Lab
+            eff_thresh = max(0.46, self.threshold - 0.14)
+        elif duration_sec < 1.05:
+            eff_thresh = max(0.50, self.threshold - 0.06)
+        else:
+            eff_thresh = self.threshold
         return score >= eff_thresh, score
 
     def enroll_sample(self, audio_16k: np.ndarray, *, reset: bool = False) -> tuple[bool, str, dict]:
@@ -630,8 +646,8 @@ class AlwaysOnSpeechService:
             "vad_filter": True,
             "condition_on_previous_text": False,
             "initial_prompt": (
-                "Vortex, Hey Vortex, Ok Vortex, open Chrome, lock laptop, increase volume, "
-                "check battery, search the web, kya time hua hai, remember that."
+                "Hey Vortex. Open Chrome, lock laptop, increase volume, check battery, "
+                "search the web, kya time hua hai, remember that."
             ),
         }
 
@@ -696,6 +712,7 @@ class AlwaysOnSpeechService:
                 "command": "",
                 "speaker_ok": False,
                 "speaker_score": round(speaker_score, 3),
+                "profile_source": self.voice_id.get_status().get("profile_source", "none"),
                 "followup_active": self.is_followup_active(),
             }
 

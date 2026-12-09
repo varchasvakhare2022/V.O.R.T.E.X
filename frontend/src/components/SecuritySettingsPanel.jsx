@@ -86,7 +86,7 @@ export default function SecuritySettingsPanel({
     return () => window.removeEventListener("keydown", onKeyDown);
     // Sync initial form state only when opening panel so live polling never resets user edits
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 

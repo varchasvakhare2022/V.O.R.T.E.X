@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { motion } from "framer-motion";
 import { Check, Copy, Cpu, ExternalLink, RotateCcw, Sparkles, Volume2, Wrench } from "lucide-react";
 import { formatRelativeTime } from "@/lib/utils";
 
@@ -23,7 +24,7 @@ function renderFormattedText(content) {
   });
 }
 
-export default function AssistantMessageCard({ message, onRetry, onSpeak }) {
+export default function AssistantMessageCard({ message, onRetry, onSpeak, isLatest = false }) {
   const isUser = message.role === "user";
   const [copied, setCopied] = useState(false);
 
@@ -56,15 +57,30 @@ export default function AssistantMessageCard({ message, onRetry, onSpeak }) {
   };
 
   return (
-    <article className={`group flex w-full ${isUser ? "justify-end" : "justify-start"}`}>
-      <div className={`max-w-[82%] ${isUser ? "items-end" : "items-start"} flex flex-col`}>
+    <motion.article
+      initial={{ opacity: 0, y: 12, scale: 0.985 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      transition={{ duration: 0.24, ease: "easeOut" }}
+      className={`group flex w-full ${isUser ? "justify-end" : "justify-start"}`}
+    >
+      <div className={`flex max-w-[84%] flex-col ${isUser ? "items-end" : "items-start"}`}>
         <div
-          className={`rounded-2xl px-5 py-3.5 shadow-[0_14px_40px_rgba(2,6,23,0.35)] ${
+          className={`relative rounded-2xl px-5 py-3.5 transition-shadow duration-300 ${
             isUser
-              ? "border border-cyan-300/25 bg-[linear-gradient(135deg,rgba(14,116,144,0.48),rgba(37,99,235,0.36))] text-slate-50"
-              : "border border-white/10 bg-[linear-gradient(180deg,rgba(12,18,38,0.92),rgba(8,13,28,0.92))] text-slate-100"
+              ? "border border-cyan-300/30 bg-[linear-gradient(135deg,rgba(14,116,144,0.52),rgba(37,99,235,0.40))] text-slate-50 shadow-[0_14px_40px_rgba(6,182,212,0.16)]"
+              : `border ${
+                  isLatest ? "border-cyan-400/28 shadow-[0_16px_48px_rgba(34,211,238,0.12)]" : "border-white/10 shadow-[0_14px_40px_rgba(2,6,23,0.35)]"
+                } bg-[linear-gradient(180deg,rgba(13,20,42,0.94),rgba(7,12,26,0.95))] text-slate-100`
           }`}
         >
+          {!isUser ? (
+            <span
+              className={`absolute bottom-3 left-0 top-3 w-[2.5px] rounded-full ${
+                isLatest ? "bg-gradient-to-b from-cyan-300 via-sky-400 to-violet-400" : "bg-cyan-500/35"
+              }`}
+            />
+          ) : null}
+
           <div className="whitespace-pre-wrap text-[14.5px] leading-7">
             {renderFormattedText(message.content)}
           </div>
@@ -150,7 +166,7 @@ export default function AssistantMessageCard({ message, onRetry, onSpeak }) {
               <button
                 type="button"
                 onClick={onRetry}
-                className="inline-flex items-center gap-1 rounded-md border border-rose-400/30 bg-rose-500/15 px-2 py-0.5 text-[11px] text-rose-200"
+                className="inline-flex items-center gap-1 rounded-md border border-rose-400/30 bg-rose-500/10 px-2 py-0.5 text-[11px] text-rose-200 hover:bg-rose-500/20"
               >
                 <RotateCcw className="h-3 w-3" />
                 Retry
@@ -159,6 +175,6 @@ export default function AssistantMessageCard({ message, onRetry, onSpeak }) {
           </div>
         </div>
       </div>
-    </article>
+    </motion.article>
   );
 }

@@ -43,12 +43,15 @@ export default function WorkspaceSidebar({
     return (
       <div
         key={session.id}
-        className={`group flex items-center gap-2 rounded-xl border px-3 py-2 transition ${
+        className={`group relative flex items-center gap-2 rounded-xl border px-3 py-2 transition-all duration-200 ${
           active
-            ? "border-cyan-400/40 bg-cyan-400/[0.1] text-white"
-            : "border-white/5 bg-white/[0.02] text-slate-300 hover:border-white/15 hover:bg-white/[0.05]"
+            ? "border-cyan-400/45 bg-cyan-400/[0.12] text-white shadow-[0_6px_22px_rgba(34,211,238,0.12)]"
+            : "border-white/5 bg-white/[0.02] text-slate-300 hover:translate-x-0.5 hover:border-white/15 hover:bg-white/[0.05]"
         }`}
       >
+        {active ? (
+          <span className="absolute bottom-2 left-0 top-2 w-[3px] rounded-full bg-cyan-300 shadow-[0_0_10px_#22d3ee]" />
+        ) : null}
         <button
           type="button"
           onClick={() => onSelectSession(session.id)}

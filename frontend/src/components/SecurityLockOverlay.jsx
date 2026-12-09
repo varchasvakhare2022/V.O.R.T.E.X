@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { AlertTriangle, Eye, KeyRound, Lock, ShieldAlert, ShieldCheck } from "lucide-react";
 import CameraFeed from "@/components/CameraFeed";
-import VortexSpiralLogo from "@/components/VortexSpiralLogo";
+import VortexCoreCanvas from "@/components/VortexCoreCanvas";
 import {
   performInitialSetupBypass,
   unlockWithBackupPin,
@@ -75,17 +75,23 @@ export default function SecurityLockOverlay({
 
   const scorePct = Math.min(100, Math.max(0, Math.round((security?.score || 0) * 100)));
   const thresholdPct = Math.round((security?.config?.unlock_threshold || 0.45) * 100);
+  const lockCoreState =
+    security?.presence_status === "unknown" || security?.presence_status === "obstructed"
+      ? "warning"
+      : security?.presence_status === "owner"
+        ? "listening"
+        : "locked";
 
   return (
     <div className="fixed inset-0 z-[2000] flex items-center justify-center bg-[#030712] p-6 text-slate-100 select-none">
-      <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_top_left,rgba(0,217,255,0.12),transparent_38%),radial-gradient(circle_at_bottom_right,rgba(163,102,255,0.12),transparent_40%)]" />
+      <div className="vortex-aurora pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_top_left,rgba(0,217,255,0.16),transparent_38%),radial-gradient(circle_at_bottom_right,rgba(163,102,255,0.14),transparent_40%)]" />
 
       <div className="relative z-10 grid w-full max-w-5xl gap-6 rounded-3xl border border-cyan-400/25 bg-[linear-gradient(160deg,rgba(10,16,38,0.96),rgba(5,9,22,0.98))] p-8 shadow-[0_32px_120px_rgba(0,0,0,0.7)] lg:grid-cols-[1.15fr_0.85fr]">
         {/* Left: Live Webcam Feed & Biometric Scanner */}
         <section className="flex flex-col gap-4">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-3">
-              <VortexSpiralLogo size={38} animated glow={false} />
+              <VortexCoreCanvas state={lockCoreState} size={52} />
               <div>
                 <div className="font-['Orbitron'] text-lg font-bold tracking-[0.2em] text-cyan-300">
                   VORTEX BIOMETRIC LOCK
@@ -97,6 +103,7 @@ export default function SecurityLockOverlay({
             </div>
 
             <span className="inline-flex items-center gap-2 rounded-full border border-rose-400/35 bg-rose-500/10 px-3 py-1.5 text-xs uppercase tracking-[0.12em] text-rose-200">
+              <span className="h-2 w-2 animate-pulse rounded-full bg-rose-400" />
               <Lock className="h-3.5 w-3.5" />
               Locked
             </span>
@@ -115,6 +122,7 @@ export default function SecurityLockOverlay({
               }
               emptySubtitle="Waiting for laptop webcam feed... Ensure no other app is locking the camera."
             />
+            <div className="vortex-scan-sweep pointer-events-none absolute inset-x-0 top-0 h-14 bg-gradient-to-b from-cyan-400/0 via-cyan-400/20 to-cyan-400/0" />
 
             <div className="absolute bottom-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-slate-950/80 px-4 py-2.5 text-xs backdrop-blur-md">
               <span className="inline-flex items-center gap-2 text-cyan-200">

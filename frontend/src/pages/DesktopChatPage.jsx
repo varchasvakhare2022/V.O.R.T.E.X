@@ -8,6 +8,7 @@ import {
   Mic,
   MicOff,
   Minus,
+  MousePointerClick,
   PanelLeft,
   Power,
   Radio,
@@ -21,11 +22,14 @@ import {
 import AssistantMessageCard from "@/components/AssistantMessageCard";
 import InlineNotice from "@/components/InlineNotice";
 import LiveTelemetryRail from "@/components/LiveTelemetryRail";
+import LiveWaveformBars from "@/components/LiveWaveformBars";
 import SecurityLockOverlay from "@/components/SecurityLockOverlay";
 import SecuritySettingsPanel from "@/components/SecuritySettingsPanel";
 import VoiceSettingsPanel from "@/components/VoiceSettingsPanel";
+import VortexCoreCanvas from "@/components/VortexCoreCanvas";
 import VortexSpiralLogo from "@/components/VortexSpiralLogo";
 import WorkspaceSidebar from "@/components/WorkspaceSidebar";
+import { vortexCues } from "@/utils/vortexAudio";
 import { useAutoScroll } from "@/hooks/useAutoScroll";
 import { useAlwaysOnMic } from "@/hooks/useAlwaysOnMic";
 import {
@@ -41,39 +45,46 @@ import { startWavStreamRecorder } from "@/utils/audioCapture";
 
 const CAPABILITY_CARDS = [
   {
+    icon: MousePointerClick,
+    title: "Open, Close, Click & Type",
+    desc: "Control Windows natively — open/close any app, click buttons on screen, type text, scroll, and trigger hotkeys.",
+    prompt: "List open windows",
+  },
+  {
     icon: Terminal,
-    title: "App & Windows Control",
-    desc: "Launch apps, adjust volume or brightness, inspect active windows, or take screenshots.",
+    title: "System & Window Mastery",
+    desc: "Adjust volume, brightness, or media, focus or snap windows, lock laptop, or inspect live hardware vitals.",
     prompt: "Check battery & RAM",
   },
   {
     icon: Globe,
     title: "Live Web & Research",
-    desc: "Real-time search, Wikipedia synthesis, deep URL reading, and live market quotes.",
+    desc: "Real-time search, YouTube/Google browsing, Wikipedia synthesis, deep URL reading, and live market quotes.",
     prompt: "What is the price of Tesla stock today?",
-  },
-  {
-    icon: Cpu,
-    title: "Code & Local Files",
-    desc: "Inspect project files, read documentation, debug code, and explain architectures.",
-    prompt: "Inspect project context",
   },
   {
     icon: Sparkles,
     title: "Memory & Bilingual Voice",
     desc: "Remember personal notes semantically and talk naturally in English, Hindi, or Hinglish.",
-    prompt: "Show my notes",
+    prompt: "Inspect project context",
   },
 ];
 
 const QUICK_CHIPS = [
   { label: "Check Battery & RAM", prompt: "Check battery and RAM", runNow: true },
-  { label: "What's on screen?", prompt: "What is on my screen?", runNow: true },
+  { label: "List Windows", prompt: "List open windows", runNow: true },
+  { label: "Open Settings", prompt: "Open settings", runNow: true },
+  { label: "Scroll Down", prompt: "Scroll down", runNow: true },
   { label: "Open Chrome", prompt: "Open Chrome", runNow: true },
-  { label: "Inspect Repo", prompt: "Inspect project context", runNow: true },
-  { label: "Search Web", prompt: "Search the web for ", runNow: false },
   { label: "Remember Note", prompt: "Remember that ", runNow: false },
 ];
+
+function getTimeGreeting() {
+  const hour = new Date().getHours();
+  if (hour < 12) return "Good morning";
+  if (hour < 17) return "Good afternoon";
+  return "Good evening";
+}
 
 function getSpeechRecognition() {
   if (typeof window === "undefined") return null;
@@ -167,6 +178,8 @@ export default function DesktopChatPage() {
   const [requireWakeWord, setRequireWakeWord] = useState(true);
   const [voiceEnrollBusy, setVoiceEnrollBusy] = useState(false);
   const [sentinelStatus, setSentinelStatus] = useState({ state: "standby", label: "Sentinel ready" });
+  const [audioLevel, setAudioLevel] = useState(0);
+  const [isSpeaking, setIsSpeaking] = useState(false);
   const [listening, setListening] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [speechSupported, setSpeechSupported] = useState(false);
@@ -185,6 +198,7 @@ export default function DesktopChatPage() {
   const lastSpokenMessageIdRef = useRef(null);
   const lastSecurityEventIdRef = useRef(0);
   const ttsCooldownUntilRef = useRef(0);
+  const ttsSafetyTimerRef = useRef(null);
   const transcriptRef = useRef(null);
   const composerRef = useRef(null);
   const recognitionRef = useRef(null);
@@ -327,6 +341,7 @@ export default function DesktopChatPage() {
           prevLockedRef.current = lockedNow;
           window.vortexDesktop?.syncLockState?.(lockedNow);
           if (!lockedNow) {
+            if (voiceEnabled) vortexCues.unlock();
             hydrateSessions();
             refreshNotes();
             refreshTelemetry();
@@ -444,14 +459,26 @@ export default function DesktopChatPage() {
       utterance.pitch = speechPitch;
       utterance.onstart = () => {
         ttsCooldownUntilRef.current = Date.now() + 15000;
+        setIsSpeaking(true);
         setVoiceStatus("Speaking");
+        if (ttsSafetyTimerRef.current) clearTimeout(ttsSafetyTimerRef.current);
+        ttsSafetyTimerRef.current = setTimeout(() => {
+          if (!window.speechSynthesis?.speaking) {
+            setIsSpeaking(false);
+            setVoiceStatus("Voice ready");
+          }
+        }, Math.min(22000, Math.max(2500, text.length * 95)));
       };
       utterance.onend = () => {
+        if (ttsSafetyTimerRef.current) clearTimeout(ttsSafetyTimerRef.current);
         ttsCooldownUntilRef.current = Date.now() + 750;
+        setIsSpeaking(false);
         setVoiceStatus("Voice ready");
       };
       utterance.onerror = () => {
+        if (ttsSafetyTimerRef.current) clearTimeout(ttsSafetyTimerRef.current);
         ttsCooldownUntilRef.current = Date.now() + 500;
+        setIsSpeaking(false);
         setVoiceStatus("Voice unavailable");
       };
 
@@ -468,6 +495,7 @@ export default function DesktopChatPage() {
     async (textToSend) => {
       const trimmed = String(textToSend || "").trim();
       if (!trimmed || isSending) return;
+      if (voiceEnabled) vortexCues.action();
       const preAnnouncement = describePendingAction(trimmed);
       if (preAnnouncement && voiceEnabled) {
         speakText(preAnnouncement, { interrupt: true });
@@ -485,18 +513,21 @@ export default function DesktopChatPage() {
     requireWakeWord,
     ttsCooldownUntilRef,
     onStatus: setSentinelStatus,
+    onAudioLevel: setAudioLevel,
     onWakeOnly: (res) => {
       setSentinelStatus({
         state: "followup",
         label: `Listening window (${Math.ceil(res.followup_seconds_remaining || 12)}s)`,
       });
       if (voiceEnabled) {
+        vortexCues.wake();
         speakText("Yes, listening.", { interrupt: true });
       }
     },
     onSleep: () => {
       setSentinelStatus({ state: "standby", label: "Sentinel standby ('Vortex')" });
       if (voiceEnabled) {
+        vortexCues.standby();
         speakText("Okay, standing by.", { interrupt: true });
       }
     },
@@ -513,10 +544,14 @@ export default function DesktopChatPage() {
     if (!voiceEnabled || !security?.event?.id) return;
     if (security.event.id <= lastSecurityEventIdRef.current) return;
     lastSecurityEventIdRef.current = security.event.id;
+    const kind = security.event.kind || "";
+    if (kind.includes("warning") || kind.includes("locked") || kind.includes("intruder")) {
+      vortexCues.alert();
+    }
     if (security.event.speech) {
       speakText(security.event.speech, { interrupt: true });
     }
-  }, [voiceEnabled, security?.event?.id, security?.event?.speech, speakText]);
+  }, [voiceEnabled, security?.event?.id, security?.event?.kind, security?.event?.speech, speakText]);
 
   useEffect(() => {
     if (isSecurityLocked) return;
@@ -542,6 +577,7 @@ export default function DesktopChatPage() {
       const next = !current;
       if (!next && typeof window !== "undefined") {
         window.speechSynthesis?.cancel();
+        setIsSpeaking(false);
         setVoiceStatus("Voice muted");
       } else if (next) {
         setVoiceStatus("Voice ready");
@@ -603,6 +639,7 @@ export default function DesktopChatPage() {
       const activeRecorder = wavRecorderRef.current;
       wavRecorderRef.current = null;
       setListening(false);
+      setAudioLevel(0);
       setTranscribing(true);
       setVoiceStatus("Transcribing");
 
@@ -653,11 +690,13 @@ export default function DesktopChatPage() {
       const controller = await startWavStreamRecorder({
         deviceId: selectedInputDeviceId,
         echoCancellation: true,
+        onLevel: (rms) => setAudioLevel(Math.min(1, rms / 0.03)),
       });
       wavRecorderRef.current = controller;
       setVoiceStatus("Listening — tap to stop");
     } catch {
       setListening(false);
+      setAudioLevel(0);
       wavRecorderRef.current = null;
       setVoiceStatus("Mic unavailable");
       await refreshAudioDevices();
@@ -684,9 +723,48 @@ export default function DesktopChatPage() {
     security?.seconds_until_lock !== undefined &&
     security.seconds_until_lock < Math.max(2, (security.config.absence_lock_seconds || 8) - 1.5);
 
+  const coreState = useMemo(() => {
+    if (isSecurityLocked) return "locked";
+    if (absenceWarning || security?.presence_status === "unknown" || security?.presence_status === "obstructed") {
+      return "warning";
+    }
+    if (showThinking || transcribing) return "thinking";
+    if (isSpeaking) return "speaking";
+    if (listening || sentinelStatus.state === "hearing" || sentinelStatus.state === "followup") {
+      return "listening";
+    }
+    return "standby";
+  }, [
+    isSecurityLocked,
+    absenceWarning,
+    security?.presence_status,
+    showThinking,
+    transcribing,
+    isSpeaking,
+    listening,
+    sentinelStatus.state,
+  ]);
+
+  const livePresenceHeadline = useMemo(() => {
+    if (absenceWarning) {
+      return `Owner stepped away · Auto-locking in ${Math.ceil(security?.seconds_until_lock || 0)}s`;
+    }
+    if (coreState === "thinking") return "Processing command and driving desktop pipeline...";
+    if (coreState === "speaking") return "Speaking response live...";
+    if (coreState === "listening") return "Listening attentively to your voice...";
+    if (security?.presence_status === "owner") {
+      return alwaysOnMic
+        ? `Eyes on you (${Math.round((security?.score || 0) * 100)}%) · Mic Sentinel listening for 'Vortex'`
+        : `Face verified (${Math.round((security?.score || 0) * 100)}%) · Ready for commands`;
+    }
+    return alwaysOnMic
+      ? "Standing by · Say 'Hey Vortex' anytime to command"
+      : "Core online · Ready for your next task";
+  }, [absenceWarning, security?.seconds_until_lock, security?.presence_status, security?.score, coreState, alwaysOnMic]);
+
   return (
-    <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-[#030712] text-slate-100">
-      <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_top_left,rgba(34,211,238,0.11),transparent_36%),radial-gradient(circle_at_bottom_right,rgba(139,92,246,0.10),transparent_40%)]" />
+    <div className="vortex-grid relative flex h-screen w-screen flex-col overflow-hidden bg-[#030712] text-slate-100">
+      <div className="vortex-aurora pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_top_left,rgba(34,211,238,0.14),transparent_38%),radial-gradient(circle_at_bottom_right,rgba(139,92,246,0.13),transparent_42%),radial-gradient(circle_at_center,rgba(14,165,233,0.06),transparent_55%)]" />
 
       <VoiceSettingsPanel
         open={settingsOpen}
@@ -907,6 +985,31 @@ export default function DesktopChatPage() {
 
         {/* Center Command Canvas */}
         <main className="flex min-w-0 flex-1 flex-col">
+          {/* Compact Always-Alive Presence Strip */}
+          {filteredMessages.length > 1 || globalSearchQuery ? (
+            <div className="mx-6 mt-3 flex items-center justify-between gap-3 rounded-2xl border border-cyan-400/18 bg-[linear-gradient(90deg,rgba(10,18,40,0.85),rgba(13,24,52,0.72),rgba(10,18,40,0.85))] px-4 py-2 backdrop-blur-md">
+              <div className="flex min-w-0 items-center gap-3">
+                <VortexCoreCanvas state={coreState} audioLevel={audioLevel} size={40} />
+                <div className="min-w-0">
+                  <div className="truncate text-xs font-medium text-cyan-100">
+                    {livePresenceHeadline}
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    {getTimeGreeting()}, Varchasva · Full desktop, voice & biometric control online
+                  </div>
+                </div>
+              </div>
+              <LiveWaveformBars
+                level={audioLevel}
+                active={alwaysOnMic || listening}
+                speaking={isSpeaking}
+                thinking={showThinking || transcribing}
+                bars={11}
+                className="shrink-0"
+              />
+            </div>
+          ) : null}
+
           <div className="px-6 pt-3">
             <InlineNotice
               message={error}
@@ -922,22 +1025,37 @@ export default function DesktopChatPage() {
           <div ref={transcriptRef} className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
             <div className="mx-auto flex w-full max-w-4xl flex-col gap-5">
               {filteredMessages.length <= 1 && !globalSearchQuery ? (
-                <section className="rounded-3xl border border-white/10 bg-[linear-gradient(160deg,rgba(10,16,38,0.85),rgba(5,9,22,0.9))] p-6 shadow-[0_24px_80px_rgba(0,0,0,0.4)]">
-                  <div className="flex flex-col items-start justify-between gap-4 sm:flex-row sm:items-center">
-                    <div className="flex items-center gap-4">
-                      <VortexSpiralLogo size={54} animated glow />
-                      <div>
-                        <h1 className="text-xl font-semibold tracking-tight text-white">
-                          VORTEX Personal Command Center
-                        </h1>
-                        <p className="mt-1 text-sm text-slate-400">
-                          Voice, desktop automation, live web research, local files, and continuous face security.
-                        </p>
+                <section className="relative overflow-hidden rounded-3xl border border-cyan-400/20 bg-[linear-gradient(160deg,rgba(10,18,42,0.9),rgba(5,9,22,0.94))] p-6 shadow-[0_24px_90px_rgba(6,182,212,0.12)]">
+                  <div className="flex flex-col items-center gap-6 text-center sm:flex-row sm:items-center sm:text-left">
+                    <div className="relative flex shrink-0 items-center justify-center">
+                      <div className="pointer-events-none absolute inset-0 rounded-full bg-cyan-400/10 blur-2xl" />
+                      <VortexCoreCanvas state={coreState} audioLevel={audioLevel} size={136} />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="inline-flex items-center gap-2 rounded-full border border-cyan-400/25 bg-cyan-400/10 px-3 py-1 text-[11px] uppercase tracking-[0.16em] text-cyan-200">
+                        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
+                        <span>V.O.R.T.E.X Neural OS Online</span>
+                        <LiveWaveformBars
+                          level={audioLevel}
+                          active={alwaysOnMic || listening}
+                          speaking={isSpeaking}
+                          thinking={showThinking}
+                          bars={7}
+                        />
                       </div>
+                      <h1 className="mt-3 text-2xl font-semibold tracking-tight text-white">
+                        {getTimeGreeting()}, Varchasva
+                      </h1>
+                      <p className="mt-1.5 text-sm text-cyan-100/85">
+                        {livePresenceHeadline}
+                      </p>
+                      <p className="mt-1 text-xs text-slate-400">
+                        Say <span className="text-cyan-200">&ldquo;Hey Vortex&rdquo;</span> or click any capability below to launch apps, click buttons, type, scroll, research, or manage windows.
+                      </p>
                     </div>
                   </div>
 
-                  <div className="mt-5 grid gap-3 sm:grid-cols-2">
+                  <div className="mt-6 grid gap-3 sm:grid-cols-2">
                     {CAPABILITY_CARDS.map((card) => {
                       const Icon = card.icon;
                       return (
@@ -945,10 +1063,10 @@ export default function DesktopChatPage() {
                           key={card.title}
                           type="button"
                           onClick={() => sendPrompt(card.prompt)}
-                          className="rounded-2xl border border-white/8 bg-white/[0.03] p-4 text-left transition hover:border-cyan-400/35 hover:bg-cyan-400/[0.06]"
+                          className="group rounded-2xl border border-white/10 bg-white/[0.03] p-4 text-left transition-all duration-200 hover:-translate-y-0.5 hover:border-cyan-400/40 hover:bg-cyan-400/[0.07] hover:shadow-[0_12px_32px_rgba(34,211,238,0.10)]"
                         >
-                          <div className="flex items-center gap-2 text-sm font-medium text-cyan-200">
-                            <Icon className="h-4 w-4" />
+                          <div className="flex items-center gap-2 text-sm font-medium text-cyan-200 group-hover:text-cyan-100">
+                            <Icon className="h-4 w-4 transition-transform group-hover:scale-110" />
                             <span>{card.title}</span>
                           </div>
                           <p className="mt-1.5 text-xs leading-5 text-slate-400">{card.desc}</p>
@@ -964,10 +1082,11 @@ export default function DesktopChatPage() {
                   Synchronizing session history...
                 </div>
               ) : (
-                filteredMessages.map((message) => (
+                filteredMessages.map((message, idx) => (
                   <AssistantMessageCard
                     key={message.id}
                     message={message}
+                    isLatest={idx === filteredMessages.length - 1 && message.role === "assistant"}
                     onSpeak={speechSupported ? speakText : null}
                     onRetry={() => retryMessage(message.id)}
                   />
@@ -975,9 +1094,9 @@ export default function DesktopChatPage() {
               )}
 
               {showThinking ? (
-                <div className="inline-flex w-fit items-center gap-2.5 rounded-full border border-cyan-400/25 bg-cyan-400/10 px-4 py-2 text-xs text-cyan-200">
-                  <span className="h-2 w-2 animate-ping rounded-full bg-cyan-300" />
-                  <span>VORTEX processing...</span>
+                <div className="inline-flex w-fit items-center gap-2.5 rounded-full border border-violet-400/35 bg-violet-500/10 px-4 py-1.5 text-xs text-cyan-100 shadow-[0_0_24px_rgba(168,85,247,0.2)]">
+                  <VortexCoreCanvas state="thinking" size={26} />
+                  <span>VORTEX thinking & executing...</span>
                 </div>
               ) : null}
             </div>
@@ -1000,7 +1119,7 @@ export default function DesktopChatPage() {
                           composerRef.current?.focus();
                         }
                       }}
-                      className="rounded-full border border-white/10 bg-white/[0.03] px-3 py-1 text-[11px] text-slate-300 transition hover:border-cyan-400/35 hover:bg-cyan-400/10 hover:text-cyan-100"
+                      className="rounded-full border border-white/10 bg-white/[0.03] px-3 py-1 text-[11px] text-slate-300 transition hover:border-cyan-400/35 hover:bg-cyan-400/10 hover:text-cyan-100 active:scale-95"
                     >
                       {chip.label}
                     </button>
@@ -1008,20 +1127,29 @@ export default function DesktopChatPage() {
                 </div>
                 {alwaysOnMic ? (
                   <span
-                    className={`rounded-full border px-2.5 py-0.5 text-[11px] ${
+                    className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-[11px] transition ${
                       sentinelStatus.state === "followup" || sentinelStatus.state === "accepted"
                         ? "border-emerald-400/40 bg-emerald-400/15 text-emerald-200"
-                        : sentinelStatus.state === "filtered"
-                          ? "border-amber-400/35 bg-amber-400/10 text-amber-200"
-                          : "border-white/10 bg-white/[0.03] text-slate-400"
+                        : sentinelStatus.state === "hearing"
+                          ? "border-cyan-400/45 bg-cyan-400/15 text-cyan-100"
+                          : sentinelStatus.state === "filtered"
+                            ? "border-amber-400/35 bg-amber-400/10 text-amber-200"
+                            : "border-white/10 bg-white/[0.03] text-slate-300"
                     }`}
                   >
-                    {sentinelStatus.label}
+                    <LiveWaveformBars
+                      level={audioLevel}
+                      active={alwaysOnMic || listening}
+                      speaking={isSpeaking}
+                      thinking={showThinking}
+                      bars={6}
+                    />
+                    <span>{sentinelStatus.label}</span>
                   </span>
                 ) : null}
               </div>
 
-              <div className="flex items-end gap-2.5 rounded-2xl border border-cyan-400/25 bg-slate-900/85 p-2.5 shadow-[0_12px_40px_rgba(0,0,0,0.45)] focus-within:border-cyan-300/55">
+              <div className="flex items-end gap-2.5 rounded-2xl border border-cyan-400/25 bg-slate-900/85 p-2.5 shadow-[0_12px_40px_rgba(0,0,0,0.45)] transition focus-within:border-cyan-300/60 focus-within:shadow-[0_0_32px_rgba(34,211,238,0.16)]">
                 <textarea
                   ref={composerRef}
                   rows={1}
@@ -1033,7 +1161,7 @@ export default function DesktopChatPage() {
                       submit();
                     }
                   }}
-                  placeholder="Ask VORTEX anything — open apps, check RAM, search the web, summarize files, remember notes..."
+                  placeholder="Command VORTEX — open settings, click Save, type hello in Notepad, scroll down, check RAM..."
                   lang={resolveSpeechLanguage(speechLanguage)}
                   className="max-h-36 min-h-[44px] flex-1 resize-none bg-transparent px-2.5 py-2 text-sm leading-6 text-slate-100 outline-none placeholder:text-slate-500"
                 />
@@ -1060,7 +1188,7 @@ export default function DesktopChatPage() {
                   onClick={submit}
                   disabled={!commandInput.trim() || isSending}
                   aria-label="Send command"
-                  className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-cyan-400 to-sky-400 text-slate-950 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
+                  className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-cyan-400 to-sky-400 text-slate-950 shadow-[0_0_20px_rgba(34,211,238,0.3)] transition hover:brightness-110 active:scale-95 disabled:cursor-not-allowed disabled:opacity-40 disabled:shadow-none"
                 >
                   <ArrowUp className="h-5 w-5" />
                 </button>
@@ -1072,7 +1200,9 @@ export default function DesktopChatPage() {
         <LiveTelemetryRail
           security={security}
           telemetry={telemetry}
-          isThinking={showThinking}
+          coreState={coreState}
+          audioLevel={audioLevel}
+          alwaysOnMic={alwaysOnMic}
           onOpenSecurity={() => setSecurityPanelOpen(true)}
           onLockNow={handleManualLock}
           onRunCommand={sendPrompt}

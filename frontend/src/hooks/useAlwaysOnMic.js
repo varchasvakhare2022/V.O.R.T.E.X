@@ -18,9 +18,10 @@ export function useAlwaysOnMic({
   onWakeOnly,
   onSleep,
   onStatus,
+  onAudioLevel,
 }) {
-  const callbacksRef = useRef({ onCommand, onWakeOnly, onSleep, onStatus });
-  callbacksRef.current = { onCommand, onWakeOnly, onSleep, onStatus };
+  const callbacksRef = useRef({ onCommand, onWakeOnly, onSleep, onStatus, onAudioLevel });
+  callbacksRef.current = { onCommand, onWakeOnly, onSleep, onStatus, onAudioLevel };
 
   const languageRef = useRef(language);
   languageRef.current = language;
@@ -141,6 +142,8 @@ export function useAlwaysOnMic({
 
         callbacksRef.current.onStatus?.({ state: "standby", label: "Sentinel listening ('Vortex')" });
 
+        let lastUiLevelAt = 0;
+
         processorNode.onaudioprocess = (event) => {
           if (cancelled) return;
           const now = Date.now();
@@ -152,6 +155,7 @@ export function useAlwaysOnMic({
             resetSegment();
             preRollChunks.length = 0;
             preRollSamples = 0;
+            callbacksRef.current.onAudioLevel?.(0);
             return;
           }
 
@@ -162,6 +166,13 @@ export function useAlwaysOnMic({
 
           const rms = computeRms(copy);
           const speechThresh = Math.max(0.0045, noiseFloor * 2.8);
+
+          if (now - lastUiLevelAt >= 55) {
+            lastUiLevelAt = now;
+            // Normalized reactive audio level [0..1] for living core and equalizer bars
+            const normLevel = Math.min(1, Math.max(0, (rms - noiseFloor * 0.7) / 0.028));
+            callbacksRef.current.onAudioLevel?.(normLevel);
+          }
 
           if (!isRecordingSpeech) {
             preRollChunks.push(copy);
@@ -213,6 +224,7 @@ export function useAlwaysOnMic({
 
     return () => {
       cancelled = true;
+      callbacksRef.current.onAudioLevel?.(0);
       try {
         processorNode?.disconnect();
         sourceNode?.disconnect();

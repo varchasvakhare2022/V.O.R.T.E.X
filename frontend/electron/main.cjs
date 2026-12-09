@@ -583,6 +583,28 @@ app.on("second-instance", () => {
   }
 });
 
+function getInitialStartupLockHint() {
+  try {
+    const dataDir = path.join(getRepoRoot(), "data");
+    const cfgPath = path.join(dataDir, "security_config.json");
+    let lockOnStartup = true;
+    let hasPin = false;
+    if (fs.existsSync(cfgPath)) {
+      const raw = JSON.parse(fs.readFileSync(cfgPath, "utf-8"));
+      if (typeof raw?.lock_on_startup === "boolean") {
+        lockOnStartup = raw.lock_on_startup;
+      }
+      hasPin = Boolean(raw?.pin_hash && raw?.pin_salt);
+    }
+    const hasFace =
+      fs.existsSync(path.join(dataDir, "face_gallery.npz")) ||
+      fs.existsSync(path.join(dataDir, "faceprint.npy"));
+    return Boolean(lockOnStartup && (hasFace || hasPin));
+  } catch {
+    return true;
+  }
+}
+
 app.whenReady().then(async () => {
   session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
     if (permission === "media" || permission === "microphone" || permission === "camera") {
@@ -653,20 +675,30 @@ app.whenReady().then(async () => {
     return true;
   });
 
+  isLocked = getInitialStartupLockHint();
+  createTray();
+  createWindow(isLocked);
+  applyWindowLockMode(isLocked, true);
+
   void ensureOllamaRunning();
   await ensureBackendRunning();
 
   try {
     const initialStatus = await httpGetJson(`${API_ORIGIN}/api/security/status/`, 2000);
     latestSecurityStatus = initialStatus;
-    isLocked = Boolean(initialStatus?.locked);
+    const lockedFromApi = Boolean(initialStatus?.locked);
+    if (lockedFromApi !== isLocked) {
+      applyWindowLockMode(lockedFromApi, true);
+    } else if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("vortex:lock-state", {
+        locked: isLocked,
+        security: latestSecurityStatus,
+      });
+    }
   } catch {
-    isLocked = true;
+    // Keep polling until backend status settles
   }
 
-  createTray();
-  createWindow(isLocked);
-  applyWindowLockMode(isLocked, true);
   startBackendSecurityPolling();
 
   screen.on("display-added", () => syncCoverWindows(isLocked));

@@ -218,6 +218,78 @@ class AssistantToolsTests(TestCase):
         self.assertNotIn("meeting_agent", registry.choose_tools("do I have a meeting today?"))
         self.assertEqual(registry.choose_tools("join https://meet.google.com/abc-defg-hij"), ["meeting_agent"])
         self.assertEqual(registry.choose_tools("increase volume"), ["system_control"])
+        self.assertEqual(registry.choose_tools("open settings"), ["desktop_app_control"])
+        self.assertEqual(registry.choose_tools("click at 450, 320"), ["desktop_input_control"])
+        self.assertEqual(registry.choose_tools("double click Save"), ["desktop_input_control"])
+        self.assertEqual(registry.choose_tools("scroll down 4"), ["desktop_input_control"])
+        self.assertEqual(registry.choose_tools("press ctrl+s"), ["desktop_input_control"])
+        self.assertEqual(registry.choose_tools("list open windows"), ["window_manager"])
+        self.assertEqual(registry.choose_tools("minimize notepad"), ["window_manager"])
+        self.assertEqual(registry.choose_tools("search lofi beats on youtube"), ["browser_automation"])
+        self.assertEqual(
+            registry._split_compound_actions("open notepad and type hello world"),
+            ["open notepad", "type hello world"],
+        )
+        self.assertEqual(
+            registry._split_compound_actions("type hello and goodbye in notepad"),
+            [],
+        )
+
+    def test_desktop_input_window_and_fast_action_routing(self) -> None:
+        from assistant_api.policy import Phase1Policy
+        from assistant_api.services import AssistantService
+        from assistant_api.tools.desktop_input_control import DesktopInputControlTool
+        from assistant_api.tools.window_manager import WindowManagerTool
+
+        policy = Phase1Policy()
+        self.assertTrue(policy.evaluate(query="delete last word", tool_name="desktop_input_control").allowed)
+        self.assertFalse(policy.evaluate(query="delete last word", tool_name="desktop_input_control").requires_confirmation)
+        self.assertFalse(policy.evaluate(query="send password to user", tool_name="desktop_input_control").allowed)
+        self.assertTrue(policy.evaluate(query="send email to bob", tool_name="desktop_input_control").requires_confirmation)
+
+        inp = DesktopInputControlTool()
+        with patch("assistant_api.tools.desktop_input_control.ctypes.windll.user32.SetCursorPos") as mk_pos, patch(
+            "assistant_api.tools.desktop_input_control._send_inputs"
+        ) as mk_send:
+            res_click = inp.run("click at 500, 300")
+            self.assertTrue(res_click.success)
+            mk_pos.assert_called_with(500, 300)
+            self.assertGreaterEqual(mk_send.call_count, 1)
+
+            res_scroll = inp.run("scroll down 3")
+            self.assertTrue(res_scroll.success)
+
+            res_hotkey = inp.run("press ctrl+t")
+            self.assertTrue(res_hotkey.success)
+
+            res_type = inp.run("type hello")
+            self.assertTrue(res_type.success)
+
+        wm = WindowManagerTool()
+        with patch("assistant_api.tools.window_manager._list_visible_windows", return_value=[(101, "Notepad - Notes")]):
+            res_list = wm.run("list open windows")
+            self.assertTrue(res_list.success)
+            self.assertIn("Notepad - Notes", res_list.data[0]["windows"])
+
+        svc = AssistantService()
+        svc.embedding_service.embed_text = lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("Should skip embedding on direct action"))  # type: ignore[method-assign]
+        with patch.object(svc.tool_registry.desktop_app_control, "run") as mk_app:
+            from assistant_api.tools.base import ToolResult
+
+            mk_app.return_value = ToolResult(
+                name="desktop_app_control",
+                success=True,
+                summary="Opened settings.",
+                data=[{"action": "open", "app": "settings", "status": "opened"}],
+            )
+            rep = svc.build_reply(
+                user_text="open settings",
+                history=[],
+                user_id="local-user",
+                conversation_id=None,
+            )
+            self.assertEqual(rep.source, "tool_direct")
+            self.assertIn("settings", rep.content.lower())
 
 
 class SpeechGuardTests(TestCase):

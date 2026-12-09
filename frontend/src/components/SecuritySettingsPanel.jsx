@@ -12,12 +12,11 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import CameraFeed from "@/components/CameraFeed";
 import {
   beginFaceEnrollment,
   captureFaceSample,
   completeFaceEnrollment,
-  getCameraFrameUrl,
-  getCameraStreamUrl,
   lockLaptopNow,
   resetFaceProfile,
   setBackupPin,
@@ -58,8 +57,6 @@ export default function SecuritySettingsPanel({
 
   const [openAtLogin, setOpenAtLogin] = useState(false);
   const [startupSupported, setStartupSupported] = useState(false);
-  const [useSnapshotFallback, setUseSnapshotFallback] = useState(false);
-  const [snapshotUrl, setSnapshotUrl] = useState(() => getCameraFrameUrl(true));
 
   useEffect(() => {
     if (!open) return undefined;
@@ -87,19 +84,12 @@ export default function SecuritySettingsPanel({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose, security?.config]);
-
-  useEffect(() => {
-    if (!open || !useSnapshotFallback) return undefined;
-    const timer = setInterval(() => {
-      setSnapshotUrl(getCameraFrameUrl(true));
-    }, 260);
-    return () => clearInterval(timer);
-  }, [open, useSnapshotFallback]);
+    // Sync initial form state only when opening panel so live polling never resets user edits
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, onClose]);
 
   if (!open) return null;
 
-  const streamUrl = getCameraStreamUrl(true);
   const activePose = CALIBRATION_POSES[poseIndex] || CALIBRATION_POSES[0];
 
   const handleStartEnrollment = async () => {
@@ -328,12 +318,13 @@ export default function SecuritySettingsPanel({
               </div>
 
               <div className="relative aspect-[4/3] overflow-hidden rounded-xl border border-white/10 bg-slate-950">
-                {security?.camera_available ? (
-                  <img
-                    src={useSnapshotFallback ? snapshotUrl : streamUrl}
+                {security?.camera_available !== false ? (
+                  <CameraFeed
+                    active={open}
+                    overlay
+                    fps={16}
                     alt="Face calibration preview"
-                    onError={() => setUseSnapshotFallback(true)}
-                    className="h-full w-full object-cover"
+                    emptyTitle="Starting webcam preview..."
                   />
                 ) : (
                   <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-sm text-slate-400">

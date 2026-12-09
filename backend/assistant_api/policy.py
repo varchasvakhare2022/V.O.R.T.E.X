@@ -11,20 +11,19 @@ BLOCKED_AUTOMATION_PATTERNS = (
     "transfer money",
     "pay ",
     "delete account",
+    "delete file",
+    "delete folder",
     "factory reset",
     "wipe drive",
+    "format drive",
 )
 
 HIGH_RISK_AUTOMATION_PATTERNS = (
-    "send ",
-    "message ",
-    "email ",
-    "post ",
-    "submit ",
-    "delete ",
+    "send message",
+    "send email",
+    "send whatsapp",
     "leave meeting",
-    "mute",
-    "unmute",
+    "delete email",
 )
 
 

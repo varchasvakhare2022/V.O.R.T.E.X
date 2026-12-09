@@ -1,20 +1,22 @@
 from __future__ import annotations
 
+import re
+import time
 from typing import Iterable
 
 from django.conf import settings
 
 from ..rag import RetrievedMemory
 from .base import ToolResult
-from .browser_automation import BrowserAutomationTool
+from .browser_automation import BrowserAutomationTool, QUICK_SITE_MAP
 from .code_repo_reader import CodeRepoReaderTool
 from .deep_research import DeepResearchTool
+from .desktop_app_control import APP_CATALOG, DesktopAppControlTool
 from .desktop_input_control import DesktopInputControlTool
-from .desktop_app_control import DesktopAppControlTool
 from .document_reader import DocumentReaderTool
 from .financial_data import FinancialDataTool
-from .memory_search import MemorySearchTool
 from .meeting_agent import MeetingAgentTool
+from .memory_search import MemorySearchTool
 from .screen_observer import ScreenObserverTool
 from .system_control import SystemControlTool
 from .system_health import SystemHealthTool
@@ -37,6 +39,17 @@ BLOCKED_TOOL_PATTERNS = (
     "bypass security",
     "exploit",
 )
+
+ACTION_TOOLS = {
+    "system_control",
+    "system_health",
+    "desktop_app_control",
+    "desktop_input_control",
+    "window_manager",
+    "browser_automation",
+    "screen_observer",
+    "meeting_agent",
+}
 
 
 class ToolRegistry:
@@ -62,7 +75,7 @@ class ToolRegistry:
         return any(pattern in lowered for pattern in BLOCKED_TOOL_PATTERNS)
 
     def choose_tools(self, query: str) -> list[str]:
-        lowered = query.lower()
+        lowered = query.lower().strip()
         selected: list[str] = []
 
         wants_deep_research = any(
@@ -106,52 +119,46 @@ class ToolRegistry:
                 "price of ",
             )
         )
-        wants_desktop_app_control = any(
-            token in lowered
-            for token in (
-                "open ",
-                "close ",
-                "launch ",
-                "start ",
-                "run ",
-                "quit ",
-                "kill ",
-                "stop ",
+
+        app_aliases = [alias for cfg in APP_CATALOG.values() for alias in cfg.get("aliases", [])]
+        has_open_close_verb = bool(re.search(r"\b(?:open|close|launch|start|run|quit|kill|exit|stop)\b", lowered))
+        matches_catalog_app = any(re.search(rf"\b{re.escape(alias)}\b", lowered) for alias in app_aliases)
+
+        wants_desktop_input = bool(
+            re.search(
+                r"\b(?:type|write|paste|clipboard|backspace|click|double[\s-]?click|right[\s-]?click|middle[\s-]?click|left[\s-]?click|move\s+(?:the\s+)?mouse|scroll\s+(?:down|up|left|right)|press\s+|hit\s+|tap\s+|hotkey|shortcut|select all|undo|redo|save file|save this|find on page|zoom in|zoom out|reopen tab|next tab|previous tab|go back|go forward|alt[\s+]tab|alt[\s+]f4|delete line|delete word|clear all|delete from|last character)\b",
+                lowered,
             )
-        ) and any(
+            or re.match(r"^\s*copy\b", lowered)
+            or ("tab" in lowered and any(v in lowered for v in ("new tab", "close tab", "open a tab", "open tab")))
+        )
+
+        wants_window_manager = any(
             token in lowered
             for token in (
-                "notepad",
-                "calculator",
-                "calc",
-                "paint",
-                "mspaint",
-                "cmd",
-                "command prompt",
-                "powershell",
-                "task manager",
-                "taskmgr",
-                "explorer",
-                "file explorer",
-                "chrome",
-                "edge",
-                "vscode",
-                "vs code",
-                "visual studio code",
-                "code",
-                "spotify",
-                "discord",
-                "whatsapp",
-                "whats app",
-                "youtube",
-                "gmail",
-                "camera app",
-                "windows camera",
-                "snipping tool",
-                "windows settings",
-                "system settings",
+                "active window",
+                "current window",
+                "focused window",
+                "window title",
+                "list window",
+                "list open window",
+                "what windows are open",
+                "show open windows",
+                "focus ",
+                "switch to ",
+                "activate ",
+                "bring up ",
+                "minimize",
+                "minimise",
+                "maximize",
+                "maximise",
+                "restore ",
+                "snap left",
+                "snap right",
+                "show desktop",
             )
         )
+
         wants_system_control = any(
             token in lowered
             for token in (
@@ -175,6 +182,7 @@ class ToolRegistry:
             any(v in lowered for v in ("open ", "show ", "go to "))
             and any(k in lowered for k in ("wifi", "wi-fi", "bluetooth", "display settings", "sound settings", "battery settings", "camera privacy", "microphone privacy", "windows update"))
         )
+
         wants_system_health = any(
             token in lowered
             for token in (
@@ -190,43 +198,7 @@ class ToolRegistry:
                 "cpu",
             )
         )
-        wants_desktop_input = any(
-            token in lowered
-            for token in (
-                "type ",
-                "write ",
-                "paste",
-                "clipboard",
-                "copy ",
-                "remove ",
-                "delete ",
-                "backspace",
-            )
-        )
-        wants_window_manager = any(
-            token in lowered
-            for token in (
-                "active window",
-                "current window",
-                "focused window",
-                "window title",
-                "focus ",
-                "switch to ",
-                "activate ",
-            )
-        )
-        wants_browser_automation = any(
-            token in lowered
-            for token in (
-                "open ",
-                "go to ",
-                "visit ",
-                "navigate ",
-                "browser",
-                "tab",
-                "website",
-            )
-        ) and ("http://" in lowered or "https://" in lowered or ".com" in lowered or ".org" in lowered or ".io" in lowered)
+
         wants_screen_observer = any(
             token in lowered
             for token in (
@@ -234,9 +206,11 @@ class ToolRegistry:
                 "display",
                 "screenshot",
                 "what is on screen",
+                "what is on my screen",
                 "active app",
             )
         )
+
         wants_meeting_agent = (
             any(domain in lowered for domain in ("meet.google.com", "zoom.us", "teams.microsoft.com"))
             or any(
@@ -252,6 +226,32 @@ class ToolRegistry:
             )
         )
 
+        has_url_or_site = (
+            "http://" in lowered
+            or "https://" in lowered
+            or bool(re.search(r"\b[a-z0-9-]+\.(?:com|org|net|io|ai|app|in|dev)\b", lowered))
+            or any(re.search(rf"\b{re.escape(site)}\b", lowered) for site in QUICK_SITE_MAP)
+            or bool(re.search(r"\bon\s+(?:youtube|google)\b", lowered))
+        )
+        wants_browser_automation = (
+            (has_url_or_site and any(v in lowered for v in ("open ", "go to ", "visit ", "navigate ", "launch ", "search ")))
+            or any(tok in lowered for tok in ("refresh page", "reload page", "new tab", "close tab", "reopen tab"))
+        )
+
+        # Do not steal "type X in notepad", "list open windows", or "what windows are open" as app open/close
+        wants_desktop_app_control = has_open_close_verb and (
+            matches_catalog_app
+            or (
+                not wants_window_manager
+                and not wants_desktop_input
+                and not wants_browser_automation
+                and not wants_system_control
+                and not wants_meeting_agent
+                and "file" not in lowered
+                and "repo" not in lowered
+            )
+        )
+
         if wants_system_control:
             return ["system_control"]
         if wants_system_health:
@@ -260,14 +260,16 @@ class ToolRegistry:
             return ["screen_observer"]
         if wants_meeting_agent:
             return ["meeting_agent"]
-        if wants_window_manager and not wants_desktop_input and not wants_desktop_app_control:
+        if wants_window_manager and not wants_desktop_input and not (has_open_close_verb and matches_catalog_app):
             return ["window_manager"]
-        if wants_desktop_input:
-            return ["desktop_input_control"]
-        if wants_browser_automation:
+        if wants_browser_automation and not wants_desktop_input:
             return ["browser_automation"]
+        if wants_desktop_input and not wants_desktop_app_control:
+            return ["desktop_input_control"]
         if wants_desktop_app_control:
             return ["desktop_app_control"]
+        if wants_desktop_input:
+            return ["desktop_input_control"]
 
         if wants_deep_research:
             selected.append("deep_search")
@@ -294,6 +296,30 @@ class ToolRegistry:
                 deduped.append(item)
         return deduped
 
+    def _split_compound_actions(self, query: str) -> list[str]:
+        # Keep single queries intact unless they clearly chain 2+ distinct automation actions
+        lowered = query.lower().strip()
+        if re.search(r"\s+(?:and|then)\s+(?:press|hit)\s+enter\s*$", lowered):
+            return []
+        if re.search(r"(?:search\s+.+\s+on\s+(?:youtube|google)|youtube\s+and\s+search)", lowered):
+            return []
+
+        parts = re.split(r"\s*(?:;|->|\band then\b|\bthen\b)\s*", query.strip(), flags=re.IGNORECASE)
+        if len(parts) < 2:
+            # Split "open X and type Y" / "focus X and scroll down", while avoiding splitting inside "type X and Y"
+            and_parts = re.split(r"\s+\band\b\s+", query.strip(), flags=re.IGNORECASE)
+            if len(and_parts) >= 2 and not re.match(r"^\s*(?:type|write|copy)\b", and_parts[0], re.IGNORECASE):
+                parts = and_parts
+
+        cleaned = [p.strip() for p in parts if p and p.strip()]
+        if len(cleaned) < 2 or len(cleaned) > 5:
+            return []
+
+        per_part_tools = [self.choose_tools(p) for p in cleaned]
+        if all(tools and tools[0] in ACTION_TOOLS for tools in per_part_tools):
+            return cleaned
+        return []
+
     def execute(
         self,
         *,
@@ -303,11 +329,30 @@ class ToolRegistry:
         if not settings.VORTEX_TOOLS_ENABLED or self.should_block_tools(query):
             return []
 
+        compound_clauses = self._split_compound_actions(query)
+        if compound_clauses:
+            results: list[ToolResult] = []
+            for idx, clause in enumerate(compound_clauses):
+                chosen = self.choose_tools(clause)
+                if not chosen:
+                    continue
+                tool_name = chosen[0]
+                try:
+                    tool = getattr(self, tool_name)
+                    result = tool.run(clause)
+                except Exception as exc:
+                    result = ToolResult(name=tool_name, success=False, summary=f"{tool_name} failed.", error=str(exc))
+                results.append(result)
+                # Give newly opened/focused app window a brief moment before typing or clicking into it
+                if idx + 1 < len(compound_clauses) and tool_name in {"desktop_app_control", "window_manager", "browser_automation"}:
+                    time.sleep(0.55)
+            return results
+
         selected = self.choose_tools(query)
         if retrieved_memories:
             selected.insert(0, "memory_search")
 
-        results: list[ToolResult] = []
+        results = []
         memories = list(retrieved_memories or [])
         for tool_name in selected:
             try:

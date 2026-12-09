@@ -1,9 +1,8 @@
-import { useEffect, useState } from "react";
-import { AlertTriangle, Camera, Eye, KeyRound, Lock, ShieldAlert, ShieldCheck } from "lucide-react";
+import { useState } from "react";
+import { AlertTriangle, Eye, KeyRound, Lock, ShieldAlert, ShieldCheck } from "lucide-react";
+import CameraFeed from "@/components/CameraFeed";
 import VortexSpiralLogo from "@/components/VortexSpiralLogo";
 import {
-  getCameraFrameUrl,
-  getCameraStreamUrl,
   performInitialSetupBypass,
   unlockWithBackupPin,
 } from "@/services/securityService";
@@ -37,18 +36,6 @@ export default function SecurityLockOverlay({
   const [pin, setPin] = useState("");
   const [pinBusy, setPinBusy] = useState(false);
   const [pinMessage, setPinMessage] = useState("");
-  const [useSnapshotFallback, setUseSnapshotFallback] = useState(false);
-  const [snapshotUrl, setSnapshotUrl] = useState(() => getCameraFrameUrl(true));
-
-  const streamUrl = getCameraStreamUrl(true);
-
-  useEffect(() => {
-    if (!useSnapshotFallback) return undefined;
-    const timer = setInterval(() => {
-      setSnapshotUrl(getCameraFrameUrl(true));
-    }, 260);
-    return () => clearInterval(timer);
-  }, [useSnapshotFallback]);
 
   const handlePinSubmit = async (event) => {
     event.preventDefault();
@@ -116,23 +103,18 @@ export default function SecurityLockOverlay({
           </div>
 
           <div className="relative aspect-[4/3] w-full overflow-hidden rounded-2xl border border-cyan-400/25 bg-slate-950">
-            {security?.camera_available ? (
-              <img
-                src={useSnapshotFallback ? snapshotUrl : streamUrl}
-                alt="Live camera verification stream"
-                onError={() => setUseSnapshotFallback(true)}
-                className="h-full w-full object-cover"
-              />
-            ) : (
-              <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center text-slate-400">
-                <Camera className="h-10 w-10 text-amber-300/80" />
-                <p className="text-sm">
-                  {security?.models_error ||
-                    securityError ||
-                    "Waiting for laptop webcam feed... Ensure no other app is locking the camera."}
-                </p>
-              </div>
-            )}
+            <CameraFeed
+              active
+              overlay
+              fps={16}
+              alt="Live camera verification stream"
+              emptyTitle={
+                security?.models_error ||
+                securityError ||
+                "Starting laptop webcam preview..."
+              }
+              emptySubtitle="Waiting for laptop webcam feed... Ensure no other app is locking the camera."
+            />
 
             <div className="absolute bottom-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-slate-950/80 px-4 py-2.5 text-xs backdrop-blur-md">
               <span className="inline-flex items-center gap-2 text-cyan-200">

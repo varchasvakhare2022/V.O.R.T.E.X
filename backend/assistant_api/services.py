@@ -230,6 +230,18 @@ class OpenAIProvider(BaseLLMProvider):
         return ((choices[0] or {}).get("message") or {}).get("content", "").strip()
 
 
+ACTION_DIRECT_TOOLS = {
+    "system_control",
+    "system_health",
+    "desktop_app_control",
+    "desktop_input_control",
+    "window_manager",
+    "browser_automation",
+    "screen_observer",
+    "meeting_agent",
+}
+
+
 class AssistantService:
     """Central assistant brain with retrieval-augmented memory and external tools."""
 
@@ -267,8 +279,15 @@ class AssistantService:
         if datetime_reply is not None:
             return datetime_reply
 
+        preselected_tools = self.tool_registry.choose_tools(normalized)
+        is_direct_action = any(name in ACTION_DIRECT_TOOLS for name in preselected_tools)
+
         retrieved_memories: list[RetrievedMemory] = []
-        if memory_enabled and self._should_use_retrieval_for_intent(intent_profile):
+        if (
+            memory_enabled
+            and not is_direct_action
+            and self._should_use_retrieval_for_intent(intent_profile)
+        ):
             try:
                 retrieved_memories = self.retrieval_service.find_relevant_memories(
                     query=normalized,
@@ -761,8 +780,20 @@ class AssistantService:
         if not actionable_results:
             return None
 
-        primary = actionable_results[0]
+        if len(actionable_results) > 1 and all(t.name in ACTION_DIRECT_TOOLS for t in actionable_results):
+            step_lines = [
+                self._format_single_direct_tool(t, language_profile) or t.summary
+                for t in actionable_results
+            ]
+            return " ".join(part for part in step_lines if part)
 
+        return self._format_single_direct_tool(actionable_results[0], language_profile)
+
+    def _format_single_direct_tool(
+        self,
+        primary: ToolResult,
+        language_profile: ResponseLanguageProfile,
+    ) -> str | None:
         if primary.name == "system_control":
             return primary.summary if primary.success else f"I couldn't complete that system action. {primary.error or primary.summary}"
         if primary.name == "system_health":
@@ -942,7 +973,7 @@ class AssistantService:
                 return "The ending character was removed in the active window."
             if action == "backspace":
                 return "Backspace was triggered in the active window."
-            return "The desktop input action completed."
+            return tool_result.summary or "The desktop input action completed."
 
         if language_profile.style == "hinglish":
             return f"Desktop input action complete nahi ho saka. {tool_result.error or tool_result.summary}"
@@ -961,12 +992,19 @@ class AssistantService:
         app = item.get("app") or "the app"
 
         if tool_result.success:
+            if action == "list_windows":
+                titles = item.get("windows") or []
+                if not titles:
+                    return "No visible windows were found."
+                return "Open windows: " + ", ".join(titles[:10]) + "."
             if action == "read_active_window":
                 if language_profile.style == "hinglish":
                     return f"Abhi active window: {title or 'unknown'}."
                 if language_profile.style == "hindi":
                     return f"Abhi active window: {title or 'unknown'}."
                 return f"The active window right now is: {title or 'unknown'}."
+            if action in {"minimize", "maximize", "restore", "snap_left", "snap_right", "show_desktop"}:
+                return tool_result.summary or f"Window action {action} completed."
             if language_profile.style == "hinglish":
                 return f"{app} par switch kar diya."
             if language_profile.style == "hindi":

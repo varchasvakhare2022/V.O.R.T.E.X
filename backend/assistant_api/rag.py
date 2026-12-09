@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import cached_property
+import threading
 from typing import Iterable
 
 import numpy as np
@@ -25,12 +25,26 @@ class EmbeddingService:
     def __init__(self) -> None:
         self.provider = settings.VORTEX_EMBEDDING_PROVIDER
         self.model_name = settings.VORTEX_EMBEDDING_MODEL
+        self._model = None
+        self._model_lock = threading.Lock()
 
-    @cached_property
-    def _sentence_transformer(self):
-        from sentence_transformers import SentenceTransformer
+    def is_ready(self) -> bool:
+        if self.provider == "ollama":
+            return True
+        return self._model is not None
 
-        return SentenceTransformer(self.model_name)
+    def _get_sentence_transformer(self):
+        if self._model is not None:
+            return self._model
+        with self._model_lock:
+            if self._model is None:
+                from sentence_transformers import SentenceTransformer
+
+                try:
+                    self._model = SentenceTransformer(self.model_name, local_files_only=True)
+                except Exception:
+                    self._model = SentenceTransformer(self.model_name)
+        return self._model
 
     def embed_text(self, text: str) -> list[float]:
         normalized = (text or "").strip()
@@ -46,7 +60,7 @@ class EmbeddingService:
             response.raise_for_status()
             return list((response.json().get("embedding") or []))
 
-        vector = self._sentence_transformer.encode(normalized, normalize_embeddings=True)
+        vector = self._get_sentence_transformer().encode(normalized, normalize_embeddings=True)
         return vector.tolist()
 
 
@@ -64,10 +78,6 @@ class RetrievalService:
         limit: int | None = None,
         exclude_message_ids: Iterable[int] | None = None,
     ) -> list[RetrievedMemory]:
-        query_embedding = self.embedding_service.embed_text(query)
-        if not query_embedding:
-            return []
-
         queryset = Message.objects.exclude(embedding__isnull=True).filter(user_id=user_id)
         if memory_scope == "session" and conversation_id is not None:
             queryset = queryset.filter(conversation_id=conversation_id)
@@ -81,6 +91,10 @@ class RetrievalService:
             .order_by("-created_at", "-id")[:200]
         )
         if not messages:
+            return []
+
+        query_embedding = self.embedding_service.embed_text(query)
+        if not query_embedding:
             return []
 
         query_vector = np.array(query_embedding, dtype=np.float32)

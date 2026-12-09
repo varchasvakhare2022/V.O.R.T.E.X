@@ -59,19 +59,16 @@ def open_webcam(camera_index: int = 0) -> Optional[cv2.VideoCapture]:
         if cap is not None and cap.isOpened():
             try:
                 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-                cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
             except Exception:
                 pass
-            # Warm up auto-exposure on cheap laptop webcams
+            # Read immediately without forcing FOURCC renegotiation (avoids 5s DirectShow stall)
             ok_read = False
-            for _ in range(5):
+            for _ in range(3):
                 ret, frame = cap.read()
                 if ret and frame is not None and frame.size > 0:
                     ok_read = True
                     break
-                time.sleep(0.05)
+                time.sleep(0.03)
             if ok_read:
                 return cap
             cap.release()
@@ -167,8 +164,11 @@ class SecurityGuardianService:
         self._latest_raw_frame: Optional[np.ndarray] = None
         self._latest_jpeg: Optional[bytes] = None
         self._latest_overlay_jpeg: Optional[bytes] = None
+        self._frame_seq: int = 0
+        self._cached_match: Optional[FaceMatchResult] = None
 
         self._running: bool = False
+        self._grab_thread: Optional[threading.Thread] = None
         self._thread: Optional[threading.Thread] = None
 
     # ---------- Config persistence ----------
@@ -202,13 +202,18 @@ class SecurityGuardianService:
             if self._running:
                 return
             self._running = True
+            self._grab_thread = threading.Thread(target=self._camera_grab_loop, name="vortex-cam-grabber", daemon=True)
             self._thread = threading.Thread(target=self._run_loop, name="vortex-camera-guard", daemon=True)
+            self._grab_thread.start()
             self._thread.start()
 
     def stop(self) -> None:
         self._running = False
+        if self._grab_thread is not None and self._grab_thread.is_alive():
+            self._grab_thread.join(timeout=2.0)
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=2.0)
+        self._grab_thread = None
         self._thread = None
 
     # ---------- Public status & controls ----------
@@ -290,6 +295,13 @@ class SecurityGuardianService:
             if overlay and self._latest_overlay_jpeg is not None:
                 return self._latest_overlay_jpeg
             return self._latest_jpeg
+
+    def get_latest_jpeg_with_seq(self, *, overlay: bool = True) -> tuple[Optional[bytes], int]:
+        self.start()
+        with self._frame_lock:
+            if overlay and self._latest_overlay_jpeg is not None:
+                return self._latest_overlay_jpeg, self._frame_seq
+            return self._latest_jpeg, self._frame_seq
 
     def _emit_event(self, kind: str, speech: str) -> None:
         self._event_seq += 1
@@ -565,7 +577,8 @@ class SecurityGuardianService:
         ok, buf = cv2.imencode(".jpg", vis, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
         return buf.tobytes() if ok else b""
 
-    def _run_loop(self) -> None:
+    def _camera_grab_loop(self) -> None:
+        """Dedicated ~22 FPS webcam reader + HUD renderer so live preview never stalls behind ONNX inference."""
         cap: Optional[cv2.VideoCapture] = None
         active_camera_index: Optional[int] = None
         consecutive_read_failures = 0
@@ -573,17 +586,9 @@ class SecurityGuardianService:
         while self._running:
             loop_start = time.time()
 
-            # Reopen camera if user changed camera_index in settings
             if cap is not None and active_camera_index != self.config.camera_index:
                 cap.release()
                 cap = None
-
-            # Load ONNX models lazily in the camera thread
-            if not self.models_ready:
-                ok_models, err_models = self.engine.ensure_models()
-                with self._state_lock:
-                    self.models_ready = ok_models
-                    self.models_error = err_models
 
             if cap is None or not cap.isOpened():
                 active_camera_index = self.config.camera_index
@@ -605,14 +610,14 @@ class SecurityGuardianService:
                             self.last_message = "Webcam unavailable. Laptop locked for security."
                             self.locked_at = loop_start
                             self._emit_event("locked_camera_lost", "Webcam unavailable. Laptop locked.")
-                    time.sleep(1.5)
+                    time.sleep(0.8)
                     continue
                 consecutive_read_failures = 0
 
             ret, frame = cap.read()
             if not ret or frame is None or frame.size == 0:
                 consecutive_read_failures += 1
-                if consecutive_read_failures >= 8:
+                if consecutive_read_failures >= 6:
                     cap.release()
                     cap = None
                     with self._state_lock:
@@ -629,7 +634,7 @@ class SecurityGuardianService:
                             self.last_message = "Camera feed lost. Laptop locked."
                             self.locked_at = loop_start
                             self._emit_event("locked_camera_lost", "Camera feed lost. Laptop locked.")
-                time.sleep(0.15)
+                time.sleep(0.06)
                 continue
 
             consecutive_read_failures = 0
@@ -649,7 +654,7 @@ class SecurityGuardianService:
                     self.face_detected = False
                     self.last_bbox = None
                     self._motion_energy = motion
-                    if self._dark_streak >= 5:
+                    if self._dark_streak >= 8:
                         self.camera_obstructed = True
                         self.presence_status = "obstructed"
                         self._owner_unlock_streak = 0
@@ -664,26 +669,72 @@ class SecurityGuardianService:
                             self.last_message = "Camera obstructed or covered. Laptop locked."
                             self.locked_at = now
                             self._emit_event("locked_obstructed", "Camera obstructed. Laptop locked.")
-                overlay_jpeg = self._render_overlay_jpeg(frame, None, self.presence_status, self.state)
-                with self._frame_lock:
-                    self._latest_raw_frame = frame
-                    if raw_jpeg:
-                        self._latest_jpeg = raw_jpeg
-                    if overlay_jpeg:
-                        self._latest_overlay_jpeg = overlay_jpeg
-                time.sleep(0.25)
+                    current_state = self.state
+                    current_presence = self.presence_status
+                overlay_jpeg = self._render_overlay_jpeg(frame, None, current_presence, current_state)
+            else:
+                self._dark_streak = 0
+                if motion < 0.25:
+                    self._frozen_streak += 1
+                else:
+                    self._frozen_streak = 0
+                with self._state_lock:
+                    self.camera_available = True
+                    self.camera_obstructed = False
+                    self.last_brightness = metrics.brightness
+                    self.last_contrast = metrics.contrast
+                    self._motion_energy = motion
+                    cached_match = self._cached_match
+                    current_state = self.state
+                    current_presence = self.presence_status
+                overlay_jpeg = self._render_overlay_jpeg(frame, cached_match, current_presence, current_state)
+
+            with self._frame_lock:
+                self._latest_raw_frame = frame
+                self._frame_seq += 1
+                if raw_jpeg:
+                    self._latest_jpeg = raw_jpeg
+                if overlay_jpeg:
+                    self._latest_overlay_jpeg = overlay_jpeg
+
+            elapsed = time.time() - loop_start
+            if elapsed < 0.045:
+                time.sleep(0.045 - elapsed)
+
+        if cap is not None:
+            cap.release()
+
+    def _run_loop(self) -> None:
+        """Async face recognition & 24/7 security guard worker reading newest frames without blocking camera FPS."""
+        last_seq = -1
+
+        while self._running:
+            loop_start = time.time()
+
+            if not self.models_ready:
+                ok_models, err_models = self.engine.ensure_models()
+                with self._state_lock:
+                    self.models_ready = ok_models
+                    self.models_error = err_models
+                if not ok_models:
+                    time.sleep(1.0)
+                    continue
+
+            with self._frame_lock:
+                seq = self._frame_seq
+                frame = None if (seq == last_seq or self._latest_raw_frame is None) else self._latest_raw_frame.copy()
+
+            if frame is None:
+                time.sleep(0.03)
                 continue
 
-            self._dark_streak = 0
-            self.camera_obstructed = False
+            if self.camera_obstructed:
+                last_seq = seq
+                time.sleep(0.15)
+                continue
 
-            # Track frozen/spoofed motionless feed
-            if motion < 0.25:
-                self._frozen_streak += 1
-            else:
-                self._frozen_streak = 0
-
-            # Run face matching (with recovery pass when locked or owner not recently seen)
+            last_seq = seq
+            now = time.time()
             use_recovery = self.state == "LOCKED" or (now - self.last_owner_seen_at) > 2.5
             threshold = self.config.unlock_threshold if self.state == "LOCKED" else self.config.keepalive_threshold
             match = self.engine.match_frame(
@@ -693,12 +744,8 @@ class SecurityGuardianService:
             )
 
             with self._state_lock:
-                self.camera_available = True
                 self.last_scan_at = now
-                self.last_brightness = metrics.brightness
-                self.last_contrast = metrics.contrast
-                self._motion_energy = motion
-
+                self._cached_match = match
                 self.face_detected = match.face_detected
                 self.last_score = match.score
                 self.last_best_template_score = match.best_template_score
@@ -715,8 +762,7 @@ class SecurityGuardianService:
                 if not has_enrolled:
                     self.presence_status = "face_detected" if match.face_detected else "no_profile"
                 elif match.face_detected and match.matched:
-                    # Live owner seen
-                    liveness_ok = (not self.config.strict_liveness) or (self._frozen_streak < 25)
+                    liveness_ok = (not self.config.strict_liveness) or (self._frozen_streak < 75)
                     self.presence_status = "owner"
                     self._intruder_streak = 0
                     if liveness_ok:
@@ -742,7 +788,6 @@ class SecurityGuardianService:
                         self.last_quality_warning = "Static/frozen camera input detected; natural movement required."
                 elif match.face_detected and not match.matched:
                     self._owner_unlock_streak = 0
-                    # Only count as strong stranger if face is reasonably clear & frontal
                     if match.det_score >= 0.55 and match.sharpness >= 15.0 and match.frontal_score >= 0.38:
                         self.presence_status = "unknown"
                         if self.state == "UNLOCKED" and self.config.continuous_guard_enabled and not is_enrolling:
@@ -791,26 +836,10 @@ class SecurityGuardianService:
                 current_state = self.state
                 current_presence = self.presence_status
 
-            overlay_jpeg = self._render_overlay_jpeg(frame, match, current_presence, current_state)
-            with self._frame_lock:
-                self._latest_raw_frame = frame
-                if raw_jpeg:
-                    self._latest_jpeg = raw_jpeg
-                if overlay_jpeg:
-                    self._latest_overlay_jpeg = overlay_jpeg
-
-            # Adaptive sleep: fast scanning when locked or during warning countdown; lighter when comfortably unlocked
-            if current_state == "LOCKED" or current_presence in {"absent", "unknown", "unclear_face"}:
-                target_interval = 0.18
-            else:
-                target_interval = 0.45
-
+            target_interval = 0.14 if (current_state == "LOCKED" or current_presence in {"absent", "unknown", "unclear_face"}) else 0.35
             elapsed = time.time() - loop_start
             if elapsed < target_interval:
                 time.sleep(target_interval - elapsed)
-
-        if cap is not None:
-            cap.release()
 
 
 _guardian_instance: Optional[SecurityGuardianService] = None

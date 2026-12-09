@@ -1,8 +1,7 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   Activity,
   Battery,
-  Camera,
   Eye,
   EyeOff,
   HardDrive,
@@ -14,8 +13,8 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
+import CameraFeed from "@/components/CameraFeed";
 import VortexSpiralLogo from "@/components/VortexSpiralLogo";
-import { getCameraFrameUrl, getCameraStreamUrl } from "@/services/securityService";
 
 export default function LiveTelemetryRail({
   security,
@@ -26,16 +25,6 @@ export default function LiveTelemetryRail({
   onRunCommand,
 }) {
   const [showLiveCam, setShowLiveCam] = useState(false);
-  const [useSnapshotFallback, setUseSnapshotFallback] = useState(false);
-  const [snapshotUrl, setSnapshotUrl] = useState(() => getCameraFrameUrl(true));
-
-  useEffect(() => {
-    if (!showLiveCam || !useSnapshotFallback) return undefined;
-    const timer = setInterval(() => {
-      setSnapshotUrl(getCameraFrameUrl(true));
-    }, 350);
-    return () => clearInterval(timer);
-  }, [showLiveCam, useSnapshotFallback]);
 
   const scorePct = Math.min(100, Math.max(0, Math.round((security?.score || 0) * 100)));
   const thresholdPct = Math.round((security?.config?.unlock_threshold || 0.48) * 100);
@@ -78,19 +67,13 @@ export default function LiveTelemetryRail({
 
         {showLiveCam ? (
           <div className="relative aspect-[4/3] overflow-hidden rounded-xl border border-cyan-400/20 bg-slate-950">
-            {security?.camera_available ? (
-              <img
-                src={useSnapshotFallback ? snapshotUrl : getCameraStreamUrl(true)}
-                alt="Live 24/7 face guard"
-                onError={() => setUseSnapshotFallback(true)}
-                className="h-full w-full object-cover"
-              />
-            ) : (
-              <div className="flex h-full items-center justify-center text-xs text-slate-500">
-                <Camera className="mr-1.5 h-4 w-4" />
-                Camera initializing...
-              </div>
-            )}
+            <CameraFeed
+              active={showLiveCam}
+              overlay
+              fps={14}
+              alt="Live 24/7 face guard"
+              emptyTitle="Starting live camera..."
+            />
           </div>
         ) : null}
 

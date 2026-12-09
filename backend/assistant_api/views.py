@@ -4,6 +4,7 @@ import threading
 import time
 
 from django.conf import settings
+from django.db import close_old_connections
 from django.http import HttpResponse, StreamingHttpResponse
 from django.shortcuts import get_object_or_404
 from rest_framework import status
@@ -55,6 +56,24 @@ def get_speech_transcription_service() -> SpeechTranscriptionService:
     return _speech_service
 
 
+def _schedule_message_embeddings(pairs: list[tuple[int, str]], assistant_service: AssistantService) -> None:
+    """Compute and backfill message embeddings in the background so chat/actions never wait on SentenceTransformer."""
+    if not pairs or "test" in str(settings.DATABASES.get("default", {}).get("NAME", "")).lower():
+        return
+
+    def _worker() -> None:
+        try:
+            close_old_connections()
+            for msg_id, text in pairs:
+                vec = assistant_service.build_embedding(text)
+                if vec:
+                    Message.objects.filter(pk=msg_id).update(embedding=vec)
+        except Exception:
+            pass
+        finally:
+            close_old_connections()
+
+    threading.Thread(target=_worker, name="vortex-embed-backfill", daemon=True).start()
 def _locked_response() -> Response | None:
     if not getattr(settings, "VORTEX_SECURITY_ENABLED", True):
         return None
@@ -244,7 +263,7 @@ class ChatView(APIView):
             session_id=requested_session_id or str(conversation.id),
             role=Message.ROLE_USER,
             content=user_text,
-            embedding=assistant_service.build_embedding(user_text),
+            embedding=None,
             metadata={
                 "mode": mode,
                 "memory_enabled": memory_enabled,
@@ -273,7 +292,7 @@ class ChatView(APIView):
             session_id=requested_session_id or str(conversation.id),
             role=Message.ROLE_ASSISTANT,
             content=reply.content,
-            embedding=assistant_service.build_embedding(reply.content),
+            embedding=None,
             metadata={
                 "mode": mode,
                 "memory_enabled": memory_enabled,
@@ -283,6 +302,12 @@ class ChatView(APIView):
                 "tools_used": [tool.name for tool in reply.tool_results if tool.success],
             },
         )
+
+        if memory_enabled:
+            _schedule_message_embeddings(
+                [(user_message.pk, user_text), (assistant_message.pk, reply.content)],
+                assistant_service,
+            )
 
         response_data = {
             "conversation": ConversationSerializer(conversation).data,
@@ -495,8 +520,11 @@ class SecurityFrameView(APIView):
 
     def get(self, request):
         overlay = request.query_params.get("overlay", "1") != "0"
-        jpeg = get_security_guardian().get_latest_jpeg(overlay=overlay)
+        last_seq = request.query_params.get("last_seq")
+        jpeg, seq = get_security_guardian().get_latest_jpeg_with_seq(overlay=overlay)
         if not jpeg:
+            return Response(status=status.HTTP_204_NO_CONTENT)
+        if last_seq is not None and str(seq) == str(last_seq):
             return Response(status=status.HTTP_204_NO_CONTENT)
         response = HttpResponse(jpeg, content_type="image/jpeg")
         response["Cache-Control"] = "no-store, no-cache, must-revalidate"

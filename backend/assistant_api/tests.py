@@ -25,10 +25,16 @@ from assistant_api.tools.system_health import SystemHealthTool
 from assistant_api.tools.wikipedia import WikipediaTool
 from vortex.core.face_engine import (
     DetectedFace,
+    FaceMatchResult,
     FaceRecognitionEngine,
     analyze_frame_quality,
     enhance_webcam_frame,
     l2_normalize,
+)
+from vortex.core.liveness import (
+    FacialGeometry,
+    LivenessChallengeTracker,
+    PassiveSpoofDetector,
 )
 
 
@@ -170,11 +176,14 @@ class SecurityGuardianAndAPITests(TestCase):
             # Settings update persists
             cfg_res = self.client.post(
                 "/api/security/settings/",
-                {"absence_lock_seconds": 12.0, "unlock_threshold": 0.43},
+                {"absence_lock_seconds": 12.0, "unlock_threshold": 0.43, "liveness_mode": "passive"},
                 format="json",
             )
             self.assertEqual(cfg_res.status_code, 200)
             self.assertEqual(cfg_res.json()["security"]["config"]["absence_lock_seconds"], 12.0)
+            self.assertEqual(cfg_res.json()["security"]["config"]["liveness_mode"], "passive")
+            cfg_back = self.client.post("/api/security/settings/", {"liveness_mode": "challenge"}, format="json")
+            self.assertEqual(cfg_back.json()["security"]["config"]["liveness_mode"], "challenge")
 
             # Manual lock re-blocks chat
             lock_res = self.client.post("/api/security/lock/", {"reason": "manual_lock"}, format="json")
@@ -459,6 +468,169 @@ class SpeechGuardTests(TestCase):
 
         wiki = WikipediaTool()
         self.assertEqual(wiki._clean_search_query("reply in one short sentence: what is the capital of France?"), "capital of France")
+
+
+class LivenessAndAntiSpoofTests(TestCase):
+    def test_passive_spoof_blocks_held_bezel_card_but_allows_natural_sway(self) -> None:
+        detector = PassiveSpoofDetector()
+        rng = np.random.default_rng(11)
+        bg = np.clip(60 + rng.normal(0, 7, (480, 640, 3)), 0, 255).astype(np.uint8)
+
+        # Simulated real person sitting in front of textured static room background
+        f1 = bg.copy()
+        cv2.ellipse(f1, (320, 240), (72, 95), 0, 0, 360, (145, 175, 210), -1)
+        cv2.circle(f1, (295, 220), 7, (40, 40, 40), -1)
+        cv2.circle(f1, (345, 220), 7, (40, 40, 40), -1)
+
+        f2 = bg.copy()
+        cv2.ellipse(f2, (325, 240), (72, 95), 0, 0, 360, (145, 175, 210), -1)
+        cv2.circle(f2, (300, 220), 7, (40, 40, 40), -1)
+        cv2.circle(f2, (350, 220), 7, (40, 40, 40), -1)
+
+        detector.analyze(f1, [248, 145, 392, 335])
+        live_res = detector.analyze(f2, [253, 145, 397, 335])
+        self.assertFalse(live_res.spoof_suspected)
+        self.assertLess(live_res.held_card_coupling, 0.35)
+
+        # Simulated handheld phone photo with crisp rectangular bezel & moving card border
+        detector.reset()
+        phone1 = bg.copy()
+        cv2.rectangle(phone1, (205, 95), (435, 385), (15, 15, 20), -1)
+        cv2.rectangle(phone1, (215, 105), (425, 375), (210, 220, 245), -1)
+        cv2.ellipse(phone1, (320, 240), (72, 95), 0, 0, 360, (150, 175, 225), -1)
+        cv2.circle(phone1, (295, 220), 7, (40, 40, 40), -1)
+        cv2.circle(phone1, (345, 220), 7, (40, 40, 40), -1)
+        cv2.ellipse(phone1, (320, 275), (18, 5), 0, 0, 360, (90, 90, 160), -1)
+
+        phone2 = bg.copy()
+        cv2.rectangle(phone2, (214, 98), (444, 388), (15, 15, 20), -1)
+        cv2.rectangle(phone2, (224, 108), (434, 378), (210, 220, 245), -1)
+        cv2.ellipse(phone2, (329, 243), (72, 95), 0, 0, 360, (150, 175, 225), -1)
+        cv2.circle(phone2, (304, 223), 7, (40, 40, 40), -1)
+        cv2.circle(phone2, (354, 223), 7, (40, 40, 40), -1)
+        cv2.ellipse(phone2, (329, 278), (18, 5), 0, 0, 360, (90, 90, 160), -1)
+
+        detector.analyze(phone1, [248, 145, 392, 335])
+        phone_res = detector.analyze(phone2, [257, 148, 401, 338])
+        self.assertGreater(phone_res.enclosed_bezel_score, 0.65)
+        self.assertGreater(phone_res.held_card_coupling, 0.60)
+        self.assertTrue(phone_res.spoof_suspected)
+
+    def test_liveness_challenge_blocks_static_photo_and_unlocks_only_on_real_action(self) -> None:
+        base = FacialGeometry(
+            ear_left=0.34,
+            ear_right=0.35,
+            ear_mean=0.345,
+            eye_brightness=110.0,
+            yaw_ratio=0.0,
+            pitch_ratio=0.52,
+            face_center=(320.0, 240.0),
+            face_width=150.0,
+            used_106=True,
+        )
+
+        # 1. Blink verification + rejection of finger darkening over eye
+        tracker = LivenessChallengeTracker(timeout_seconds=1.5)
+        tracker.start(base, forced_action="blink", now=10.0)
+        darkened = FacialGeometry(0.15, 0.15, 0.15, 30.0, 0.0, 0.52, (320.0, 240.0), 150.0, used_106=True)
+        step_dark = tracker.update(darkened, now=10.2)
+        self.assertFalse(step_dark.passed)
+
+        dipped = FacialGeometry(0.16, 0.16, 0.16, 108.0, 0.0, 0.52, (320.0, 240.0), 150.0, used_106=True)
+        reopen = FacialGeometry(0.34, 0.34, 0.34, 110.0, 0.0, 0.52, (320.0, 240.0), 150.0, used_106=True)
+        self.assertFalse(tracker.update(dipped, now=10.4).passed)
+        self.assertTrue(tracker.update(reopen, now=10.6).passed)
+
+        # 2. Rotating flat photo leaves yaw_ratio constant and times out; real 3D turn passes
+        tracker_turn = LivenessChallengeTracker(timeout_seconds=1.0)
+        tracker_turn.start(base, forced_action="turn_side", now=20.0)
+        flat_tilt = FacialGeometry(0.34, 0.34, 0.34, 110.0, 0.02, 0.52, (322.0, 240.0), 145.0, used_106=True)
+        self.assertFalse(tracker_turn.update(flat_tilt, now=20.5).passed)
+        step_timeout = tracker_turn.update(flat_tilt, now=21.2)
+        self.assertFalse(step_timeout.passed)
+        self.assertTrue(step_timeout.failed)
+
+        tracker_turn2 = LivenessChallengeTracker(timeout_seconds=5.0)
+        tracker_turn2.start(base, forced_action="turn_side", now=30.0)
+        real_turn = FacialGeometry(0.33, 0.33, 0.33, 110.0, 0.19, 0.52, (322.0, 240.0), 148.0, used_106=True)
+        self.assertFalse(tracker_turn2.update(real_turn, now=30.2).passed)
+        self.assertTrue(tracker_turn2.update(real_turn, now=30.4).passed)
+
+    @override_settings(VORTEX_SECURITY_ENABLED=True, VORTEX_LOCK_ON_STARTUP=True)
+    def test_guardian_blocks_static_image_and_unlocks_only_after_challenge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            owner_vec = l2_normalize(np.ones(512, dtype=np.float32))
+            np.save(data_dir / "faceprint.npy", owner_vec)
+
+            guardian = SecurityGuardianService(data_dir=data_dir)
+            guardian.start = lambda: None  # type: ignore[method-assign]
+            self.assertEqual(guardian.state, "LOCKED")
+
+            frame = np.full((480, 640, 3), 120, dtype=np.uint8)
+            kps5 = np.array([[290, 210], [350, 210], [320, 245], [295, 290], [345, 290]], dtype=np.float32)
+            match_owner = FaceMatchResult(
+                matched=True,
+                score=0.82,
+                best_template_score=0.82,
+                top_k_score=0.82,
+                centroid_score=0.82,
+                face_detected=True,
+                det_score=0.95,
+                sharpness=50.0,
+                frontal_score=0.92,
+                bbox=[240, 140, 400, 340],
+                landmarks_5=kps5,
+            )
+            fast_face = DetectedFace(
+                bbox=np.array([240, 140, 400, 340], dtype=np.float32),
+                det_score=0.95,
+                landmarks=kps5,
+                area=160 * 200,
+                sharpness=50.0,
+                brightness=120.0,
+                frontal_score=0.92,
+            )
+            static_geom = FacialGeometry(0.34, 0.34, 0.34, 110.0, 0.0, 0.52, (320.0, 240.0), 160.0, used_106=True)
+
+            with (
+                patch.object(guardian.engine, "match_frame", return_value=match_owner),
+                patch.object(guardian.engine, "detect_fast_face", return_value=fast_face),
+                patch.object(guardian.engine, "extract_facial_geometry", return_value=static_geom),
+            ):
+                # Frame 1 initiates challenge; stays LOCKED!
+                guardian.evaluate_frame(frame, now=100.0)
+                self.assertEqual(guardian.state, "LOCKED")
+                self.assertTrue(guardian.liveness_challenge.active)
+                action = guardian.liveness_challenge.action
+
+                # Repeated motionless photo frames NEVER unlock
+                guardian.evaluate_frame(frame, now=100.4)
+                guardian.evaluate_frame(frame, now=100.8)
+                self.assertEqual(guardian.state, "LOCKED")
+
+            # Now simulate genuine live response matching whichever random action was issued
+            if action == "blink":
+                seq = [
+                    FacialGeometry(0.14, 0.14, 0.14, 108.0, 0.0, 0.52, (320.0, 240.0), 160.0, used_106=True),
+                    FacialGeometry(0.34, 0.34, 0.34, 110.0, 0.0, 0.52, (320.0, 240.0), 160.0, used_106=True),
+                ]
+            elif action == "turn_side":
+                g = FacialGeometry(0.34, 0.34, 0.34, 110.0, 0.20, 0.52, (320.0, 240.0), 160.0, used_106=True)
+                seq = [g, g]
+            else:
+                g = FacialGeometry(0.34, 0.34, 0.34, 110.0, 0.0, 0.68, (320.0, 240.0), 160.0, used_106=True)
+                seq = [g, g]
+
+            with (
+                patch.object(guardian.engine, "match_frame", return_value=match_owner),
+                patch.object(guardian.engine, "detect_fast_face", return_value=fast_face),
+                patch.object(guardian.engine, "extract_facial_geometry", side_effect=seq),
+            ):
+                guardian.evaluate_frame(frame, now=101.0)
+                guardian.evaluate_frame(frame, now=101.2)
+                self.assertEqual(guardian.state, "UNLOCKED")
+                self.assertIn("Liveness + Face verified", guardian.last_message)
 
 
 

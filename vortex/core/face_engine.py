@@ -10,6 +10,12 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
+from vortex.core.liveness import (
+    FacialGeometry,
+    Landmark106Analyzer,
+    compute_facial_geometry,
+)
+
 
 ARCFACE_DST = np.array(
     [
@@ -72,6 +78,7 @@ class FaceMatchResult:
     sharpness: float = 0.0
     frontal_score: float = 0.0
     bbox: Optional[list[int]] = None
+    landmarks_5: Optional[np.ndarray] = None
     quality_warning: str = ""
     enhancement_used: str = "none"
 
@@ -466,6 +473,7 @@ class FaceRecognitionEngine:
         self._gallery_lock = threading.Lock()
         self._detector: Optional[SCRFDDetector] = None
         self._embedder: Optional[ArcFaceEmbedder] = None
+        self._landmark_106: Optional[Landmark106Analyzer] = None
         self._models_error: str = ""
         self._gallery: Optional[FaceGallery] = None
 
@@ -485,6 +493,9 @@ class FaceRecognitionEngine:
             try:
                 self._detector = SCRFDDetector(model_dir / "det_10g.onnx")
                 self._embedder = ArcFaceEmbedder(model_dir / "w600k_r50.onnx")
+                lm_106_path = model_dir / "2d106det.onnx"
+                if lm_106_path.is_file():
+                    self._landmark_106 = Landmark106Analyzer(lm_106_path)
                 self._models_error = ""
                 return True, ""
             except Exception as exc:
@@ -597,8 +608,42 @@ class FaceRecognitionEngine:
     def has_enrolled_face(self) -> bool:
         return self.load_gallery().count > 0
 
+    def has_106_landmarks(self) -> bool:
+        return self._landmark_106 is not None
+
     def get_template_count(self) -> int:
         return self.load_gallery().count
+
+    def detect_fast_face(self, frame_bgr: np.ndarray) -> Optional[DetectedFace]:
+        """Fast SCRFD pass (320x320) without ArcFace embedding for 20 Hz liveness tracking."""
+        ok, _ = self.ensure_models()
+        if not ok or self._detector is None:
+            return None
+        enhanced, _ = enhance_webcam_frame(frame_bgr, strength="auto")
+        faces = self._detector.detect(enhanced, input_size=(320, 320), score_thresh=0.40)
+        if not faces:
+            faces = self._detector.detect(enhanced, input_size=(640, 640), score_thresh=0.38)
+        return faces[0] if faces else None
+
+    def extract_facial_geometry(
+        self,
+        frame_bgr: np.ndarray,
+        bbox: np.ndarray | list[int] | list[float],
+        *,
+        landmarks_5: Optional[np.ndarray] = None,
+    ) -> FacialGeometry:
+        pts_106 = None
+        if self._landmark_106 is not None:
+            try:
+                pts_106 = self._landmark_106.predict(frame_bgr, bbox)
+            except Exception:
+                pts_106 = None
+        return compute_facial_geometry(
+            frame_bgr,
+            bbox,
+            landmarks_106=pts_106,
+            landmarks_5=landmarks_5,
+        )
 
     def detect_and_embed(
         self,
@@ -738,6 +783,7 @@ class FaceRecognitionEngine:
             sharpness=face.sharpness,
             frontal_score=face.frontal_score,
             bbox=[int(round(v)) for v in face.bbox.tolist()],
+            landmarks_5=face.landmarks.copy() if face.landmarks is not None else None,
             quality_warning=quality_warning,
             enhancement_used=enh_mode,
         )

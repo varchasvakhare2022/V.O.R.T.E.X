@@ -15,6 +15,8 @@ function formatLockReason(reason) {
       return "Locked after owner stepped away";
     case "unauthorized_face":
       return "Locked: unrecognized person detected";
+    case "spoof_detected":
+      return "Locked: photo or screen presentation detected";
     case "camera_obstructed":
       return "Locked: camera lens obstructed or too dark";
     case "camera_unavailable":
@@ -75,8 +77,13 @@ export default function SecurityLockOverlay({
 
   const scorePct = Math.min(100, Math.max(0, Math.round((security?.score || 0) * 100)));
   const thresholdPct = Math.round((security?.config?.unlock_threshold || 0.45) * 100);
+  const liveness = security?.liveness || {};
+  const challengePct = Math.min(100, Math.max(0, Math.round((liveness.challenge_progress || 0) * 100)));
   const lockCoreState =
-    security?.presence_status === "unknown" || security?.presence_status === "obstructed"
+    security?.presence_status === "unknown" ||
+    security?.presence_status === "obstructed" ||
+    security?.presence_status === "spoof" ||
+    liveness.spoof_suspected
       ? "warning"
       : security?.presence_status === "owner"
         ? "listening"
@@ -127,19 +134,62 @@ export default function SecurityLockOverlay({
             <div className="absolute bottom-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-slate-950/80 px-4 py-2.5 text-xs backdrop-blur-md">
               <span className="inline-flex items-center gap-2 text-cyan-200">
                 <Eye className="h-3.5 w-3.5" />
-                {security?.presence_status === "owner"
-                  ? "Owner face matched — verifying..."
-                  : security?.presence_status === "unknown"
-                    ? "Unrecognized face in frame"
-                    : security?.presence_status === "obstructed"
-                      ? "Camera obstructed / too dark"
-                      : "Scanning for your face..."}
+                {liveness.spoof_suspected || security?.presence_status === "spoof"
+                  ? "Photo or screen detected — use your live face"
+                  : liveness.challenge_active
+                    ? liveness.challenge_prompt || "Complete liveness check..."
+                    : security?.presence_status === "owner"
+                      ? "Owner face matched — verifying..."
+                      : security?.presence_status === "unknown"
+                        ? "Unrecognized face in frame"
+                        : security?.presence_status === "obstructed"
+                          ? "Camera obstructed / too dark"
+                          : "Scanning for your face..."}
               </span>
               <span className="text-slate-300">
                 Brightness {security?.brightness ?? "--"} · Mode {security?.enhancement_used ?? "auto"}
               </span>
             </div>
           </div>
+
+          {liveness.spoof_suspected || security?.presence_status === "spoof" ? (
+            <div className="rounded-2xl border border-rose-400/45 bg-rose-500/12 p-4">
+              <div className="flex items-center justify-between text-xs uppercase tracking-[0.14em] text-rose-200">
+                <span className="inline-flex items-center gap-2 font-semibold">
+                  <ShieldAlert className="h-4 w-4" />
+                  Anti-Photo Shield Triggered
+                </span>
+                <span>Spoof risk {Math.round((liveness.spoof_risk || 0) * 100)}%</span>
+              </div>
+              <p className="mt-1.5 text-xs text-rose-100/90">
+                {liveness.spoof_reason ||
+                  "Static image, phone display, or rigid card movement blocked. Look directly into the webcam."}
+              </p>
+            </div>
+          ) : liveness.challenge_active ? (
+            <div className="space-y-2 rounded-2xl border border-emerald-400/40 bg-emerald-500/10 p-4">
+              <div className="flex items-center justify-between text-xs uppercase tracking-[0.14em] text-emerald-200">
+                <span className="font-semibold">
+                  Live Check:{" "}
+                  {liveness.challenge_action === "blink"
+                    ? "Blink Once"
+                    : liveness.challenge_action === "turn_side"
+                      ? "3D Head Turn"
+                      : "3D Head Nod"}
+                </span>
+                <span>{liveness.challenge_seconds_left ?? 0}s left</span>
+              </div>
+              <div className="text-sm font-medium text-white">
+                {liveness.challenge_prompt || "Follow prompt on screen"}
+              </div>
+              <div className="h-2 overflow-hidden rounded-full bg-slate-900">
+                <div
+                  className="h-full bg-gradient-to-r from-cyan-400 to-emerald-400 transition-all duration-150"
+                  style={{ width: `${challengePct}%` }}
+                />
+              </div>
+            </div>
+          ) : null}
 
           <div className="space-y-2 rounded-2xl border border-white/10 bg-white/[0.03] p-4">
             <div className="flex items-center justify-between text-xs uppercase tracking-[0.12em] text-slate-300">
@@ -197,6 +247,16 @@ export default function SecurityLockOverlay({
                 </div>
                 <div className="rounded-xl border border-white/8 bg-slate-950/50 px-3 py-2">
                   Models: <span className="text-slate-100">{security?.models_ready ? "ArcFace Ready" : "Loading"}</span>
+                </div>
+                <div className="col-span-2 rounded-xl border border-white/8 bg-slate-950/50 px-3 py-2 flex items-center justify-between">
+                  <span>Anti-Photo Liveness</span>
+                  <span className="text-cyan-200">
+                    {liveness.mode === "challenge"
+                      ? "Active Challenge (Blink / 3D Head)"
+                      : liveness.mode === "passive"
+                        ? "Passive Anti-Spoof"
+                        : "Off (Similarity Only)"}
+                  </span>
                 </div>
               </div>
               {security?.profile_source === "legacy_faceprint" ? (

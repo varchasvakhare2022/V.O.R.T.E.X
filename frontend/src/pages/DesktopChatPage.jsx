@@ -362,7 +362,7 @@ export default function DesktopChatPage() {
           status?.seconds_until_lock !== null &&
           status?.seconds_until_lock !== undefined &&
           status.seconds_until_lock < (status?.config?.absence_lock_seconds ?? 8) - 1;
-        nextDelay = lockedNow || status?.enrolling || absentCountdown ? 550 : 1400;
+        nextDelay = lockedNow ? 320 : status?.enrolling || absentCountdown ? 550 : 1400;
       } catch (err) {
         if (active) {
           setSecurityError(err.message || "Waiting for security service...");
@@ -593,7 +593,7 @@ export default function DesktopChatPage() {
     if (security.event.id <= lastSecurityEventIdRef.current) return;
     lastSecurityEventIdRef.current = security.event.id;
     const kind = security.event.kind || "";
-    if (kind.includes("warning") || kind.includes("locked") || kind.includes("intruder")) {
+    if (kind.includes("warning") || kind.includes("locked") || kind.includes("intruder") || kind.includes("spoof") || kind.includes("failed")) {
       vortexCues.alert();
     }
     if (security.event.speech) {

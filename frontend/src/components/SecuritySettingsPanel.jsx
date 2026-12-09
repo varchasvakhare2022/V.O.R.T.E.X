@@ -52,7 +52,7 @@ export default function SecuritySettingsPanel({
   const [absenceSeconds, setAbsenceSeconds] = useState(8);
   const [lockOnStartup, setLockOnStartup] = useState(true);
   const [continuousGuard, setContinuousGuard] = useState(true);
-  const [strictLiveness, setStrictLiveness] = useState(true);
+  const [livenessMode, setLivenessMode] = useState("challenge");
   const [cameraIndex, setCameraIndex] = useState(0);
 
   const [openAtLogin, setOpenAtLogin] = useState(false);
@@ -67,7 +67,7 @@ export default function SecuritySettingsPanel({
       setAbsenceSeconds(cfg.absence_lock_seconds ?? 8);
       setLockOnStartup(cfg.lock_on_startup ?? true);
       setContinuousGuard(cfg.continuous_guard_enabled ?? true);
-      setStrictLiveness(cfg.strict_liveness ?? true);
+      setLivenessMode(cfg.liveness_mode ?? (cfg.strict_liveness === false ? "off" : "challenge"));
       setCameraIndex(cfg.camera_index ?? 0);
     }
 
@@ -208,7 +208,8 @@ export default function SecuritySettingsPanel({
         absence_lock_seconds: absenceSeconds,
         lock_on_startup: lockOnStartup,
         continuous_guard_enabled: continuousGuard,
-        strict_liveness: strictLiveness,
+        strict_liveness: livenessMode !== "off",
+        liveness_mode: livenessMode,
         camera_index: cameraIndex,
       });
       setFeedback(res.detail || "Security settings updated.");
@@ -572,19 +573,39 @@ export default function SecuritySettingsPanel({
                   >
                     24/7 Face Guard: {continuousGuard ? "ON" : "OFF"}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setStrictLiveness((v) => !v)}
-                    className={`rounded-lg border px-3 py-2 text-left ${
-                      strictLiveness
-                        ? "border-cyan-400/40 bg-cyan-400/10 text-cyan-100"
-                        : "border-white/10 text-slate-400"
-                    }`}
-                  >
-                    Anti-Freeze Liveness: {strictLiveness ? "ON" : "OFF"}
-                  </button>
-                  <label className="flex items-center justify-between rounded-lg border border-white/10 px-3 py-2 text-slate-300">
-                    <span>Cam #</span>
+                  <label className="col-span-2 block space-y-1.5 rounded-lg border border-white/10 bg-slate-950/50 p-3">
+                    <div className="flex items-center justify-between text-slate-200">
+                      <span>Anti-Photo & Liveness Mode</span>
+                      <span className="text-[11px] text-cyan-200">
+                        {security?.liveness?.landmarks_106_ready ? "106-pt Eye + 3D Active" : "5-pt 3D Active"}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5 pt-1">
+                      {[
+                        { id: "challenge", label: "Active Challenge" },
+                        { id: "passive", label: "Passive Guard" },
+                        { id: "off", label: "Off" },
+                      ].map((modeOpt) => (
+                        <button
+                          key={modeOpt.id}
+                          type="button"
+                          onClick={() => setLivenessMode(modeOpt.id)}
+                          className={`rounded-md border px-2 py-1.5 text-center transition ${
+                            livenessMode === modeOpt.id
+                              ? "border-cyan-300/60 bg-cyan-400/20 font-medium text-cyan-100"
+                              : "border-white/10 text-slate-400 hover:text-slate-200"
+                          }`}
+                        >
+                          {modeOpt.label}
+                        </button>
+                      ))}
+                    </div>
+                    <span className="block text-[11px] text-slate-400">
+                      Active Challenge blocks printed photos, phone screens, and videos with a quick randomized blink or 3D head turn.
+                    </span>
+                  </label>
+                  <label className="col-span-2 flex items-center justify-between rounded-lg border border-white/10 px-3 py-2 text-slate-300">
+                    <span>Camera Index</span>
                     <input
                       type="number"
                       min="0"

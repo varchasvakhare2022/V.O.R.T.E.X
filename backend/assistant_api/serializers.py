@@ -80,3 +80,4 @@ class SecuritySettingsSerializer(serializers.Serializer):
     lock_on_startup = serializers.BooleanField(required=False)
     continuous_guard_enabled = serializers.BooleanField(required=False)
     strict_liveness = serializers.BooleanField(required=False)
+    liveness_mode = serializers.ChoiceField(choices=["challenge", "passive", "off"], required=False)

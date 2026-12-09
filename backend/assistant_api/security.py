@@ -22,6 +22,13 @@ from vortex.core.face_engine import (
     analyze_frame_quality,
     l2_normalize,
 )
+from vortex.core.liveness import (
+    ChallengeStepResult,
+    FacialGeometry,
+    LivenessChallengeTracker,
+    PassiveSpoofDetector,
+    PassiveSpoofResult,
+)
 
 
 DEFAULT_CONFIG_PATH = Path(settings.REPO_ROOT) / "data" / "security_config.json"
@@ -40,6 +47,7 @@ class SecurityConfig:
     lock_on_startup: bool = bool(getattr(settings, "VORTEX_LOCK_ON_STARTUP", True))
     continuous_guard_enabled: bool = True
     strict_liveness: bool = True
+    liveness_mode: str = str(getattr(settings, "VORTEX_LIVENESS_MODE", "challenge"))
 
 
 def _hash_pin(pin: str, salt_hex: str) -> str:
@@ -167,6 +175,26 @@ class SecurityGuardianService:
         self._frame_seq: int = 0
         self._cached_match: Optional[FaceMatchResult] = None
 
+        self.spoof_detector = PassiveSpoofDetector()
+        self.liveness_challenge = LivenessChallengeTracker(timeout_seconds=7.5)
+        self.last_passive_spoof: PassiveSpoofResult = PassiveSpoofResult(False, 0.0, 0.0, 0.0, 0.0)
+        self.last_geometry: Optional[FacialGeometry] = None
+        self.last_challenge_status: dict = {
+            "active": False,
+            "action": "",
+            "prompt": "",
+            "progress": 0.0,
+            "seconds_left": 0.0,
+        }
+        self._spoof_streak: int = 0
+        self._liveness_cooldown_until: float = 0.0
+        self._last_spoof_speech_at: float = 0.0
+        self._last_challenge_speech_at: float = 0.0
+        self._challenge_absent_since: float = 0.0
+        self._unlocked_static_since: float = 0.0
+        self._unlocked_ear_history: list[float] = []
+        self._unlocked_pose_history: list[tuple[float, float]] = []
+
         self._running: bool = False
         self._grab_thread: Optional[threading.Thread] = None
         self._thread: Optional[threading.Thread] = None
@@ -271,6 +299,23 @@ class SecurityGuardianService:
                 "pin_cooldown_seconds": max(0.0, round(self._pin_cooldown_until - now, 1)),
                 "seconds_until_lock": round(seconds_until_lock, 1) if seconds_until_lock is not None else None,
                 "enrolling": now < self._enrolling_until,
+                "liveness": {
+                    "mode": self.config.liveness_mode,
+                    "landmarks_106_ready": self.engine.has_106_landmarks(),
+                    "challenge_active": bool(self.last_challenge_status.get("active", False)),
+                    "challenge_action": self.last_challenge_status.get("action", ""),
+                    "challenge_prompt": self.last_challenge_status.get("prompt", ""),
+                    "challenge_progress": round(float(self.last_challenge_status.get("progress", 0.0)), 2),
+                    "challenge_seconds_left": round(float(self.last_challenge_status.get("seconds_left", 0.0)), 1),
+                    "spoof_suspected": bool(self.last_passive_spoof.spoof_suspected),
+                    "spoof_risk": round(float(self.last_passive_spoof.spoof_risk), 3),
+                    "spoof_reason": self.last_passive_spoof.reason,
+                    "spoof_signals": list(self.last_passive_spoof.signals),
+                    "cooldown_seconds": max(0.0, round(self._liveness_cooldown_until - now, 1)),
+                    "ear": round(float(self.last_geometry.ear_mean), 3)
+                    if (self.last_geometry is not None and self.last_geometry.used_106)
+                    else None,
+                },
                 "event": {
                     "id": self._event_seq,
                     "kind": self._last_event_kind,
@@ -286,6 +331,7 @@ class SecurityGuardianService:
                     "lock_on_startup": self.config.lock_on_startup,
                     "continuous_guard_enabled": self.config.continuous_guard_enabled,
                     "strict_liveness": self.config.strict_liveness,
+                    "liveness_mode": self.config.liveness_mode,
                 },
             }
 
@@ -308,6 +354,24 @@ class SecurityGuardianService:
         self._last_event_kind = kind
         self._last_event_speech = speech
 
+    def _reset_liveness_tracking(self) -> None:
+        self.liveness_challenge.reset()
+        self.spoof_detector.reset()
+        self.last_passive_spoof = PassiveSpoofResult(False, 0.0, 0.0, 0.0, 0.0)
+        self.last_challenge_status = {
+            "active": False,
+            "action": "",
+            "prompt": "",
+            "progress": 0.0,
+            "seconds_left": 0.0,
+        }
+        self._spoof_streak = 0
+        self._liveness_cooldown_until = 0.0
+        self._challenge_absent_since = 0.0
+        self._unlocked_static_since = 0.0
+        self._unlocked_ear_history.clear()
+        self._unlocked_pose_history.clear()
+
     def lock_now(self, reason: str = "manual_lock", message: str = "Laptop locked by VORTEX.") -> dict:
         with self._state_lock:
             self.state = "LOCKED"
@@ -319,6 +383,7 @@ class SecurityGuardianService:
             self._absence_warned = False
             self._intruder_warned = False
             self._enrolling_until = 0.0
+            self._reset_liveness_tracking()
             self._emit_event("locked_manual", "Locking laptop now.")
         return self.get_status()
 
@@ -362,6 +427,7 @@ class SecurityGuardianService:
                 self._owner_unlock_streak = 0
                 self._absence_warned = False
                 self._intruder_warned = False
+                self._reset_liveness_tracking()
                 self._emit_event("unlocked_pin", "Backup PIN verified. Laptop unlocked.")
             return True, "Unlocked via backup PIN.", self.get_status()
 
@@ -408,8 +474,21 @@ class SecurityGuardianService:
             self.config.lock_on_startup = bool(payload["lock_on_startup"])
         if "continuous_guard_enabled" in payload:
             self.config.continuous_guard_enabled = bool(payload["continuous_guard_enabled"])
-        if "strict_liveness" in payload:
-            self.config.strict_liveness = bool(payload["strict_liveness"])
+        if "liveness_mode" in payload:
+            mode = str(payload["liveness_mode"]).strip().lower()
+            if mode in {"challenge", "passive", "off"}:
+                self.config.liveness_mode = mode
+                self.config.strict_liveness = mode != "off"
+        elif "strict_liveness" in payload:
+            strict = bool(payload["strict_liveness"])
+            self.config.strict_liveness = strict
+            if not strict:
+                self.config.liveness_mode = "off"
+            elif self.config.liveness_mode == "off":
+                self.config.liveness_mode = "challenge"
+
+        if self.config.liveness_mode not in {"challenge", "passive", "off"}:
+            self.config.liveness_mode = "challenge" if self.config.strict_liveness else "off"
 
         self._save_config()
         return True, "Security settings updated.", self.get_status()
@@ -538,11 +617,17 @@ class SecurityGuardianService:
         match: Optional[FaceMatchResult],
         presence: str,
         state: str,
+        *,
+        liveness_hud: Optional[dict] = None,
     ) -> bytes:
         vis = frame_bgr.copy()
+        spoof_suspected = bool(liveness_hud and liveness_hud.get("spoof_suspected"))
         if match is not None and match.bbox is not None:
             x1, y1, x2, y2 = match.bbox
-            if presence == "owner":
+            if spoof_suspected or presence == "spoof":
+                color = (60, 60, 255)  # sharp red in BGR
+                tag = f"SPOOF BLOCKED {match.score:.2f}"
+            elif presence == "owner":
                 color = (238, 211, 34)  # cyan-teal in BGR
                 tag = f"OWNER {match.score:.2f}"
             elif presence == "unknown":
@@ -563,6 +648,12 @@ class SecurityGuardianService:
                 cv2.LINE_AA,
             )
 
+        if liveness_hud and liveness_hud.get("landmarks_106") is not None and liveness_hud.get("challenge_active"):
+            pts = liveness_hud["landmarks_106"]
+            for idx in (35, 39, 40, 33, 89, 93, 94, 87, 86):
+                px, py = int(round(pts[idx, 0])), int(round(pts[idx, 1]))
+                cv2.circle(vis, (px, py), 2, (160, 255, 110), -1, cv2.LINE_AA)
+
         badge = f"{state} | {presence.upper()}"
         cv2.putText(
             vis,
@@ -574,6 +665,36 @@ class SecurityGuardianService:
             2,
             cv2.LINE_AA,
         )
+
+        if spoof_suspected:
+            cv2.putText(
+                vis,
+                "ANTI-PHOTO GUARD: LIVE FACE REQUIRED",
+                (12, 50),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.52,
+                (80, 80, 255),
+                2,
+                cv2.LINE_AA,
+            )
+        elif liveness_hud and liveness_hud.get("challenge_active"):
+            prog = float(liveness_hud.get("challenge_progress", 0.0))
+            prompt = str(liveness_hud.get("challenge_prompt", "Liveness check active"))[:48]
+            cv2.putText(
+                vis,
+                prompt,
+                (12, 50),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.52,
+                (120, 245, 200),
+                2,
+                cv2.LINE_AA,
+            )
+            bar_w = int(round(160 * max(0.0, min(1.0, prog))))
+            cv2.rectangle(vis, (12, 60), (172, 68), (50, 60, 90), -1)
+            if bar_w > 0:
+                cv2.rectangle(vis, (12, 60), (12 + bar_w, 68), (110, 240, 180), -1)
+
         ok, buf = cv2.imencode(".jpg", vis, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
         return buf.tobytes() if ok else b""
 
@@ -687,7 +808,20 @@ class SecurityGuardianService:
                     cached_match = self._cached_match
                     current_state = self.state
                     current_presence = self.presence_status
-                overlay_jpeg = self._render_overlay_jpeg(frame, cached_match, current_presence, current_state)
+                    liveness_hud = {
+                        "challenge_active": bool(self.last_challenge_status.get("active")),
+                        "challenge_prompt": self.last_challenge_status.get("prompt", ""),
+                        "challenge_progress": self.last_challenge_status.get("progress", 0.0),
+                        "spoof_suspected": self.last_passive_spoof.spoof_suspected,
+                        "landmarks_106": self.last_geometry.landmarks_106 if self.last_geometry else None,
+                    }
+                overlay_jpeg = self._render_overlay_jpeg(
+                    frame,
+                    cached_match,
+                    current_presence,
+                    current_state,
+                    liveness_hud=liveness_hud,
+                )
 
             with self._frame_lock:
                 self._latest_raw_frame = frame
@@ -703,6 +837,356 @@ class SecurityGuardianService:
 
         if cap is not None:
             cap.release()
+
+    def _unlock_verified_owner(self, score: float, now: float, *, via_liveness: bool) -> None:
+        self.state = "UNLOCKED"
+        self.lock_reason = ""
+        self.last_message = (
+            f"Liveness + Face verified ({score:.2f}). Laptop unlocked."
+            if via_liveness
+            else f"Face verified ({score:.2f}). Laptop unlocked."
+        )
+        self.unlocked_at = now
+        self.last_owner_seen_at = now
+        self._owner_unlock_streak = 0
+        self._intruder_streak = 0
+        self._spoof_streak = 0
+        self._absence_warned = False
+        self._intruder_warned = False
+        self._unlocked_static_since = now
+        self.liveness_challenge.reset()
+        self.last_challenge_status = {
+            "active": False,
+            "action": "",
+            "prompt": "",
+            "progress": 1.0 if via_liveness else 0.0,
+            "seconds_left": 0.0,
+        }
+        owner_name = getattr(settings, "VORTEX_OWNER_NAME", "Owner")
+        speech = (
+            f"Liveness verified. Welcome back, {owner_name}."
+            if via_liveness
+            else f"Face verified. Welcome back, {owner_name}."
+        )
+        self._emit_event("unlocked_face", speech)
+
+    def _set_challenge_snapshot(self, step: ChallengeStepResult) -> None:
+        self.last_challenge_status = {
+            "active": step.active,
+            "action": step.action,
+            "prompt": step.prompt,
+            "progress": step.progress,
+            "seconds_left": step.seconds_left,
+        }
+
+    def _process_active_challenge_tick(self, frame: np.ndarray, now: float) -> float:
+        fast_face = self.engine.detect_fast_face(frame)
+        if fast_face is None:
+            with self._state_lock:
+                self.face_detected = False
+                if self._challenge_absent_since <= 0.0:
+                    self._challenge_absent_since = now
+                elif (now - self._challenge_absent_since) >= 1.6:
+                    self.liveness_challenge.reset()
+                    self.last_challenge_status = {
+                        "active": False,
+                        "action": "",
+                        "prompt": "",
+                        "progress": 0.0,
+                        "seconds_left": 0.0,
+                    }
+                    self.last_message = "Face left frame — liveness check reset."
+                    self._challenge_absent_since = 0.0
+            return 0.045
+
+        passive = self.spoof_detector.analyze(frame, fast_face.bbox)
+        geom = self.engine.extract_facial_geometry(
+            frame,
+            fast_face.bbox,
+            landmarks_5=fast_face.landmarks,
+        )
+
+        passed_action = ""
+        with self._state_lock:
+            self._challenge_absent_since = 0.0
+            self.last_scan_at = now
+            self.face_detected = True
+            self.last_bbox = [int(round(v)) for v in fast_face.bbox.tolist()]
+            self.last_det_score = fast_face.det_score
+            self.last_sharpness = fast_face.sharpness
+            self.last_frontal_score = fast_face.frontal_score
+            self.last_passive_spoof = passive
+            self.last_geometry = geom
+
+            step = self.liveness_challenge.update(
+                geom,
+                spoof_suspected=passive.spoof_suspected,
+                held_card_coupling=passive.held_card_coupling,
+                now=now,
+            )
+            self._set_challenge_snapshot(step)
+
+            if passive.spoof_suspected:
+                self.presence_status = "spoof"
+                self._spoof_streak += 1
+            else:
+                self.presence_status = "owner"
+
+            if step.failed:
+                self._liveness_cooldown_until = now + 2.0
+                self._owner_unlock_streak = 0
+                self.last_quality_warning = step.failure_reason
+                self.last_message = step.failure_reason
+                if step.speech and (now - self._last_spoof_speech_at) > 4.5:
+                    self._last_spoof_speech_at = now
+                    self._emit_event("liveness_failed", step.speech)
+                return 0.14
+
+            if step.passed:
+                passed_action = step.action
+            else:
+                self.last_message = step.prompt
+
+        if passed_action:
+            final_thresh = (
+                self.config.unlock_threshold
+                if passed_action == "blink"
+                else max(self.config.keepalive_threshold, self.config.unlock_threshold - 0.04)
+            )
+            final_match = self.engine.match_frame(
+                frame,
+                threshold=final_thresh,
+                allow_recovery_pass=True,
+            )
+            with self._state_lock:
+                self._cached_match = final_match
+                self.last_score = final_match.score
+                self.last_best_template_score = final_match.best_template_score
+                if final_match.face_detected and final_match.matched and not passive.spoof_suspected:
+                    if self.state == "LOCKED" and now >= self._enrolling_until:
+                        self._unlock_verified_owner(final_match.score, now, via_liveness=True)
+                else:
+                    self._liveness_cooldown_until = now + 1.2
+                    self.last_quality_warning = (
+                        "Identity changed or score dropped during live check. Hold still and retry."
+                    )
+            return 0.14
+
+        return 0.042
+
+    def _update_unlocked_dynamics(self, geom: Optional[FacialGeometry], now: float) -> bool:
+        if self.config.liveness_mode == "off" or geom is None:
+            return True
+        if self._unlocked_static_since <= 0.0:
+            self._unlocked_static_since = now
+
+        if geom.used_106 and geom.ear_mean > 0.05:
+            self._unlocked_ear_history.append(geom.ear_mean)
+            if len(self._unlocked_ear_history) > 35:
+                self._unlocked_ear_history.pop(0)
+
+        self._unlocked_pose_history.append((geom.yaw_ratio, geom.pitch_ratio))
+        if len(self._unlocked_pose_history) > 35:
+            self._unlocked_pose_history.pop(0)
+
+        ear_ptp = float(np.ptp(self._unlocked_ear_history)) if len(self._unlocked_ear_history) >= 3 else 0.0
+        if len(self._unlocked_pose_history) >= 3:
+            pose_arr = np.asarray(self._unlocked_pose_history, dtype=np.float32)
+            pose_ptp = float(max(np.ptp(pose_arr[:, 0]), np.ptp(pose_arr[:, 1])))
+        else:
+            pose_ptp = 0.0
+
+        # Any blink or slight 3D posture shift refreshes continuous liveness window
+        if ear_ptp >= 0.045 or pose_ptp >= 0.028:
+            self._unlocked_static_since = now
+            return True
+
+        return (now - self._unlocked_static_since) < 30.0
+
+    def evaluate_frame(self, frame: np.ndarray, *, now: float | None = None) -> float:
+        """Process a single BGR frame through face recognition, anti-spoofing, and challenge guards."""
+        cur_now = time.time() if now is None else float(now)
+
+        with self._state_lock:
+            locked_challenge = (
+                self.state == "LOCKED"
+                and self.config.liveness_mode == "challenge"
+                and self.liveness_challenge.active
+                and cur_now >= self._enrolling_until
+            )
+            state_snapshot = self.state
+            last_seen = self.last_owner_seen_at
+            has_enrolled = self.engine.has_enrolled_face()
+            liveness_mode = self.config.liveness_mode
+
+        if locked_challenge and has_enrolled:
+            return self._process_active_challenge_tick(frame, cur_now)
+
+        use_recovery = state_snapshot == "LOCKED" or (cur_now - last_seen) > 2.5
+        threshold = self.config.unlock_threshold if state_snapshot == "LOCKED" else self.config.keepalive_threshold
+        match = self.engine.match_frame(
+            frame,
+            threshold=threshold,
+            allow_recovery_pass=use_recovery,
+        )
+
+        passive = PassiveSpoofResult(False, 0.0, 0.0, 0.0, 0.0)
+        geom: Optional[FacialGeometry] = None
+        if has_enrolled and match.face_detected and match.bbox is not None:
+            if liveness_mode != "off" and (match.matched or state_snapshot == "UNLOCKED"):
+                passive = self.spoof_detector.analyze(frame, match.bbox)
+                geom = self.engine.extract_facial_geometry(
+                    frame,
+                    match.bbox,
+                    landmarks_5=match.landmarks_5,
+                )
+
+        with self._state_lock:
+            self.last_scan_at = cur_now
+            self._cached_match = match
+            self.face_detected = match.face_detected
+            self.last_score = match.score
+            self.last_best_template_score = match.best_template_score
+            self.last_det_score = match.det_score
+            self.last_sharpness = match.sharpness
+            self.last_frontal_score = match.frontal_score
+            self.last_bbox = match.bbox
+            self.last_enhancement = match.enhancement_used
+            self.last_quality_warning = match.quality_warning
+            self.last_passive_spoof = passive
+            if geom is not None:
+                self.last_geometry = geom
+
+            is_enrolling = cur_now < self._enrolling_until
+            has_enrolled_now = self.engine.has_enrolled_face()
+
+            if not has_enrolled_now:
+                self.presence_status = "face_detected" if match.face_detected else "no_profile"
+            elif match.face_detected and match.matched:
+                self._intruder_streak = 0
+                if liveness_mode != "off" and passive.spoof_suspected:
+                    self.presence_status = "spoof"
+                    self._owner_unlock_streak = 0
+                    self._spoof_streak += 1
+                    self.last_quality_warning = passive.reason or "Photo or screen presentation detected."
+                    if self.state == "LOCKED":
+                        self.last_message = "Photo or screen presentation blocked. Live face required."
+                        if (cur_now - self._last_spoof_speech_at) > 5.5:
+                            self._last_spoof_speech_at = cur_now
+                            self._emit_event(
+                                "spoof_detected",
+                                "Photo or screen presentation detected. Live physical face required.",
+                            )
+                    elif (
+                        self.state == "UNLOCKED"
+                        and self.config.continuous_guard_enabled
+                        and not is_enrolling
+                        and self._spoof_streak >= 2
+                    ):
+                        self.state = "LOCKED"
+                        self.lock_reason = "spoof_detected"
+                        self.last_message = "Photo or screen spoof detected. Laptop locked."
+                        self.locked_at = cur_now
+                        self._reset_liveness_tracking()
+                        self._emit_event("locked_spoof", "Photo or screen spoof detected. Locking laptop now.")
+                else:
+                    self._spoof_streak = 0
+                    freeze_ok = (not self.config.strict_liveness) or (self._frozen_streak < 75)
+                    self.presence_status = "owner"
+                    if self.state == "LOCKED" and not is_enrolling:
+                        if liveness_mode == "challenge":
+                            if cur_now >= self._liveness_cooldown_until and geom is not None:
+                                step = self.liveness_challenge.start(geom, now=cur_now)
+                                self._set_challenge_snapshot(step)
+                                self.last_message = step.prompt
+                                if step.speech and (cur_now - self._last_challenge_speech_at) > 3.0:
+                                    self._last_challenge_speech_at = cur_now
+                                    self._emit_event("liveness_challenge", step.speech)
+                            else:
+                                wait_s = max(0.5, self._liveness_cooldown_until - cur_now)
+                                self.last_quality_warning = f"Liveness retry ready in {wait_s:.1f}s."
+                        else:
+                            card_ok = liveness_mode == "off" or passive.held_card_coupling < 0.62
+                            if freeze_ok and card_ok:
+                                self._owner_unlock_streak += 1
+                                if self._owner_unlock_streak >= self.config.unlock_frames_required:
+                                    self._unlock_verified_owner(match.score, cur_now, via_liveness=False)
+                            else:
+                                self.last_quality_warning = "Static or flat card motion detected; natural movement required."
+                    elif self.state == "UNLOCKED":
+                        dynamics_ok = self._update_unlocked_dynamics(geom, cur_now)
+                        if freeze_ok and dynamics_ok:
+                            self.last_owner_seen_at = cur_now
+                            if self._absence_warned or self._intruder_warned:
+                                self._absence_warned = False
+                                self._intruder_warned = False
+                                self._emit_event("absence_cancelled", "Owner detected. Lock cancelled.")
+                        elif not freeze_ok:
+                            self.last_quality_warning = "Static/frozen camera input detected; natural movement required."
+                        else:
+                            self.last_quality_warning = (
+                                "Motionless face detected for 30s — blink or shift naturally to stay unlocked."
+                            )
+            elif match.face_detected and not match.matched:
+                self._owner_unlock_streak = 0
+                self._spoof_streak = 0
+                if match.det_score >= 0.55 and match.sharpness >= 15.0 and match.frontal_score >= 0.38:
+                    self.presence_status = "unknown"
+                    if self.state == "UNLOCKED" and self.config.continuous_guard_enabled and not is_enrolling:
+                        self._intruder_streak += 1
+                        if self._intruder_streak == 1 and not self._intruder_warned:
+                            self._intruder_warned = True
+                            self._emit_event("intruder_warning", "Unrecognized person detected. Preparing to lock laptop.")
+                        if self._intruder_streak >= self.config.intruder_frames_required:
+                            self.state = "LOCKED"
+                            self.lock_reason = "unauthorized_face"
+                            self.last_message = "Unrecognized face detected. Laptop locked."
+                            self.locked_at = cur_now
+                            self._intruder_streak = 0
+                            self._intruder_warned = False
+                            self._absence_warned = False
+                            self._reset_liveness_tracking()
+                            self._emit_event("locked_intruder", "Unauthorized person detected. Laptop locked.")
+                else:
+                    self.presence_status = "unclear_face"
+            else:
+                self._owner_unlock_streak = 0
+                self._intruder_streak = 0
+                self._spoof_streak = 0
+                self.presence_status = "absent"
+                if (
+                    self.state == "UNLOCKED"
+                    and self.config.continuous_guard_enabled
+                    and not is_enrolling
+                ):
+                    remaining = self.config.absence_lock_seconds - (cur_now - self.last_owner_seen_at)
+                    warn_at = min(4.0, max(2.0, self.config.absence_lock_seconds * 0.55))
+                    if 0 < remaining <= warn_at and not self._absence_warned:
+                        self._absence_warned = True
+                        secs = max(1, int(round(remaining)))
+                        self._emit_event(
+                            "absence_warning",
+                            f"Owner moved away. Locking the laptop in {secs} seconds.",
+                        )
+                    if remaining <= 0:
+                        self.state = "LOCKED"
+                        self.lock_reason = "owner_absent"
+                        self.last_message = "Owner stepped away. Laptop locked."
+                        self.locked_at = cur_now
+                        self._absence_warned = False
+                        self._intruder_warned = False
+                        self._reset_liveness_tracking()
+                        self._emit_event("locked_absent", "Owner absent. Laptop is now locked.")
+
+            current_state = self.state
+            current_presence = self.presence_status
+            challenge_active = bool(self.last_challenge_status.get("active"))
+
+        if challenge_active:
+            return 0.042
+        if current_state == "LOCKED" or current_presence in {"absent", "unknown", "unclear_face", "spoof"}:
+            return 0.14
+        return 0.35
 
     def _run_loop(self) -> None:
         """Async face recognition & 24/7 security guard worker reading newest frames without blocking camera FPS."""
@@ -734,109 +1218,7 @@ class SecurityGuardianService:
                 continue
 
             last_seq = seq
-            now = time.time()
-            use_recovery = self.state == "LOCKED" or (now - self.last_owner_seen_at) > 2.5
-            threshold = self.config.unlock_threshold if self.state == "LOCKED" else self.config.keepalive_threshold
-            match = self.engine.match_frame(
-                frame,
-                threshold=threshold,
-                allow_recovery_pass=use_recovery,
-            )
-
-            with self._state_lock:
-                self.last_scan_at = now
-                self._cached_match = match
-                self.face_detected = match.face_detected
-                self.last_score = match.score
-                self.last_best_template_score = match.best_template_score
-                self.last_det_score = match.det_score
-                self.last_sharpness = match.sharpness
-                self.last_frontal_score = match.frontal_score
-                self.last_bbox = match.bbox
-                self.last_enhancement = match.enhancement_used
-                self.last_quality_warning = match.quality_warning
-
-                is_enrolling = now < self._enrolling_until
-                has_enrolled = self.engine.has_enrolled_face()
-
-                if not has_enrolled:
-                    self.presence_status = "face_detected" if match.face_detected else "no_profile"
-                elif match.face_detected and match.matched:
-                    liveness_ok = (not self.config.strict_liveness) or (self._frozen_streak < 75)
-                    self.presence_status = "owner"
-                    self._intruder_streak = 0
-                    if liveness_ok:
-                        self.last_owner_seen_at = now
-                        if self._absence_warned or self._intruder_warned:
-                            self._absence_warned = False
-                            self._intruder_warned = False
-                            if self.state == "UNLOCKED":
-                                self._emit_event("absence_cancelled", "Owner detected. Lock cancelled.")
-                        if self.state == "LOCKED" and not is_enrolling:
-                            self._owner_unlock_streak += 1
-                            if self._owner_unlock_streak >= self.config.unlock_frames_required:
-                                self.state = "UNLOCKED"
-                                self.lock_reason = ""
-                                self.last_message = f"Face verified ({match.score:.2f}). Laptop unlocked."
-                                self.unlocked_at = now
-                                self._owner_unlock_streak = 0
-                                self._absence_warned = False
-                                self._intruder_warned = False
-                                owner_name = getattr(settings, "VORTEX_OWNER_NAME", "Owner")
-                                self._emit_event("unlocked_face", f"Face verified. Welcome back, {owner_name}.")
-                    else:
-                        self.last_quality_warning = "Static/frozen camera input detected; natural movement required."
-                elif match.face_detected and not match.matched:
-                    self._owner_unlock_streak = 0
-                    if match.det_score >= 0.55 and match.sharpness >= 15.0 and match.frontal_score >= 0.38:
-                        self.presence_status = "unknown"
-                        if self.state == "UNLOCKED" and self.config.continuous_guard_enabled and not is_enrolling:
-                            self._intruder_streak += 1
-                            if self._intruder_streak == 1 and not self._intruder_warned:
-                                self._intruder_warned = True
-                                self._emit_event("intruder_warning", "Unrecognized person detected. Preparing to lock laptop.")
-                            if self._intruder_streak >= self.config.intruder_frames_required:
-                                self.state = "LOCKED"
-                                self.lock_reason = "unauthorized_face"
-                                self.last_message = "Unrecognized face detected. Laptop locked."
-                                self.locked_at = now
-                                self._intruder_streak = 0
-                                self._intruder_warned = False
-                                self._absence_warned = False
-                                self._emit_event("locked_intruder", "Unauthorized person detected. Laptop locked.")
-                    else:
-                        self.presence_status = "unclear_face"
-                else:
-                    self._owner_unlock_streak = 0
-                    self._intruder_streak = 0
-                    self.presence_status = "absent"
-                    if (
-                        self.state == "UNLOCKED"
-                        and self.config.continuous_guard_enabled
-                        and not is_enrolling
-                    ):
-                        remaining = self.config.absence_lock_seconds - (now - self.last_owner_seen_at)
-                        warn_at = min(4.0, max(2.0, self.config.absence_lock_seconds * 0.55))
-                        if 0 < remaining <= warn_at and not self._absence_warned:
-                            self._absence_warned = True
-                            secs = max(1, int(round(remaining)))
-                            self._emit_event(
-                                "absence_warning",
-                                f"Owner moved away. Locking the laptop in {secs} seconds.",
-                            )
-                        if remaining <= 0:
-                            self.state = "LOCKED"
-                            self.lock_reason = "owner_absent"
-                            self.last_message = "Owner stepped away. Laptop locked."
-                            self.locked_at = now
-                            self._absence_warned = False
-                            self._intruder_warned = False
-                            self._emit_event("locked_absent", "Owner absent. Laptop is now locked.")
-
-                current_state = self.state
-                current_presence = self.presence_status
-
-            target_interval = 0.14 if (current_state == "LOCKED" or current_presence in {"absent", "unknown", "unclear_face"}) else 0.35
+            target_interval = self.evaluate_frame(frame, now=time.time())
             elapsed = time.time() - loop_start
             if elapsed < target_interval:
                 time.sleep(target_interval - elapsed)

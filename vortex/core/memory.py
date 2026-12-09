@@ -29,6 +29,12 @@ class _SemanticEncoder:
         self.logger = logger
         self.model = None
         self.is_available = False
+        self._load_attempted = False
+
+    def _ensure_loaded(self) -> bool:
+        if self._load_attempted:
+            return self.is_available
+        self._load_attempted = True
 
         try:
             from sentence_transformers import SentenceTransformer  # type: ignore
@@ -37,7 +43,7 @@ class _SemanticEncoder:
                 self.logger.warning(
                     f"Semantic search disabled (sentence-transformers not available): {e}"
                 )
-            return
+            return False
 
         try:
             # Small, fast, good enough
@@ -52,6 +58,7 @@ class _SemanticEncoder:
                 )
             self.model = None
             self.is_available = False
+        return self.is_available
 
     def top_similar(
         self,
@@ -64,7 +71,7 @@ class _SemanticEncoder:
         Return up to `limit` items most similar to `query`, using cosine similarity.
         If encoder is not available or anything fails, returns [].
         """
-        if not self.is_available or not items or not query.strip():
+        if not items or not query.strip() or not self._ensure_loaded():
             return []
 
         try:
@@ -218,7 +225,7 @@ class MemoryManager:
             return keyword_results[-limit:]
 
         # 2) semantic fallback
-        if self._encoder and self._encoder.is_available:
+        if self._encoder:
             semantic_results = self._encoder.top_similar(query, items, limit=limit)
             if semantic_results:
                 if self.logger:

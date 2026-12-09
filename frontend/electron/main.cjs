@@ -1,0 +1,618 @@
+const { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, screen, session, shell } = require("electron");
+const { execFileSync, spawn } = require("node:child_process");
+const fs = require("node:fs");
+const http = require("node:http");
+const path = require("node:path");
+
+const isDev = Boolean(process.env.VITE_DEV_SERVER_URL);
+const API_ORIGIN = "http://127.0.0.1:8000";
+const REQUIRED_API_VERSION = 3;
+
+let mainWindow = null;
+let tray = null;
+let backendProcess = null;
+let backendStartedByElectron = false;
+let isQuitting = false;
+let isLocked = true;
+let latestSecurityStatus = null;
+let pollTimer = null;
+let blurRefocusTimer = null;
+const coverWindows = new Map();
+
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+}
+
+function getRepoRoot() {
+  return path.resolve(__dirname, "..", "..");
+}
+
+function getBackendPythonPath() {
+  const repoRoot = getRepoRoot();
+  if (process.platform === "win32") {
+    const venvPy = path.join(repoRoot, "backend", ".venv", "Scripts", "python.exe");
+    if (fs.existsSync(venvPy)) {
+      return venvPy;
+    }
+    return "python";
+  }
+  const unixVenvPy = path.join(repoRoot, "backend", ".venv", "bin", "python");
+  if (fs.existsSync(unixVenvPy)) {
+    return unixVenvPy;
+  }
+  return "python3";
+}
+
+function httpGetJson(url, timeoutMs = 1500) {
+  return new Promise((resolve, reject) => {
+    const req = http.get(url, { timeout: timeoutMs }, (res) => {
+      let body = "";
+      res.on("data", (chunk) => {
+        body += chunk;
+      });
+      res.on("end", () => {
+        if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+          try {
+            resolve(JSON.parse(body));
+          } catch (err) {
+            reject(err);
+          }
+        } else {
+          reject(new Error(`HTTP ${res.statusCode || 0}`));
+        }
+      });
+    });
+    req.on("error", reject);
+    req.on("timeout", () => {
+      req.destroy(new Error("Request timed out"));
+    });
+  });
+}
+
+async function ensureBackendRunning() {
+  try {
+    const health = await httpGetJson(`${API_ORIGIN}/api/health/`, 1200);
+    if (health && health.api_version === REQUIRED_API_VERSION) {
+      return true;
+    }
+    // Stale backend version listening on 8000; replace it cleanly on Windows.
+    if (process.platform === "win32") {
+      try {
+        execFileSync(
+          "powershell.exe",
+          [
+            "-NoProfile",
+            "-Command",
+            "Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }",
+          ],
+          { windowsHide: true, timeout: 4000 },
+        );
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      } catch {
+        // Ignore if unable to kill external process
+      }
+    }
+  } catch {
+    // Backend not running yet; start it locally without a visible console window.
+  }
+
+  const repoRoot = getRepoRoot();
+  const backendDir = path.join(repoRoot, "backend");
+  const managePy = path.join(backendDir, "manage.py");
+  if (!fs.existsSync(managePy)) {
+    return false;
+  }
+
+  if (!backendProcess || backendProcess.killed) {
+    const pythonExe = getBackendPythonPath();
+    backendProcess = spawn(
+      pythonExe,
+      ["manage.py", "runserver", "127.0.0.1:8000", "--noreload"],
+      {
+        cwd: backendDir,
+        windowsHide: true,
+        stdio: "ignore",
+      },
+    );
+    backendStartedByElectron = true;
+    backendProcess.on("exit", () => {
+      backendProcess = null;
+    });
+  }
+
+  const deadline = Date.now() + 20000;
+  while (Date.now() < deadline) {
+    try {
+      await httpGetJson(`${API_ORIGIN}/api/health/`, 1200);
+      return true;
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+  }
+  return false;
+}
+
+function stopOwnedBackend() {
+  if (!backendStartedByElectron || !backendProcess) {
+    return;
+  }
+  try {
+    if (process.platform === "win32" && backendProcess.pid) {
+      spawn("taskkill", ["/PID", String(backendProcess.pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+    } else {
+      backendProcess.kill("SIGTERM");
+    }
+  } catch {
+    // Ignore teardown failures
+  }
+  backendProcess = null;
+}
+
+function getStartupSettings() {
+  const args = app.isPackaged ? [] : [path.resolve(__dirname, "main.cjs")];
+  const info = app.getLoginItemSettings({
+    path: process.execPath,
+    args,
+  });
+  return {
+    openAtLogin: Boolean(info.openAtLogin),
+    isPackaged: app.isPackaged,
+    platform: process.platform,
+  };
+}
+
+function setOpenAtLogin(enabled) {
+  const args = app.isPackaged ? [] : [path.resolve(__dirname, "main.cjs")];
+  app.setLoginItemSettings({
+    openAtLogin: Boolean(enabled),
+    path: process.execPath,
+    args,
+  });
+  updateTrayMenu();
+  return getStartupSettings();
+}
+
+function buildCoverHtml() {
+  return `data:text/html;charset=utf-8,${encodeURIComponent(`<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      html, body {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        background: radial-gradient(circle at center, #0d1b38 0%, #030712 72%);
+        color: #cbd5e1;
+        font-family: "Segoe UI", sans-serif;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        user-select: none;
+        overflow: hidden;
+      }
+      .card {
+        text-align: center;
+        border: 1px solid rgba(34, 211, 238, 0.25);
+        background: rgba(8, 15, 32, 0.72);
+        padding: 32px 48px;
+        border-radius: 20px;
+        box-shadow: 0 0 60px rgba(0, 217, 255, 0.14);
+      }
+      .title {
+        font-size: 22px;
+        font-weight: 700;
+        letter-spacing: 0.25em;
+        color: #22d3ee;
+      }
+      .sub {
+        margin-top: 12px;
+        font-size: 13px;
+        letter-spacing: 0.1em;
+        color: #94a3b8;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <div class="title">VORTEX SECURITY LOCK</div>
+      <div class="sub">Verify owner identity on the primary display to unlock this screen.</div>
+    </div>
+  </body>
+</html>`)}`;
+}
+
+function syncCoverWindows(locked) {
+  if (!locked) {
+    for (const [, win] of coverWindows.entries()) {
+      if (win && !win.isDestroyed()) {
+        win.destroy();
+      }
+    }
+    coverWindows.clear();
+    return;
+  }
+
+  const primary = screen.getPrimaryDisplay();
+  const displays = screen.getAllDisplays();
+  const activeIds = new Set();
+
+  for (const disp of displays) {
+    if (disp.id === primary.id) continue;
+    activeIds.add(disp.id);
+    if (coverWindows.has(disp.id)) {
+      const existing = coverWindows.get(disp.id);
+      if (existing && !existing.isDestroyed()) {
+        existing.setAlwaysOnTop(true, "screen-saver");
+        existing.show();
+        continue;
+      }
+    }
+    const cover = new BrowserWindow({
+      x: disp.bounds.x,
+      y: disp.bounds.y,
+      width: disp.bounds.width,
+      height: disp.bounds.height,
+      frame: false,
+      kiosk: true,
+      fullscreen: true,
+      alwaysOnTop: true,
+      skipTaskbar: true,
+      resizable: false,
+      movable: false,
+      minimizable: false,
+      closable: false,
+      backgroundColor: "#030712",
+    });
+    cover.setAlwaysOnTop(true, "screen-saver");
+    cover.loadURL(buildCoverHtml());
+    cover.on("close", (event) => {
+      if (!isQuitting && isLocked) {
+        event.preventDefault();
+      }
+    });
+    coverWindows.set(disp.id, cover);
+  }
+
+  for (const [id, win] of coverWindows.entries()) {
+    if (!activeIds.has(id)) {
+      if (win && !win.isDestroyed()) win.destroy();
+      coverWindows.delete(id);
+    }
+  }
+}
+
+function applyWindowLockMode(locked, force = false) {
+  const previous = isLocked;
+  isLocked = Boolean(locked);
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (isLocked) {
+      const primaryDisplay = screen.getPrimaryDisplay();
+      if (mainWindow.isMinimized()) {
+        mainWindow.restore();
+      }
+      mainWindow.setResizable(true);
+      mainWindow.setMovable(true);
+      mainWindow.setBounds(primaryDisplay.bounds);
+      mainWindow.show();
+      mainWindow.setSkipTaskbar(true);
+      mainWindow.setMinimizable(false);
+      mainWindow.setClosable(false);
+      mainWindow.setAlwaysOnTop(true, "screen-saver");
+      mainWindow.setKiosk(true);
+      mainWindow.setResizable(false);
+      mainWindow.setMovable(false);
+      mainWindow.focus();
+      mainWindow.moveTop();
+    } else if (previous || force) {
+      mainWindow.setKiosk(false);
+      mainWindow.setFullScreen(false);
+      mainWindow.setAlwaysOnTop(false);
+      mainWindow.setSkipTaskbar(false);
+      mainWindow.setResizable(true);
+      mainWindow.setMovable(true);
+      mainWindow.setMinimizable(true);
+      mainWindow.setClosable(true);
+      mainWindow.show();
+      mainWindow.maximize();
+      mainWindow.focus();
+    }
+    mainWindow.webContents.send("vortex:lock-state", {
+      locked: isLocked,
+      security: latestSecurityStatus,
+    });
+  }
+
+  syncCoverWindows(isLocked);
+  updateTrayMenu();
+}
+
+function updateTrayMenu() {
+  if (!tray || tray.isDestroyed()) return;
+  const startup = getStartupSettings();
+  const menu = Menu.buildFromTemplate([
+    {
+      label: isLocked ? "VORTEX: LOCKED (Scanning Face)" : "VORTEX: UNLOCKED (24/7 Guard Active)",
+      enabled: false,
+    },
+    { type: "separator" },
+    {
+      label: "Open VORTEX Window",
+      click: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          if (mainWindow.isMinimized()) mainWindow.restore();
+          mainWindow.show();
+          mainWindow.focus();
+        }
+      },
+    },
+    {
+      label: "Lock Laptop Now",
+      enabled: !isLocked,
+      click: async () => {
+        try {
+          const req = http.request(`${API_ORIGIN}/api/security/lock/`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+          });
+          req.on("error", () => {});
+          req.write(JSON.stringify({ reason: "tray_lock" }));
+          req.end();
+        } catch {
+          // Ignore network error
+        }
+        applyWindowLockMode(true);
+      },
+    },
+    {
+      label: "Start Automatically on Windows Login",
+      type: "checkbox",
+      checked: startup.openAtLogin,
+      enabled: !isLocked,
+      click: (item) => {
+        setOpenAtLogin(item.checked);
+      },
+    },
+    { type: "separator" },
+    {
+      label: isLocked ? "Quit Disabled While Locked" : "Quit VORTEX",
+      enabled: !isLocked,
+      click: () => {
+        if (isLocked) return;
+        isQuitting = true;
+        app.quit();
+      },
+    },
+  ]);
+  tray.setContextMenu(menu);
+  tray.setToolTip(isLocked ? "VORTEX - Locked (Face Scan Required)" : "VORTEX - Active (Face Guard On)");
+}
+
+function createTray() {
+  if (tray) return;
+  const iconCandidates = [
+    path.join(__dirname, "..", "public", "vortex-tray.png"),
+    path.join(__dirname, "..", "dist", "vortex-tray.png"),
+  ];
+  let icon = nativeImage.createEmpty();
+  for (const candidate of iconCandidates) {
+    if (fs.existsSync(candidate)) {
+      icon = nativeImage.createFromPath(candidate);
+      break;
+    }
+  }
+  tray = new Tray(icon);
+  tray.on("click", () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+  updateTrayMenu();
+}
+
+function createWindow(initialLocked = true) {
+  const primaryDisplay = screen.getPrimaryDisplay();
+  mainWindow = new BrowserWindow({
+    x: primaryDisplay.bounds.x,
+    y: primaryDisplay.bounds.y,
+    width: primaryDisplay.bounds.width,
+    height: primaryDisplay.bounds.height,
+    minWidth: 1080,
+    minHeight: 720,
+    frame: false,
+    backgroundColor: "#030712",
+    title: "VORTEX Desktop",
+    autoHideMenuBar: true,
+    kiosk: initialLocked,
+    alwaysOnTop: initialLocked,
+    skipTaskbar: initialLocked,
+    closable: !initialLocked,
+    webPreferences: {
+      preload: path.join(__dirname, "preload.cjs"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+
+  if (initialLocked) {
+    mainWindow.setAlwaysOnTop(true, "screen-saver");
+  }
+
+  if (isDev) {
+    mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL);
+  } else {
+    mainWindow.loadFile(path.join(__dirname, "..", "dist", "index.html"));
+  }
+
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (!isLocked) {
+      shell.openExternal(url);
+    }
+    return { action: "deny" };
+  });
+
+  mainWindow.on("blur", () => {
+    if (!isLocked || isQuitting || !mainWindow || mainWindow.isDestroyed()) return;
+    if (blurRefocusTimer) clearTimeout(blurRefocusTimer);
+    blurRefocusTimer = setTimeout(() => {
+      if (isLocked && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.setAlwaysOnTop(true, "screen-saver");
+        mainWindow.show();
+        mainWindow.focus();
+        mainWindow.moveTop();
+      }
+    }, 120);
+  });
+
+  mainWindow.on("close", (event) => {
+    if (isQuitting) return;
+    event.preventDefault();
+    if (!isLocked && mainWindow && !mainWindow.isDestroyed()) {
+      // Minimize to tray instead of killing the 24/7 camera guardian
+      mainWindow.hide();
+    }
+  });
+
+  syncCoverWindows(isLocked);
+}
+
+function startBackendSecurityPolling() {
+  if (pollTimer) return;
+  pollTimer = setInterval(async () => {
+    try {
+      const status = await httpGetJson(`${API_ORIGIN}/api/security/status/`, 1800);
+      latestSecurityStatus = status;
+      const shouldLock = Boolean(status && status.locked);
+      if (shouldLock !== isLocked) {
+        applyWindowLockMode(shouldLock);
+      }
+    } catch {
+      // Keep current lock state if backend is momentarily busy starting up
+    }
+  }, 650);
+}
+
+app.on("second-instance", () => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  }
+});
+
+app.whenReady().then(async () => {
+  session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+    if (permission === "media" || permission === "microphone" || permission === "camera") {
+      callback(true);
+      return;
+    }
+    callback(false);
+  });
+
+  ipcMain.handle("vortex:open-system-settings", async (_event, section) => {
+    if (isLocked) return false;
+    if (process.platform === "win32") {
+      if (section === "sound") {
+        await shell.openExternal("ms-settings:sound");
+        return true;
+      }
+      if (section === "microphone-privacy") {
+        await shell.openExternal("ms-settings:privacy-microphone");
+        return true;
+      }
+      if (section === "camera-privacy") {
+        await shell.openExternal("ms-settings:privacy-camera");
+        return true;
+      }
+    }
+    return false;
+  });
+
+  ipcMain.handle("vortex:get-startup-settings", () => getStartupSettings());
+  ipcMain.handle("vortex:set-open-at-login", (_event, enabled) => {
+    if (isLocked) return getStartupSettings();
+    return setOpenAtLogin(enabled);
+  });
+  ipcMain.handle("vortex:sync-lock-state", (_event, locked) => {
+    applyWindowLockMode(Boolean(locked));
+    return { locked: isLocked };
+  });
+  ipcMain.handle("vortex:minimize-to-tray", () => {
+    if (!isLocked && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.hide();
+      return true;
+    }
+    return false;
+  });
+  ipcMain.handle("vortex:minimize-window", () => {
+    if (!isLocked && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.minimize();
+      return true;
+    }
+    return false;
+  });
+  ipcMain.handle("vortex:toggle-fullscreen", () => {
+    if (!isLocked && mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isFullScreen()) {
+        mainWindow.setFullScreen(false);
+        mainWindow.maximize();
+      } else {
+        mainWindow.setFullScreen(true);
+      }
+      return mainWindow.isFullScreen();
+    }
+    return false;
+  });
+  ipcMain.handle("vortex:quit-app", () => {
+    if (isLocked) return false;
+    isQuitting = true;
+    app.quit();
+    return true;
+  });
+
+  await ensureBackendRunning();
+
+  try {
+    const initialStatus = await httpGetJson(`${API_ORIGIN}/api/security/status/`, 2000);
+    latestSecurityStatus = initialStatus;
+    isLocked = Boolean(initialStatus?.locked);
+  } catch {
+    isLocked = true;
+  }
+
+  createTray();
+  createWindow(isLocked);
+  applyWindowLockMode(isLocked, true);
+  startBackendSecurityPolling();
+
+  screen.on("display-added", () => syncCoverWindows(isLocked));
+  screen.on("display-removed", () => syncCoverWindows(isLocked));
+  screen.on("display-metrics-changed", () => syncCoverWindows(isLocked));
+
+  app.on("activate", () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createWindow(isLocked);
+    }
+  });
+});
+
+app.on("before-quit", () => {
+  isQuitting = true;
+  if (pollTimer) clearInterval(pollTimer);
+  if (blurRefocusTimer) clearTimeout(blurRefocusTimer);
+  syncCoverWindows(false);
+  stopOwnedBackend();
+});
+
+app.on("window-all-closed", () => {
+  if (process.platform !== "darwin" && isQuitting) {
+    app.quit();
+  }
+});

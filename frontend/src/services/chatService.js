@@ -126,6 +126,7 @@ export async function sendMessageStream({
   memoryEnabled = true,
   memoryScope = "session",
   onStart,
+  onActivity,
   onDelta,
 }) {
   const baseUrl = String(http.defaults.baseURL || "http://127.0.0.1:8000/api").replace(/\/+$/, "");
@@ -178,6 +179,8 @@ export async function sendMessageStream({
             conversation: normalizeConversation(event.conversation || { id: conversationId }, slugTitle(content)),
             userMessage: normalizeMessage(event.user_message || { content }, "user"),
           });
+        } else if (event.type === "activity") {
+          onActivity?.(event);
         } else if (event.type === "delta" && event.text) {
           onDelta?.(event.text);
         } else if (event.type === "done") {

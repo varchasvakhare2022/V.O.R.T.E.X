@@ -1,113 +1,553 @@
-import { useEffect, useState } from "react";
-import { Maximize2, Mic, MicOff, VolumeX } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowUp, Maximize2, MessageSquarePlus, Mic, MicOff, VolumeX, X } from "lucide-react";
+import CommandActivityBox from "@/components/CommandActivityBox";
 import LiveWaveformBars from "@/components/LiveWaveformBars";
 import VortexCoreCanvas from "@/components/VortexCoreCanvas";
+
+const ORB_RADIUS = 38;
+const MARGIN = 24;
+
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function loadSavedOrbPos() {
+  if (typeof window === "undefined") return { x: 1120, y: 620 };
+  const defX = Math.max(MARGIN + ORB_RADIUS, window.innerWidth - 122);
+  const defY = Math.max(MARGIN + ORB_RADIUS, window.innerHeight - 132);
+  try {
+    const raw = window.localStorage.getItem("vortex-orb-pos");
+    if (!raw) return { x: defX, y: defY };
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.x === "number" && typeof parsed?.y === "number") {
+      return {
+        x: clamp(parsed.x, MARGIN + ORB_RADIUS, Math.max(MARGIN + ORB_RADIUS, window.innerWidth - ORB_RADIUS - MARGIN)),
+        y: clamp(parsed.y, MARGIN + ORB_RADIUS, Math.max(MARGIN + ORB_RADIUS, window.innerHeight - ORB_RADIUS - MARGIN)),
+      };
+    }
+  } catch {
+    // Ignore corrupt coordinates
+  }
+  return { x: defX, y: defY };
+}
 
 export default function FloatingOrbOverlay() {
   const [orbState, setOrbState] = useState({
     locked: false,
     coreState: "standby",
+    coreForm: "sphere",
+    coreGlyph: null,
     audioLevel: 0,
     isSpeaking: false,
     alwaysOnMic: true,
     sentinelLabel: "Always listening",
     toast: null,
+    activity: null,
+    streamingText: null,
+    latestReplyText: null,
+    latestReplyId: null,
   });
+
+  const [pos, setPos] = useState(loadSavedOrbPos);
+  const [hovered, setHovered] = useState(false);
+  const [askOpen, setAskOpen] = useState(false);
+  const [askText, setAskText] = useState("");
+  const [replyOpen, setReplyOpen] = useState(false);
+  const [replyHovered, setReplyHovered] = useState(false);
+
+  const askInputRef = useRef(null);
+  const dragRef = useRef(null);
+  const lastReplyIdRef = useRef(null);
+  const lastInteractiveRef = useRef(null);
+  const askOpenRef = useRef(false);
+  askOpenRef.current = askOpen;
+
+  const setPassThrough = useCallback((interactive) => {
+    const ignore = !interactive;
+    if (lastInteractiveRef.current === ignore) return;
+    lastInteractiveRef.current = ignore;
+    window.vortexDesktop?.setOrbIgnoreMouse?.(ignore);
+  }, []);
 
   useEffect(() => {
     const prevHtmlBg = document.documentElement.style.background;
     const prevBodyBg = document.body.style.background;
     document.documentElement.style.background = "transparent";
     document.body.style.background = "transparent";
+    setPassThrough(false);
 
-    const unsubscribe = window.vortexDesktop?.onOrbState?.((payload) => {
+    const onResize = () => {
+      setPos((p) => ({
+        x: clamp(p.x, MARGIN + ORB_RADIUS, Math.max(MARGIN + ORB_RADIUS, window.innerWidth - ORB_RADIUS - MARGIN)),
+        y: clamp(p.y, MARGIN + ORB_RADIUS, Math.max(MARGIN + ORB_RADIUS, window.innerHeight - ORB_RADIUS - MARGIN)),
+      }));
+    };
+
+    const onPointerMove = (e) => {
+      if (dragRef.current?.moved || askOpenRef.current) {
+        setPassThrough(true);
+        return;
+      }
+      const hitEl = document.elementFromPoint(e.clientX, e.clientY)?.closest?.('[data-vortex-hit="true"]');
+      setPassThrough(Boolean(hitEl));
+    };
+
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") {
+        setAskOpen(false);
+        setReplyOpen(false);
+      }
+    };
+
+    const unsubState = window.vortexDesktop?.onOrbState?.((payload) => {
       if (payload && typeof payload === "object") {
         setOrbState((prev) => ({ ...prev, ...payload }));
       }
     });
 
+    const unsubAsk = window.vortexDesktop?.onOrbAsk?.(() => {
+      setAskOpen(true);
+      setPassThrough(true);
+      setTimeout(() => askInputRef.current?.focus(), 40);
+    });
+
+    window.addEventListener("resize", onResize);
+    window.addEventListener("pointermove", onPointerMove, { passive: true });
+    window.addEventListener("keydown", onKeyDown);
+
     return () => {
-      unsubscribe?.();
+      unsubState?.();
+      unsubAsk?.();
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("keydown", onKeyDown);
       document.documentElement.style.background = prevHtmlBg;
       document.body.style.background = prevBodyBg;
     };
-  }, []);
+  }, [setPassThrough]);
+
+  // Open floating research/reply card automatically while streaming or on new reply
+  useEffect(() => {
+    if (orbState.streamingText) {
+      setReplyOpen(true);
+      return;
+    }
+    if (orbState.latestReplyId && orbState.latestReplyId !== lastReplyIdRef.current) {
+      lastReplyIdRef.current = orbState.latestReplyId;
+      if (orbState.latestReplyText) {
+        setReplyOpen(true);
+      }
+    }
+  }, [orbState.streamingText, orbState.latestReplyId, orbState.latestReplyText]);
+
+  // Auto-dismiss reply card after dwell when idle & not hovered
+  useEffect(() => {
+    if (!replyOpen || orbState.streamingText || orbState.isSpeaking || replyHovered) return undefined;
+    const timer = setTimeout(() => setReplyOpen(false), 12000);
+    return () => clearTimeout(timer);
+  }, [replyOpen, orbState.streamingText, orbState.isSpeaking, replyHovered]);
+
+  // Dragging logic for the floating JARVIS sphere
+  useEffect(() => {
+    const onMove = (e) => {
+      const d = dragRef.current;
+      if (!d) return;
+      const dx = e.clientX - d.startX;
+      const dy = e.clientY - d.startY;
+      if (!d.moved && Math.hypot(dx, dy) > 5) {
+        d.moved = true;
+      }
+      if (d.moved) {
+        setPassThrough(true);
+        const nx = clamp(
+          d.origX + dx,
+          MARGIN + ORB_RADIUS,
+          Math.max(MARGIN + ORB_RADIUS, window.innerWidth - ORB_RADIUS - MARGIN),
+        );
+        const ny = clamp(
+          d.origY + dy,
+          MARGIN + ORB_RADIUS,
+          Math.max(MARGIN + ORB_RADIUS, window.innerHeight - ORB_RADIUS - MARGIN),
+        );
+        const nextPos = { x: nx, y: ny };
+        d.lastPos = nextPos;
+        setPos(nextPos);
+      }
+    };
+
+    const onUp = () => {
+      const d = dragRef.current;
+      if (!d) return;
+      dragRef.current = null;
+      if (d.moved) {
+        try {
+          window.localStorage.setItem("vortex-orb-pos", JSON.stringify(d.lastPos));
+        } catch {
+          // Ignore storage failure
+        }
+      } else {
+        setAskOpen((prev) => {
+          const next = !prev;
+          if (next) {
+            window.vortexDesktop?.focusOrbWindow?.();
+            setTimeout(() => askInputRef.current?.focus(), 40);
+          }
+          return next;
+        });
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+  }, [setPassThrough]);
+
+  const handleSubmitAsk = async (e) => {
+    e?.preventDefault?.();
+    const clean = askText.trim();
+    if (!clean) return;
+    setAskText("");
+    setAskOpen(false);
+    setPassThrough(false);
+    await window.vortexDesktop?.sendOrbCommand?.({ type: "submit_prompt", text: clean });
+  };
+
+  const openLeft = useMemo(() => {
+    if (typeof window === "undefined") return true;
+    return pos.x > window.innerWidth * 0.45;
+  }, [pos.x]);
+
+  const openUp = useMemo(() => {
+    if (typeof window === "undefined") return true;
+    return pos.y > window.innerHeight * 0.45;
+  }, [pos.y]);
+
+  const nearRightEdge = typeof window !== "undefined" && pos.x > window.innerWidth - 170;
+  const nearBottomEdge = typeof window !== "undefined" && pos.y > window.innerHeight - 148;
 
   const coreState = orbState.coreState || "standby";
-  const statusSubtitle = orbState.toast?.message || orbState.sentinelLabel || "Always listening";
+  const coreForm = orbState.coreForm || "sphere";
+  const coreGlyph = orbState.coreGlyph || null;
+  const activity = orbState.activity || null;
+  const isStreaming = Boolean(orbState.streamingText);
+  const shownReplyText = orbState.streamingText || (replyOpen ? orbState.latestReplyText : "");
+  const showReplyCard = Boolean(shownReplyText && replyOpen);
+  const showActivityBox = Boolean(activity && (!showReplyCard || (activity.phase !== "complete" && !isStreaming)));
+  const showThoughtCapsule = Boolean(!showActivityBox && !showReplyCard && (coreState === "thinking" || coreState === "listening"));
+  const hasAdjacentBox = Boolean(showActivityBox || showThoughtCapsule || showReplyCard);
+  const showTag = Boolean((!hasAdjacentBox && (hovered || coreState !== "standby" || orbState.toast?.message)) || coreState === "warning");
+  const tagText =
+    orbState.toast?.message ||
+    activity?.label ||
+    (coreState === "speaking"
+      ? "Vocalizing live"
+      : coreState === "listening"
+        ? "Listening..."
+        : coreState === "thinking"
+          ? "Thinking..."
+          : orbState.sentinelLabel || "Always listening");
 
   return (
-    <div className="flex h-screen w-screen items-center justify-center overflow-hidden bg-transparent p-1 select-none">
+    <div className="pointer-events-none fixed inset-0 overflow-hidden bg-transparent select-none">
+      {/* Floating JARVIS Anchor Container */}
       <div
-        style={{ WebkitAppRegion: "drag", "--bc": "#4fbfa9", "--fill": "rgba(5, 18, 20, 0.96)" }}
-        className="px flex h-full w-full items-center gap-2.5 px-3 py-2 text-[#e8fffa] shadow-[0_8px_28px_rgba(0,0,0,0.55)]"
+        style={{
+          left: Math.round(pos.x - ORB_RADIUS),
+          top: Math.round(pos.y - ORB_RADIUS),
+        }}
+        className="fixed z-30"
+        onMouseEnter={() => setHovered(true)}
+        onMouseLeave={() => setHovered(false)}
       >
-        <div className="pointer-events-none absolute left-4 right-1/2 top-[1.5px] h-[1px] bg-white/45" />
-
-        <div className="relative flex shrink-0 items-center justify-center">
-          <VortexCoreCanvas
-            state={coreState}
-            audioLevel={orbState.audioLevel || 0}
-            size={48}
-          />
-        </div>
-
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            <span
-              className={`px-led ${
-                coreState === "warning"
-                  ? "warn"
-                  : coreState === "thinking" || coreState === "speaking"
-                    ? "busy"
-                    : "on"
-              }`}
-            />
-            <span className="font-display text-[13px] font-black tracking-[0.14em] text-[#78ffe2]">
-              VORTEX
-            </span>
-            <LiveWaveformBars
-              level={orbState.audioLevel || 0}
-              active={Boolean(orbState.alwaysOnMic)}
-              speaking={Boolean(orbState.isSpeaking)}
-              thinking={coreState === "thinking"}
-              bars={5}
-            />
-          </div>
-          <p className="mt-1 truncate text-[11px] text-[#8ab8b0]" title={statusSubtitle}>
-            {statusSubtitle}
-          </p>
-        </div>
-
-        <div style={{ WebkitAppRegion: "no-drag" }} className="flex shrink-0 items-center gap-1.5">
-          {orbState.isSpeaking ? (
-            <button
-              type="button"
-              onClick={() => window.vortexDesktop?.sendOrbCommand?.("stop_speaking")}
-              title="Stop speaking"
-              className="px px-btn px-btn-danger p-1.5"
-            >
-              <VolumeX className="h-3.5 w-3.5" />
-            </button>
+        {/* Dynamic Spawned Cards / Boxes beside the floating orb (placed cleanly toward roomier half) */}
+        <div
+          style={
+            openLeft
+              ? { right: ORB_RADIUS * 2 + 16, ...(openUp ? { bottom: 4 } : { top: 4 }) }
+              : { left: ORB_RADIUS * 2 + 16, ...(openUp ? { bottom: 4 } : { top: 4 }) }
+          }
+          className="pointer-events-none absolute z-20 flex flex-col gap-2"
+        >
+          {/* 1. Stepped Thought / Listening Capsule with pixel thought trail */}
+          {showThoughtCapsule ? (
+            <div data-vortex-hit="true" className="pointer-events-auto relative flex items-center gap-2">
+              <div
+                style={{ "--bc": "#78ffe2", "--fill": "rgba(5, 18, 20, 0.96)" }}
+                className="px vortex-box-grow px-3.5 py-2 shadow-[0_12px_30px_rgba(0,0,0,0.55)]"
+              >
+                <div className="flex items-center gap-2.5 whitespace-nowrap text-xs text-[#e8fffa]">
+                  {coreState === "thinking" ? (
+                    <>
+                      <span className="inline-flex items-center gap-1.5">
+                        {[0, 1, 2].map((i) => (
+                          <span
+                            key={i}
+                            style={{ animationDelay: `${i * 0.16}s` }}
+                            className="vortex-thought-dot inline-block h-[5px] w-[5px] bg-[#78ffe2]"
+                          />
+                        ))}
+                      </span>
+                      <span className="text-[11px] uppercase tracking-[0.08em] text-[#78ffe2]">
+                        Thinking...
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="px-led on" />
+                      <LiveWaveformBars
+                        level={orbState.audioLevel || 0}
+                        active
+                        bars={8}
+                      />
+                      <span className="text-[11px] text-[#78ffe2]">Listening...</span>
+                    </>
+                  )}
+                </div>
+              </div>
+              {/* Stepped square connector pips toward the floating sphere (Roamies agent.js cloud trail) */}
+              <div className={`flex flex-col gap-1 ${openLeft ? "" : "order-first"}`} aria-hidden="true">
+                <span className="h-[6px] w-[6px] border border-[#78ffe2]/80 bg-[#051214]" />
+                <span className="ml-1.5 h-[4px] w-[4px] border border-[#78ffe2]/60 bg-[#051214]" />
+              </div>
+            </div>
           ) : null}
 
-          <button
-            type="button"
-            onClick={() => window.vortexDesktop?.sendOrbCommand?.("toggle_mic")}
-            title={orbState.alwaysOnMic ? "Pause always-on mic" : "Resume always-on mic"}
-            className={`px px-btn p-1.5 ${orbState.alwaysOnMic ? "px-btn-active" : "text-[#8ab8b0]"}`}
-          >
-            {orbState.alwaysOnMic ? <Mic className="h-3.5 w-3.5" /> : <MicOff className="h-3.5 w-3.5" />}
-          </button>
+          {/* 2. Searching / Tool Execution Step Box */}
+          {showActivityBox ? (
+            <div data-vortex-hit="true" className="pointer-events-auto">
+              <CommandActivityBox
+                activity={activity}
+                compact
+                onDismiss={() => window.vortexDesktop?.sendOrbCommand?.({ type: "dismiss_activity" })}
+              />
+            </div>
+          ) : null}
 
-          <button
-            type="button"
-            onClick={() => window.vortexDesktop?.focusMainWindow?.()}
-            title="Open VORTEX"
-            className="px px-btn px-btn-primary p-1.5"
-          >
-            <Maximize2 className="h-3.5 w-3.5" />
-          </button>
+          {/* 3. Streaming / Answer Research Card Box */}
+          {showReplyCard ? (
+            <section
+              data-vortex-hit="true"
+              onMouseEnter={() => setReplyHovered(true)}
+              onMouseLeave={() => setReplyHovered(false)}
+              style={{ "--bc": "#4fbfa9", "--fill": "rgba(5, 18, 20, 0.97)" }}
+              className="px vortex-box-grow pointer-events-auto relative w-[360px] max-w-[90vw] p-[2px] text-[#e8fffa] shadow-[0_14px_38px_rgba(0,0,0,0.6)]"
+            >
+              <span className="pointer-events-none absolute left-5 top-[1px] z-20 h-[1.5px] w-24 bg-white/55" />
+              <div className="bg-[rgba(5,18,20,0.97)]">
+                <div className="flex items-center justify-between gap-2 border-b border-dashed border-[#12302e] bg-[#78ffe2]/[0.05] px-3 py-2">
+                  <div className="flex items-center gap-2">
+                    <span className={`px-led ${isStreaming ? "busy" : "on"}`} />
+                    <span className="text-[10.5px] font-bold uppercase tracking-[0.1em] text-[#78ffe2]">
+                      {isStreaming ? "VORTEX // STREAMING" : "VORTEX // RESPONSE"}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {orbState.isSpeaking ? (
+                      <button
+                        type="button"
+                        onClick={() => window.vortexDesktop?.sendOrbCommand?.("stop_speaking")}
+                        title="Stop speaking"
+                        className="px px-btn px-btn-danger p-1"
+                      >
+                        <VolumeX className="h-3 w-3" />
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() => window.vortexDesktop?.focusMainWindow?.()}
+                      title="Open full window"
+                      className="px px-btn p-1 text-[#78ffe2]"
+                    >
+                      <Maximize2 className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setReplyOpen(false)}
+                      title="Close card"
+                      className="inline-flex h-5 w-5 items-center justify-center text-[#8ab8b0] hover:bg-[#0d2a2a] hover:text-[#e8fffa]"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                </div>
+                <div className="max-h-56 overflow-y-auto px-3.5 py-2.5 text-[12px] leading-6 text-[#dcfff6]">
+                  <span className="whitespace-pre-wrap">{shownReplyText}</span>
+                  {isStreaming ? (
+                    <span
+                      aria-hidden="true"
+                      className="ml-1 inline-block h-3.5 w-[7px] animate-pulse bg-[#78ffe2] align-middle"
+                    />
+                  ) : null}
+                </div>
+              </div>
+            </section>
+          ) : null}
+
+          {/* 4. Beside-Sphere Inline Quick Ask-Bar (Ctrl+Shift+Space or tap sphere) */}
+          {askOpen ? (
+            <form
+              data-vortex-hit="true"
+              onSubmit={handleSubmitAsk}
+              style={{ "--bc": "#78ffe2", "--fill": "rgba(5, 18, 20, 0.98)" }}
+              className="px vortex-box-grow pointer-events-auto flex w-[320px] items-center gap-2 p-2 shadow-[0_12px_34px_rgba(0,0,0,0.65)]"
+            >
+              <span className="h-[6px] w-[6px] shrink-0 bg-[#78ffe2] shadow-[0_0_6px_#78ffe2]" />
+              <input
+                ref={askInputRef}
+                type="text"
+                value={askText}
+                onChange={(e) => setAskText(e.target.value)}
+                placeholder="Ask or command VORTEX..."
+                className="min-w-0 flex-1 bg-transparent text-xs text-[#e8fffa] caret-[#78ffe2] outline-none placeholder:text-[#8ab8b0]"
+              />
+              <button
+                type="submit"
+                disabled={!askText.trim()}
+                className="px px-btn px-btn-primary inline-flex h-7 w-7 items-center justify-center p-0"
+                title="Send command"
+              >
+                <ArrowUp className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAskOpen(false);
+                  setPassThrough(false);
+                }}
+                className="inline-flex h-6 w-6 items-center justify-center text-[#8ab8b0] hover:text-[#ffb4a8]"
+                title="Close"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </form>
+          ) : null}
+        </div>
+
+        {/* The Floating Morphing JARVIS Object itself (zero container box at rest!) */}
+        <div
+          data-vortex-hit="true"
+          onPointerDown={(e) => {
+            if (e.button !== 0 || e.target.closest("button")) return;
+            dragRef.current = {
+              startX: e.clientX,
+              startY: e.clientY,
+              origX: pos.x,
+              origY: pos.y,
+              lastPos: pos,
+              moved: false,
+            };
+          }}
+          className="pointer-events-auto relative flex cursor-grab flex-col items-center active:cursor-grabbing"
+          title="Click to ask VORTEX · Drag to move"
+        >
+          {/* Task Tag flips neatly above/inward when orb rests near the bottom or right screen edge */}
+          {showTag && nearBottomEdge ? (
+            <div
+              style={{
+                "--bc": coreState === "warning" ? "#ffb4a8" : "#2f7c74",
+                "--fill": "rgba(5, 18, 20, 0.94)",
+              }}
+              className={`px mb-1.5 inline-flex max-w-[200px] items-center gap-1.5 px-2.5 py-1 text-[10px] uppercase tracking-[0.06em] text-[#dcfff6] shadow-md ${
+                nearRightEdge ? "self-end" : ""
+              }`}
+            >
+              <span
+                className={`px-led ${
+                  coreState === "warning"
+                    ? "danger"
+                    : coreState === "thinking" || coreState === "speaking"
+                      ? "busy"
+                      : "on"
+                }`}
+              />
+              <span className="truncate">{tagText}</span>
+            </div>
+          ) : null}
+
+          {/* Soft radial dark backing so LED matrix always stays legible over bright desktop apps */}
+          <div className="relative flex items-center justify-center rounded-full bg-[radial-gradient(closest-side,rgba(5,18,20,0.78),rgba(5,18,20,0.38)_72%,transparent)] p-1">
+            <VortexCoreCanvas
+              state={coreState}
+              form={coreForm}
+              glyph={coreGlyph}
+              audioLevel={orbState.audioLevel || 0}
+              size={68}
+            />
+          </div>
+
+          {/* Dashed circular HUD floor shadow underneath the floating sphere */}
+          <div className="-mt-1 h-2.5 w-14 rounded-[50%] border border-dashed border-[#78ffe2]/35 bg-[radial-gradient(closest-side,rgba(120,255,226,0.16),transparent)]" />
+
+          {/* Hover micro action strip */}
+          {hovered || askOpen ? (
+            <div className={`mt-1.5 flex items-center gap-1 ${nearRightEdge ? "self-end" : ""}`}>
+              <button
+                type="button"
+                onClick={() => {
+                  setAskOpen((v) => !v);
+                  window.vortexDesktop?.focusOrbWindow?.();
+                  setTimeout(() => askInputRef.current?.focus(), 40);
+                }}
+                title="Type to ask (Ctrl+Shift+Space)"
+                className={`px px-btn p-1 ${askOpen ? "px-btn-primary" : "text-[#78ffe2]"}`}
+              >
+                <MessageSquarePlus className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() => window.vortexDesktop?.sendOrbCommand?.("toggle_mic")}
+                title={orbState.alwaysOnMic ? "Mute mic" : "Unmute mic"}
+                className={`px px-btn p-1 ${orbState.alwaysOnMic ? "px-btn-active" : "text-[#8ab8b0]"}`}
+              >
+                {orbState.alwaysOnMic ? <Mic className="h-3 w-3" /> : <MicOff className="h-3 w-3" />}
+              </button>
+              {orbState.isSpeaking ? (
+                <button
+                  type="button"
+                  onClick={() => window.vortexDesktop?.sendOrbCommand?.("stop_speaking")}
+                  title="Stop speaking"
+                  className="px px-btn px-btn-danger p-1"
+                >
+                  <VolumeX className="h-3 w-3" />
+                </button>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => window.vortexDesktop?.focusMainWindow?.()}
+                title="Open VORTEX Workspace"
+                className="px px-btn px-btn-primary p-1"
+              >
+                <Maximize2 className="h-3 w-3" />
+              </button>
+            </div>
+          ) : null}
+
+          {/* Compact Roamies Task Tag below orb when room is available */}
+          {showTag && !nearBottomEdge ? (
+            <div
+              style={{
+                "--bc": coreState === "warning" ? "#ffb4a8" : "#2f7c74",
+                "--fill": "rgba(5, 18, 20, 0.94)",
+              }}
+              className={`px mt-1.5 inline-flex max-w-[200px] items-center gap-1.5 px-2.5 py-1 text-[10px] uppercase tracking-[0.06em] text-[#dcfff6] shadow-md ${
+                nearRightEdge ? "self-end" : ""
+              }`}
+            >
+              <span
+                className={`px-led ${
+                  coreState === "warning"
+                    ? "danger"
+                    : coreState === "thinking" || coreState === "speaking"
+                      ? "busy"
+                      : "on"
+                }`}
+              />
+              <span className="truncate">{tagText}</span>
+            </div>
+          ) : null}
         </div>
       </div>
     </div>

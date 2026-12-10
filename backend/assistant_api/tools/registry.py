@@ -399,63 +399,121 @@ class ToolRegistry:
                 tool.policy.evaluate = orig_eval
         return tool.run(query)
 
-    def execute(
+    _ACTIVITY_META = {
+        "web_search": ("Searching the web", "search", "web"),
+        "web_research": ("Searching the web", "search", "web"),
+        "screen_vision": ("Inspecting screen", "search", "screen"),
+        "screen_ocr": ("Reading screen text", "search", "screen"),
+        "desktop_app_control": ("Driving desktop action", "reticle", "app"),
+        "desktop_input_control": ("Controlling mouse & keyboard", "reticle", "app"),
+        "window_manager": ("Managing windows", "reticle", "app"),
+        "browser_automation": ("Automating browser", "reticle", "app"),
+        "workflow_engine": ("Running workflow", "reticle", "app"),
+        "system_health": ("Checking system vitals", "reticle", "system"),
+        "device_control": ("Adjusting device control", "reticle", "system"),
+        "memory_search": ("Searching memory bank", "search", "memory"),
+        "document_reader": ("Reading document", "search", "file"),
+        "proactive_reminder": ("Scheduling reminder", "sphere", "memory"),
+    }
+
+    @classmethod
+    def _activity_meta(cls, tool_name: str) -> tuple[str, str, str]:
+        return cls._ACTIVITY_META.get(
+            tool_name,
+            (f"Running {tool_name.replace('_', ' ')}", "reticle", "tool"),
+        )
+
+    @staticmethod
+    def _extract_sources(result: ToolResult) -> list[dict[str, str]]:
+        sources: list[dict[str, str]] = []
+        for item in result.data or []:
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url") or item.get("link") or "").strip()
+            title = str(item.get("title") or item.get("name") or url).strip()
+            if url:
+                sources.append({"title": title[:80], "url": url})
+            if len(sources) >= 4:
+                break
+        return sources
+
+    def execute_iter(
         self,
         *,
         query: str,
         retrieved_memories: Iterable[RetrievedMemory] | None = None,
         llm_generate_fn=None,
-    ) -> list[ToolResult]:
+    ):
+        """Yield live step/tool progress events followed by final {'type': 'results', 'results': [...]}."""
         if not settings.VORTEX_TOOLS_ENABLED or self.should_block_tools(query):
-            return []
+            yield {"type": "results", "results": []}
+            return
 
+        plan_items: list[tuple[str, str]] = []
         compound_clauses = self._split_compound_actions(query)
         if compound_clauses:
-            results: list[ToolResult] = []
-            for idx, clause in enumerate(compound_clauses):
+            for clause in compound_clauses:
                 chosen = self.choose_tools(clause)
-                if not chosen:
-                    continue
-                tool_name = chosen[0]
-                try:
-                    result = self._run_tool_guarded(tool_name, clause)
-                except Exception as exc:
-                    result = ToolResult(name=tool_name, success=False, summary=f"{tool_name} failed.", error=str(exc))
-                results.append(result)
-                # Give newly opened/focused app window a brief moment before typing or clicking into it
-                if idx + 1 < len(compound_clauses) and tool_name in {"desktop_app_control", "window_manager", "browser_automation", "workflow_engine"}:
-                    time.sleep(0.55)
-            return results
+                if chosen:
+                    plan_items.append((chosen[0], clause))
+        else:
+            selected = self.choose_tools(query)
+            if not selected and llm_generate_fn is not None:
+                planned = self.planner.plan(
+                    query,
+                    choose_tools_fn=self.choose_tools,
+                    policy_eval_fn=lambda q, t: self.executor.policy.evaluate(query=q, tool_name=t).requires_confirmation,
+                    llm_generate_fn=llm_generate_fn,
+                )
+                if planned.steps:
+                    plan_items = [(step.tool_name, step.instruction) for step in planned.steps]
+            if not plan_items:
+                if retrieved_memories:
+                    selected.insert(0, "memory_search")
+                plan_items = [(tool_name, query) for tool_name in selected]
 
-        selected = self.choose_tools(query)
-        if not selected and llm_generate_fn is not None:
-            planned = self.planner.plan(
-                query,
-                choose_tools_fn=self.choose_tools,
-                policy_eval_fn=lambda q, t: self.executor.policy.evaluate(query=q, tool_name=t).requires_confirmation,
-                llm_generate_fn=llm_generate_fn,
-            )
-            if planned.steps:
-                results = []
-                for step in planned.steps:
-                    try:
-                        res = self._run_tool_guarded(step.tool_name, step.instruction)
-                    except Exception as exc:
-                        res = ToolResult(name=step.tool_name, success=False, summary=f"{step.tool_name} failed.", error=str(exc))
-                    results.append(res)
-                return results
+        if not plan_items:
+            yield {"type": "results", "results": []}
+            return
 
-        if retrieved_memories:
-            selected.insert(0, "memory_search")
+        total = len(plan_items)
+        yield {
+            "type": "activity",
+            "phase": "plan",
+            "total": total,
+            "steps": [
+                {
+                    "index": idx,
+                    "tool": tool_name,
+                    "label": self._activity_meta(tool_name)[0],
+                    "detail": step_query[:120],
+                    "form": self._activity_meta(tool_name)[1],
+                    "kind": self._activity_meta(tool_name)[2],
+                }
+                for idx, (tool_name, step_query) in enumerate(plan_items)
+            ],
+        }
 
-        results = []
+        results: list[ToolResult] = []
         memories = list(retrieved_memories or [])
-        for tool_name in selected:
+        for idx, (tool_name, step_query) in enumerate(plan_items):
+            label, form, kind = self._activity_meta(tool_name)
+            yield {
+                "type": "activity",
+                "phase": "tool_start",
+                "step_index": idx,
+                "total": total,
+                "tool": tool_name,
+                "label": label,
+                "detail": step_query[:140],
+                "form": form,
+                "kind": kind,
+            }
             try:
-                if tool_name == "memory_search":
-                    result = MemorySearchTool(memories).run(query)
+                if tool_name == "memory_search" and not compound_clauses:
+                    result = MemorySearchTool(memories).run(step_query)
                 else:
-                    result = self._run_tool_guarded(tool_name, query)
+                    result = self._run_tool_guarded(tool_name, step_query)
             except Exception as exc:
                 result = ToolResult(
                     name=tool_name,
@@ -464,5 +522,40 @@ class ToolRegistry:
                     error=str(exc),
                 )
             results.append(result)
+            yield {
+                "type": "activity",
+                "phase": "tool_done",
+                "step_index": idx,
+                "total": total,
+                "tool": tool_name,
+                "success": bool(result.success),
+                "summary": (result.summary or result.error or "")[:180],
+                "sources": self._extract_sources(result),
+                "form": form,
+                "kind": kind,
+            }
+            if (
+                compound_clauses
+                and idx + 1 < total
+                and tool_name in {"desktop_app_control", "window_manager", "browser_automation", "workflow_engine"}
+            ):
+                time.sleep(0.55)
 
+        yield {"type": "results", "results": results}
+
+    def execute(
+        self,
+        *,
+        query: str,
+        retrieved_memories: Iterable[RetrievedMemory] | None = None,
+        llm_generate_fn=None,
+    ) -> list[ToolResult]:
+        results: list[ToolResult] = []
+        for event in self.execute_iter(
+            query=query,
+            retrieved_memories=retrieved_memories,
+            llm_generate_fn=llm_generate_fn,
+        ):
+            if event.get("type") == "results":
+                results = event.get("results") or []
         return results

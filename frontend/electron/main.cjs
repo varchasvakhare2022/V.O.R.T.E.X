@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, screen, session, shell } = require("electron");
+const { app, BrowserWindow, globalShortcut, Menu, Tray, ipcMain, nativeImage, screen, session, shell } = require("electron");
 const { execFileSync, spawn } = require("node:child_process");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -23,12 +23,19 @@ let orbPinnedAlways = false;
 let latestSecurityStatus = null;
 let latestOrbState = {
   coreState: "standby",
+  coreForm: "sphere",
+  coreGlyph: null,
   audioLevel: 0,
   isSpeaking: false,
   alwaysOnMic: true,
   sentinelLabel: "Always listening",
   toast: null,
+  activity: null,
+  streamingText: null,
+  latestReplyText: null,
+  latestReplyId: null,
 };
+let orbIgnoreMouse = true;
 let pollTimer = null;
 let blurRefocusTimer = null;
 const coverWindows = new Map();
@@ -273,9 +280,12 @@ function buildCoverHtml() {
         margin: 0;
         width: 100%;
         height: 100%;
-        background: radial-gradient(circle at center, #0d1b38 0%, #030712 72%);
-        color: #cbd5e1;
-        font-family: "Segoe UI", sans-serif;
+        background:
+          radial-gradient(640px 420px at 50% 35%, rgba(40, 170, 150, 0.14), transparent 72%),
+          radial-gradient(circle at 50% 50%, rgba(80, 210, 190, 0.085) 0.9px, transparent 1.3px) 0 0 / 8px 8px,
+          #051214;
+        color: #e8fffa;
+        font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
         display: flex;
         align-items: center;
         justify-content: center;
@@ -284,29 +294,28 @@ function buildCoverHtml() {
       }
       .card {
         text-align: center;
-        border: 1px solid rgba(34, 211, 238, 0.25);
-        background: rgba(8, 15, 32, 0.72);
+        border: 2px solid #4fbfa9;
+        background: rgba(5, 18, 20, 0.96);
         padding: 32px 48px;
-        border-radius: 20px;
-        box-shadow: 0 0 60px rgba(0, 217, 255, 0.14);
+        box-shadow: 0 0 42px rgba(120, 255, 226, 0.14);
       }
       .title {
-        font-size: 22px;
-        font-weight: 700;
-        letter-spacing: 0.25em;
-        color: #22d3ee;
+        font-size: 20px;
+        font-weight: 800;
+        letter-spacing: 0.22em;
+        color: #78ffe2;
       }
       .sub {
         margin-top: 12px;
-        font-size: 13px;
-        letter-spacing: 0.1em;
-        color: #94a3b8;
+        font-size: 12px;
+        letter-spacing: 0.08em;
+        color: #8ab8b0;
       }
     </style>
   </head>
   <body>
     <div class="card">
-      <div class="title">VORTEX SECURITY LOCK</div>
+      <div class="title">VORTEX BIOMETRIC LOCK</div>
       <div class="sub">Verify owner identity on the primary display to unlock this screen.</div>
     </div>
   </body>
@@ -353,7 +362,7 @@ function syncCoverWindows(locked) {
       movable: false,
       minimizable: false,
       closable: false,
-      backgroundColor: "#030712",
+      backgroundColor: "#051214",
     });
     cover.setAlwaysOnTop(true, "screen-saver");
     cover.loadURL(buildCoverHtml());
@@ -452,19 +461,23 @@ function syncOrbVisibility() {
   }
 }
 
+function syncOrbMousePassThrough(ignore) {
+  const next = Boolean(ignore);
+  if (!orbWindow || orbWindow.isDestroyed()) return;
+  if (next === orbIgnoreMouse) return;
+  orbIgnoreMouse = next;
+  orbWindow.setIgnoreMouseEvents(next, { forward: true });
+}
+
 function createOrbWindow() {
   if (orbWindow && !orbWindow.isDestroyed()) return orbWindow;
   const workArea = screen.getPrimaryDisplay().workArea;
-  const width = 296;
-  const height = 112;
-  const x = Math.max(workArea.x + 12, workArea.x + workArea.width - width - 18);
-  const y = Math.max(workArea.y + 12, workArea.y + workArea.height - height - 18);
 
   orbWindow = new BrowserWindow({
-    x,
-    y,
-    width,
-    height,
+    x: workArea.x,
+    y: workArea.y,
+    width: workArea.width,
+    height: workArea.height,
     frame: false,
     transparent: true,
     backgroundColor: "#00000000",
@@ -485,6 +498,8 @@ function createOrbWindow() {
   });
   orbWindow.setAlwaysOnTop(true, "floating");
   orbWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  orbIgnoreMouse = true;
+  orbWindow.setIgnoreMouseEvents(true, { forward: true });
 
   if (isDev) {
     const devOrbUrl = new URL("#/orb", process.env.VITE_DEV_SERVER_URL).toString();
@@ -498,6 +513,10 @@ function createOrbWindow() {
       orbWindow.webContents.send("vortex:orb-state-push", latestOrbState);
       syncOrbVisibility();
     }
+  });
+
+  orbWindow.on("blur", () => {
+    syncOrbMousePassThrough(true);
   });
 
   orbWindow.on("close", (event) => {
@@ -621,7 +640,7 @@ function createWindow(initialLocked = true) {
     minWidth: 1080,
     minHeight: 720,
     frame: false,
-    backgroundColor: "#030712",
+    backgroundColor: "#051214",
     title: "VORTEX Desktop",
     autoHideMenuBar: true,
     kiosk: initialLocked,
@@ -807,6 +826,16 @@ app.whenReady().then(async () => {
       orbWindow.webContents.send("vortex:orb-state-push", latestOrbState);
     }
   });
+  ipcMain.on("vortex:orb-ignore-mouse", (_event, ignore) => {
+    syncOrbMousePassThrough(Boolean(ignore));
+  });
+  ipcMain.handle("vortex:orb-focus", () => {
+    if (isLocked || !orbWindow || orbWindow.isDestroyed()) return false;
+    syncOrbMousePassThrough(false);
+    orbWindow.show();
+    orbWindow.focus();
+    return true;
+  });
   ipcMain.handle("vortex:orb-command", (_event, action) => {
     if (action === "focus_main") {
       focusMainWindowHelper();
@@ -863,7 +892,30 @@ app.whenReady().then(async () => {
 
   screen.on("display-added", () => syncCoverWindows(isLocked));
   screen.on("display-removed", () => syncCoverWindows(isLocked));
-  screen.on("display-metrics-changed", () => syncCoverWindows(isLocked));
+  screen.on("display-metrics-changed", () => {
+    syncCoverWindows(isLocked);
+    if (orbWindow && !orbWindow.isDestroyed()) {
+      orbWindow.setBounds(screen.getPrimaryDisplay().workArea);
+    }
+  });
+
+  try {
+    globalShortcut.register("CommandOrControl+Shift+Space", () => {
+      if (isLocked) return;
+      orbEnabled = true;
+      orbPinnedAlways = true;
+      syncOrbVisibility();
+      if (orbWindow && !orbWindow.isDestroyed()) {
+        syncOrbMousePassThrough(false);
+        orbWindow.show();
+        orbWindow.focus();
+        orbWindow.webContents.send("vortex:orb-ask");
+      }
+      updateTrayMenu();
+    });
+  } catch {
+    // Ignore global shortcut registration failure
+  }
 
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -874,6 +926,11 @@ app.whenReady().then(async () => {
 
 app.on("before-quit", () => {
   isQuitting = true;
+  try {
+    globalShortcut.unregisterAll();
+  } catch {
+    // Ignore shortcut teardown failures
+  }
   if (pollTimer) clearInterval(pollTimer);
   if (blurRefocusTimer) clearTimeout(blurRefocusTimer);
   if (orbWindow && !orbWindow.isDestroyed()) {

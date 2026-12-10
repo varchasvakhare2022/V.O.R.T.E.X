@@ -17,10 +17,17 @@ contextBridge.exposeInMainWorld("vortexDesktop", {
     return () => ipcRenderer.removeListener("vortex:lock-state", handler);
   },
   syncOrbState: (payload) => ipcRenderer.send("vortex:orb-state", payload),
+  setOrbIgnoreMouse: (ignore) => ipcRenderer.send("vortex:orb-ignore-mouse", Boolean(ignore)),
+  focusOrbWindow: () => ipcRenderer.invoke("vortex:orb-focus"),
   onOrbState: (callback) => {
     const handler = (_event, payload) => callback(payload);
     ipcRenderer.on("vortex:orb-state-push", handler);
     return () => ipcRenderer.removeListener("vortex:orb-state-push", handler);
+  },
+  onOrbAsk: (callback) => {
+    const handler = () => callback();
+    ipcRenderer.on("vortex:orb-ask", handler);
+    return () => ipcRenderer.removeListener("vortex:orb-ask", handler);
   },
   sendOrbCommand: (action) => ipcRenderer.invoke("vortex:orb-command", action),
   onOrbCommand: (callback) => {

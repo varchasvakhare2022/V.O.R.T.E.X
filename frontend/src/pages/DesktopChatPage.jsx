@@ -18,6 +18,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import AssistantMessageCard from "@/components/AssistantMessageCard";
+import CommandActivityBox from "@/components/CommandActivityBox";
 import InlineNotice from "@/components/InlineNotice";
 import LiveTelemetryRail from "@/components/LiveTelemetryRail";
 import LiveWaveformBars from "@/components/LiveWaveformBars";
@@ -245,6 +246,7 @@ export default function DesktopChatPage() {
     messagesBySession,
     latestLiveReply,
     streamingReply,
+    liveActivity,
     isHydrating,
     isLoadingMessages,
     isSending,
@@ -261,6 +263,7 @@ export default function DesktopChatPage() {
     receiveProactiveEvent,
     retryMessage,
     clearError,
+    dismissActivity,
     setGlobalSearchQuery,
   } = useChatStore();
 
@@ -279,8 +282,12 @@ export default function DesktopChatPage() {
     return activeMessages.filter((message) => message.content.toLowerCase().includes(query));
   }, [activeMessages, globalSearchQuery]);
 
-  const shouldAutoScroll = filteredMessages.length > 1 || showThinking;
-  useAutoScroll(transcriptRef, `${filteredMessages.length}-${showThinking}`, shouldAutoScroll);
+  const shouldAutoScroll = filteredMessages.length > 1 || showThinking || Boolean(liveActivity);
+  useAutoScroll(
+    transcriptRef,
+    `${filteredMessages.length}-${showThinking}-${liveActivity?.phase || ""}-${liveActivity?.steps?.length || 0}`,
+    shouldAutoScroll,
+  );
 
   const refreshNotes = useCallback(async () => {
     try {
@@ -766,7 +773,11 @@ export default function DesktopChatPage() {
 
   useEffect(() => {
     const unsubscribe = window.vortexDesktop?.onOrbCommand?.((action) => {
-      if (action === "stop_speaking") {
+      if (action && typeof action === "object" && action.type === "submit_prompt" && action.text) {
+        sendPromptRef.current?.(String(action.text));
+      } else if (action && typeof action === "object" && action.type === "dismiss_activity") {
+        dismissActivity();
+      } else if (action === "stop_speaking") {
         stopAllSpeechRef.current?.("Voice ready");
       } else if (action === "toggle_mic") {
         setAlwaysOnMic((v) => !v);
@@ -777,7 +788,7 @@ export default function DesktopChatPage() {
       }
     });
     return () => unsubscribe?.();
-  }, []);
+  }, [dismissActivity]);
 
   const submit = async () => {
     const trimmed = commandInput.trim();
@@ -826,7 +837,9 @@ export default function DesktopChatPage() {
     if (absenceWarning || security?.presence_status === "unknown" || security?.presence_status === "obstructed") {
       return "warning";
     }
-    if (showThinking || sentinelStatus.state === "analyzing") return "thinking";
+    if (showThinking || sentinelStatus.state === "analyzing" || (liveActivity && liveActivity.phase !== "complete" && liveActivity.phase !== "error")) {
+      return "thinking";
+    }
     if (isSpeaking) return "speaking";
     if (sentinelStatus.state === "hearing" || sentinelStatus.state === "followup") {
       return "listening";
@@ -837,9 +850,25 @@ export default function DesktopChatPage() {
     absenceWarning,
     security?.presence_status,
     showThinking,
+    liveActivity,
     isSpeaking,
     sentinelStatus.state,
   ]);
+
+  const coreForm = useMemo(() => {
+    if (isSecurityLocked) return "sphere";
+    if (liveActivity && liveActivity.phase !== "complete" && liveActivity.phase !== "error") {
+      return liveActivity.form || "sphere";
+    }
+    if (sentinelStatus.state === "analyzing") return "search";
+    return "sphere";
+  }, [isSecurityLocked, liveActivity, sentinelStatus.state]);
+
+  const coreGlyph = useMemo(() => {
+    if (absenceWarning || coreState === "warning") return "excl";
+    if (liveActivity?.glyph) return liveActivity.glyph;
+    return null;
+  }, [absenceWarning, coreState, liveActivity?.glyph]);
 
   const livePresenceHeadline = useMemo(() => {
     if (absenceWarning) {
@@ -868,6 +897,8 @@ export default function DesktopChatPage() {
     window.vortexDesktop?.syncOrbState?.({
       locked: isSecurityLocked,
       coreState,
+      coreForm,
+      coreGlyph,
       audioLevel,
       isSpeaking,
       alwaysOnMic,
@@ -875,10 +906,18 @@ export default function DesktopChatPage() {
       presenceStatus: security?.presence_status || "unknown",
       score: security?.score || 0,
       toast: proactiveToast,
+      activity: liveActivity,
+      streamingText:
+        streamingReply && !streamingReply.done ? streamingReply.text : null,
+      latestReplyText:
+        latestLiveReply?.content ? latestLiveReply.content.slice(0, 800) : null,
+      latestReplyId: latestLiveReply?.id || null,
     });
   }, [
     isSecurityLocked,
     coreState,
+    coreForm,
+    coreGlyph,
     audioLevel,
     isSpeaking,
     alwaysOnMic,
@@ -886,6 +925,10 @@ export default function DesktopChatPage() {
     security?.presence_status,
     security?.score,
     proactiveToast,
+    liveActivity,
+    streamingReply,
+    latestLiveReply?.id,
+    latestLiveReply?.content,
   ]);
 
   return (
@@ -1131,7 +1174,7 @@ export default function DesktopChatPage() {
           {filteredMessages.length > 1 || globalSearchQuery ? (
             <div className="px px-card-hot mx-6 mt-3 flex items-center justify-between gap-3 px-4 py-2">
               <div className="flex min-w-0 items-center gap-3">
-                <VortexCoreCanvas state={coreState} audioLevel={audioLevel} size={40} />
+                <VortexCoreCanvas state={coreState} form={coreForm} glyph={coreGlyph} audioLevel={audioLevel} size={40} />
                 <div className="min-w-0">
                   <div className="truncate text-xs font-bold text-[#78ffe2]">
                     {livePresenceHeadline}
@@ -1190,7 +1233,7 @@ export default function DesktopChatPage() {
                   <span className="pointer-events-none absolute left-6 top-[1.5px] h-[1px] w-36 bg-white/45" />
                   <div className="flex flex-col items-center gap-5 text-center sm:flex-row sm:items-center sm:text-left">
                     <div className="relative flex shrink-0 flex-col items-center justify-center px-2">
-                      <VortexCoreCanvas state={coreState} audioLevel={audioLevel} size={126} />
+                      <VortexCoreCanvas state={coreState} form={coreForm} glyph={coreGlyph} audioLevel={audioLevel} size={126} />
                       <div className="mt-1 h-4 w-24 rounded-[50%] border-2 border-dashed border-[#78ffe2]/30 bg-[radial-gradient(closest-side,rgba(120,255,226,0.12),transparent)]" />
                     </div>
                     <div className="min-w-0 flex-1">
@@ -1263,11 +1306,17 @@ export default function DesktopChatPage() {
                 ))
               )}
 
-              {showThinking ? (
-                <div className="px px-card-hot inline-flex w-fit items-center gap-2.5 px-4 py-2 text-xs text-[#78ffe2]">
-                  <VortexCoreCanvas state="thinking" size={26} />
-                  <span>Executing command & thinking...</span>
-                </div>
+              {liveActivity ? (
+                <CommandActivityBox activity={liveActivity} onDismiss={dismissActivity} />
+              ) : showThinking ? (
+                <CommandActivityBox
+                  activity={{
+                    phase: "thinking",
+                    form: "sphere",
+                    label: "Thinking...",
+                    detail: "Analyzing your request",
+                  }}
+                />
               ) : null}
             </div>
           </div>
@@ -1359,6 +1408,8 @@ export default function DesktopChatPage() {
           security={security}
           telemetry={telemetry}
           coreState={coreState}
+          coreForm={coreForm}
+          coreGlyph={coreGlyph}
           audioLevel={audioLevel}
           alwaysOnMic={alwaysOnMic}
           onOpenSecurity={() => setSecurityPanelOpen(true)}

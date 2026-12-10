@@ -413,7 +413,9 @@ class ChatStreamView(APIView):
                 )
                 for event in stream:
                     kind = event.get("type")
-                    if kind == "delta":
+                    if kind == "activity":
+                        yield json.dumps(event) + "\n"
+                    elif kind == "delta":
                         yield json.dumps({"type": "delta", "text": event.get("text", "")}) + "\n"
                     elif kind == "done":
                         close_old_connections()

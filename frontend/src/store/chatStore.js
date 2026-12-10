@@ -94,6 +94,105 @@ function createSessionPayload(partial) {
   };
 }
 
+function inferInitialActivity(content) {
+  const q = String(content || "").trim();
+  const low = q.toLowerCase();
+  const isSearch = /\b(search|google|look up|find online|news|price|weather|wikipedia|latest|who is|what is|explain)\b/.test(low);
+  const isAction = /\b(open|launch|close|click|press|type|scroll|volume|brightness|battery|ram|window|screenshot|screen)\b/.test(low);
+  return {
+    active: true,
+    phase: isSearch ? "tool_start" : "thinking",
+    form: isSearch ? "search" : isAction ? "reticle" : "sphere",
+    kind: isSearch ? "web" : isAction ? "app" : "thought",
+    glyph: isSearch ? "bolt" : null,
+    label: isSearch ? "Searching the web" : isAction ? "Driving desktop pipeline" : "Thinking...",
+    detail: q.slice(0, 120),
+    steps: isSearch || isAction ? [{ index: 0, label: isSearch ? "Searching the web" : "Driving command", detail: q.slice(0, 90), state: "now" }] : [],
+    sources: [],
+    startedAt: Date.now(),
+    doneAt: null,
+  };
+}
+
+function reduceActivityEvent(prev, ev) {
+  const base = prev || { steps: [], sources: [], startedAt: Date.now() };
+  const steps = [...(base.steps || [])];
+  if (ev.phase === "plan" && Array.isArray(ev.steps)) {
+    return {
+      ...base,
+      active: true,
+      phase: "plan",
+      steps: ev.steps.map((s, i) => ({
+        index: s.index ?? i,
+        tool: s.tool,
+        label: s.label,
+        detail: s.detail,
+        form: s.form,
+        kind: s.kind,
+        state: i === 0 ? "now" : "pending",
+      })),
+    };
+  }
+  if (ev.phase === "tool_start") {
+    const idx = ev.step_index ?? 0;
+    while (steps.length <= idx) {
+      steps.push({ index: steps.length, label: ev.label, detail: ev.detail, state: "pending" });
+    }
+    steps[idx] = {
+      ...steps[idx],
+      tool: ev.tool,
+      label: ev.label || steps[idx].label,
+      detail: ev.detail || steps[idx].detail,
+      form: ev.form,
+      kind: ev.kind,
+      state: "now",
+    };
+    return {
+      ...base,
+      active: true,
+      phase: "tool_start",
+      form: ev.form || "reticle",
+      kind: ev.kind || "tool",
+      glyph: ev.kind === "web" ? "bolt" : null,
+      label: ev.label || "Running command",
+      detail: ev.detail || base.detail,
+      steps,
+    };
+  }
+  if (ev.phase === "tool_done") {
+    const idx = ev.step_index ?? 0;
+    if (steps[idx]) {
+      steps[idx] = {
+        ...steps[idx],
+        state: ev.success === false ? "bad" : "ok",
+        summary: ev.summary || "",
+      };
+    }
+    const mergedSources = [...(base.sources || [])];
+    for (const src of ev.sources || []) {
+      if (src?.url && !mergedSources.some((x) => x.url === src.url)) {
+        mergedSources.push(src);
+      }
+    }
+    return {
+      ...base,
+      steps,
+      sources: mergedSources.slice(0, 6),
+    };
+  }
+  return {
+    ...base,
+    active: true,
+    phase: ev.phase || base.phase,
+    form: ev.form || base.form || "sphere",
+    kind: ev.kind || base.kind,
+    label: ev.label || base.label,
+    detail: ev.detail || base.detail,
+  };
+}
+
+let liveActivityClearTimer = null;
+
 export const useChatStore = create(
   persist(
     (set, get) => ({
@@ -110,6 +209,7 @@ export const useChatStore = create(
       remoteConversations: [],
       latestLiveReply: null,
       streamingReply: null,
+      liveActivity: null,
       isHydrating: false,
       isLoadingMessages: false,
       isSending: false,
@@ -265,11 +365,16 @@ export const useChatStore = create(
         let accumulatedText = "";
         let streamInserted = false;
 
+        if (liveActivityClearTimer) {
+          clearTimeout(liveActivityClearTimer);
+          liveActivityClearTimer = null;
+        }
         set((state) => ({
           isSending: true,
           typingSessionId: activeSessionId,
           error: null,
           streamingReply: null,
+          liveActivity: inferInitialActivity(content),
           sessions: state.sessions.map((session) =>
             session.id === activeSessionId
               ? {
@@ -334,6 +439,11 @@ export const useChatStore = create(
                 },
               }));
             },
+            onActivity: (ev) => {
+              set((state) => ({
+                liveActivity: reduceActivityEvent(state.liveActivity, ev),
+              }));
+            },
             onDelta: (chunk) => {
               if (!chunk) return;
               accumulatedText += chunk;
@@ -362,6 +472,17 @@ export const useChatStore = create(
                 }
                 return {
                   typingSessionId: null,
+                  liveActivity: state.liveActivity
+                    ? {
+                        ...state.liveActivity,
+                        phase: "streaming",
+                        form: "sphere",
+                        label: state.liveActivity.kind === "web" ? "From the web" : "Composing reply",
+                        steps: (state.liveActivity.steps || []).map((s) =>
+                          s.state === "now" ? { ...s, state: "ok" } : s,
+                        ),
+                      }
+                    : null,
                   streamingReply: {
                     streamKey,
                     id: streamKey,
@@ -393,10 +514,32 @@ export const useChatStore = create(
               ? withUserReplaced
               : [...withUserReplaced, finalAssistant];
 
+            const finalActDone = get().liveActivity;
+            if (finalActDone) {
+              liveActivityClearTimer = setTimeout(() => {
+                const cur = get().liveActivity;
+                if (cur?.phase === "complete") {
+                  set({ liveActivity: null });
+                }
+              }, 4500);
+            }
+
             return {
               isSending: false,
               typingSessionId: null,
               connectionLabel: "API online",
+              liveActivity: finalActDone
+                ? {
+                    ...finalActDone,
+                    phase: "complete",
+                    form: "sphere",
+                    glyph: (result.assistantMessage?.toolResults || []).length > 0 ? "check" : finalActDone.glyph,
+                    doneAt: Date.now(),
+                    steps: (finalActDone.steps || []).map((s) =>
+                      s.state === "now" || s.state === "pending" ? { ...s, state: "ok" } : s,
+                    ),
+                  }
+                : null,
               streamingReply: {
                 streamKey,
                 id: finalAssistant.id,
@@ -432,6 +575,16 @@ export const useChatStore = create(
           set((state) => ({
             isSending: false,
             typingSessionId: null,
+            liveActivity: state.liveActivity
+              ? {
+                  ...state.liveActivity,
+                  phase: "error",
+                  form: "sphere",
+                  glyph: "excl",
+                  label: "Command interrupted",
+                  doneAt: Date.now(),
+                }
+              : null,
             streamingReply: null,
             error: error.message,
             connectionLabel: error.message?.includes("locked") ? "Locked" : "Offline mode",
@@ -499,6 +652,7 @@ export const useChatStore = create(
       },
 
       clearError: () => set({ error: null }),
+      dismissActivity: () => set({ liveActivity: null }),
     }),
     {
       name: "vortex-desktop-store",
@@ -529,6 +683,7 @@ export const useChatStore = create(
         state.activeSessionId = "general";
         state.latestLiveReply = null;
         state.streamingReply = null;
+        state.liveActivity = null;
       },
     },
   ),

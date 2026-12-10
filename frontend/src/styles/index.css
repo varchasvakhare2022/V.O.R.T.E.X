@@ -425,3 +425,69 @@ input[type="range"].px-slider::-webkit-slider-thumb {
 .message-markdown p {
   margin: 0;
 }
+
+/* Roamies box creation, phosphor edge scan, pulsing task rings & step strike */
+@keyframes vortexBoxGrow {
+  0% {
+    opacity: 0.7;
+    transform: translate(-6px, -4px) scale(0.86);
+  }
+  65% {
+    opacity: 1;
+    transform: translate(0, 0) scale(1.015);
+  }
+  100% {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.vortex-box-grow {
+  transform-origin: top left;
+  animation: vortexBoxGrow 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes vortexEdgeScan {
+  0% {
+    transform: translateX(-20%);
+  }
+  100% {
+    transform: translateX(420%);
+  }
+}
+
+.vortex-edge-scan {
+  animation: vortexEdgeScan 1.35s linear infinite;
+}
+
+@keyframes vortexPulseRing {
+  0% {
+    transform: scale(0.75);
+    opacity: 0.9;
+  }
+  100% {
+    transform: scale(1.9);
+    opacity: 0;
+  }
+}
+
+.vortex-pulse-ring {
+  animation: vortexPulseRing 1.3s ease-out infinite;
+}
+
+@keyframes vortexThoughtDot {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: translateY(0);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-2px);
+    box-shadow: 0 0 8px rgba(120, 255, 226, 0.9);
+  }
+}
+
+.vortex-thought-dot {
+  animation: vortexThoughtDot 0.9s steps(3) infinite;
+}

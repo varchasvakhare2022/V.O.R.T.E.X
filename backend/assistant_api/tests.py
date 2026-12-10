@@ -979,6 +979,48 @@ class AdvancedUpgradeTests(TestCase):
             self.assertTrue(unm.data["ok"])
             self.assertFalse(unm.data["mic"]["muted"])
 
+    @override_settings(VORTEX_SECURITY_ENABLED=False, VORTEX_TOOLS_ENABLED=True)
+    def test_chat_stream_emits_tool_activity_events(self) -> None:
+        from assistant_api.tools.base import ToolResult
+
+        fake_service = AssistantService()
+        fake_service.provider = None
+
+        fake_result = ToolResult(
+            name="web_search",
+            success=True,
+            summary="Tesla shares trade near $361.",
+            data=[{"title": "Tesla Quote", "url": "https://finance.yahoo.com/quote/TSLA"}],
+        )
+
+        client = APIClient()
+        with (
+            patch("assistant_api.views.get_assistant_service", return_value=fake_service),
+            patch.object(fake_service.tool_registry, "choose_tools", return_value=["web_search"]),
+            patch.object(fake_service.tool_registry, "_run_tool_guarded", return_value=fake_result),
+        ):
+            res = client.post(
+                "/api/chat/stream/",
+                data={"message": "Search Tesla stock price today", "memory_enabled": False},
+                format="json",
+            )
+            self.assertEqual(res.status_code, 200)
+            body = b"".join(res.streaming_content).decode("utf-8")
+            events = [json.loads(line) for line in body.splitlines() if line.strip()]
+            activities = [ev for ev in events if ev.get("type") == "activity"]
+            phases = [ev.get("phase") for ev in activities]
+            self.assertIn("thinking", phases)
+            self.assertIn("plan", phases)
+            self.assertIn("tool_start", phases)
+            self.assertIn("tool_done", phases)
+            start_ev = next(ev for ev in activities if ev.get("phase") == "tool_start")
+            self.assertEqual(start_ev["form"], "search")
+            self.assertEqual(start_ev["kind"], "web")
+            done_ev = next(ev for ev in activities if ev.get("phase") == "tool_done")
+            self.assertTrue(done_ev["success"])
+            self.assertEqual(done_ev["sources"][0]["url"], "https://finance.yahoo.com/quote/TSLA")
+
+
 
 
 

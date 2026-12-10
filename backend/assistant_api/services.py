@@ -299,14 +299,12 @@ class AssistantService:
         self._pending_lock = threading.Lock()
         self._pending_actions: dict[str, dict] = {}
 
-    def _prepare_reply_context(
+    def _prepare_reply_pre_tools(
         self,
         *,
         user_text: str,
-        history: Iterable[dict[str, str]],
         user_id: str,
         conversation_id: int | None,
-        mode: str = "general",
         memory_enabled: bool = True,
         memory_scope: str = "session",
         exclude_message_ids: Iterable[int] | None = None,
@@ -349,14 +347,29 @@ class AssistantService:
             except Exception:
                 retrieved_memories = []
 
-        llm_planner_fn = self.provider.generate if self.provider is not None else None
-        tool_results = self.tool_registry.execute(
-            query=normalized,
-            retrieved_memories=retrieved_memories if retrieved_memories else None,
-            llm_generate_fn=llm_planner_fn,
-        )
+        return None, {
+            "normalized": normalized,
+            "language_profile": language_profile,
+            "intent_profile": intent_profile,
+            "retrieved_memories": retrieved_memories,
+        }
 
-        # Register pending confirmation action if any policy-gated tool paused for approval
+    def _finalize_post_tools(
+        self,
+        *,
+        pre: dict,
+        tool_results: list[ToolResult],
+        history: Iterable[dict[str, str]],
+        user_id: str,
+        mode: str,
+        memory_enabled: bool,
+        memory_scope: str,
+    ) -> tuple[AssistantReply | None, dict]:
+        normalized = pre["normalized"]
+        language_profile = pre["language_profile"]
+        intent_profile = pre["intent_profile"]
+        retrieved_memories = pre["retrieved_memories"]
+
         pending_conf = self._capture_pending_confirmation(user_id=user_id, tool_results=tool_results)
         if pending_conf is not None:
             return (
@@ -414,6 +427,45 @@ class AssistantService:
             "tool_results": tool_results,
             "prompt": prompt,
         }
+
+    def _prepare_reply_context(
+        self,
+        *,
+        user_text: str,
+        history: Iterable[dict[str, str]],
+        user_id: str,
+        conversation_id: int | None,
+        mode: str = "general",
+        memory_enabled: bool = True,
+        memory_scope: str = "session",
+        exclude_message_ids: Iterable[int] | None = None,
+    ) -> tuple[AssistantReply | None, dict]:
+        ready, pre = self._prepare_reply_pre_tools(
+            user_text=user_text,
+            user_id=user_id,
+            conversation_id=conversation_id,
+            memory_enabled=memory_enabled,
+            memory_scope=memory_scope,
+            exclude_message_ids=exclude_message_ids,
+        )
+        if ready is not None:
+            return ready, {}
+
+        llm_planner_fn = self.provider.generate if self.provider is not None else None
+        tool_results = self.tool_registry.execute(
+            query=pre["normalized"],
+            retrieved_memories=pre["retrieved_memories"] if pre["retrieved_memories"] else None,
+            llm_generate_fn=llm_planner_fn,
+        )
+        return self._finalize_post_tools(
+            pre=pre,
+            tool_results=tool_results,
+            history=history,
+            user_id=user_id,
+            mode=mode,
+            memory_enabled=memory_enabled,
+            memory_scope=memory_scope,
+        )
 
     def build_reply(
         self,
@@ -486,13 +538,19 @@ class AssistantService:
         memory_scope: str = "session",
         exclude_message_ids: Iterable[int] | None = None,
     ) -> Iterator[dict]:
-        """Yield incremental {'type':'delta','text':...} events followed by {'type':'done','reply':AssistantReply}."""
-        ready, ctx = self._prepare_reply_context(
+        """Yield incremental {'type':'activity'|'delta','text':...} events followed by {'type':'done','reply':AssistantReply}."""
+        yield {
+            "type": "activity",
+            "phase": "thinking",
+            "label": "Thinking...",
+            "detail": user_text.strip()[:100],
+            "form": "sphere",
+            "kind": "thought",
+        }
+        ready, pre = self._prepare_reply_pre_tools(
             user_text=user_text,
-            history=history,
             user_id=user_id,
             conversation_id=conversation_id,
-            mode=mode,
             memory_enabled=memory_enabled,
             memory_scope=memory_scope,
             exclude_message_ids=exclude_message_ids,
@@ -501,6 +559,33 @@ class AssistantService:
             if ready.content:
                 yield {"type": "delta", "text": ready.content}
             yield {"type": "done", "reply": ready}
+            return
+
+        llm_planner_fn = self.provider.generate if self.provider is not None else None
+        tool_results: list[ToolResult] = []
+        for ev in self.tool_registry.execute_iter(
+            query=pre["normalized"],
+            retrieved_memories=pre["retrieved_memories"] if pre["retrieved_memories"] else None,
+            llm_generate_fn=llm_planner_fn,
+        ):
+            if ev.get("type") == "activity":
+                yield ev
+            elif ev.get("type") == "results":
+                tool_results = ev.get("results") or []
+
+        ready_post, ctx = self._finalize_post_tools(
+            pre=pre,
+            tool_results=tool_results,
+            history=history,
+            user_id=user_id,
+            mode=mode,
+            memory_enabled=memory_enabled,
+            memory_scope=memory_scope,
+        )
+        if ready_post is not None:
+            if ready_post.content:
+                yield {"type": "delta", "text": ready_post.content}
+            yield {"type": "done", "reply": ready_post}
             return
 
         normalized = ctx["normalized"]

@@ -680,5 +680,17 @@ class LivenessAndAntiSpoofTests(TestCase):
                 self.assertEqual(guardian.state, "UNLOCKED")
                 self.assertIn("Liveness + Face verified", guardian.last_message)
 
+            # Verify live camera overlay horizontally mirrors the frame + face bbox while keeping HUD readable
+            asym = np.zeros((240, 320, 3), dtype=np.uint8)
+            cv2.rectangle(asym, (30, 170), (75, 220), (0, 255, 0), -1)  # green square on raw left side
+            jpg_mirrored = guardian._render_overlay_jpeg(asym, None, "absent", "UNLOCKED", mirror=True)
+            decoded = cv2.imdecode(np.frombuffer(jpg_mirrored, dtype=np.uint8), cv2.IMREAD_COLOR)
+            self.assertIsNotNone(decoded)
+            # Mirrored: raw x=[30..75] sits at x=[244..289] on the right side
+            right_patch = decoded[175:215, 250:284, 1].mean()
+            left_patch = decoded[175:215, 35:70, 1].mean()
+            self.assertGreater(float(right_patch), 200.0)
+            self.assertLess(float(left_patch), 20.0)
+
 
 

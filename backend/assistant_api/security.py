@@ -619,11 +619,15 @@ class SecurityGuardianService:
         state: str,
         *,
         liveness_hud: Optional[dict] = None,
+        mirror: bool = True,
     ) -> bytes:
-        vis = frame_bgr.copy()
+        vis = cv2.flip(frame_bgr, 1) if mirror else frame_bgr.copy()
+        frame_w = vis.shape[1]
         spoof_suspected = bool(liveness_hud and liveness_hud.get("spoof_suspected"))
         if match is not None and match.bbox is not None:
             x1, y1, x2, y2 = match.bbox
+            if mirror:
+                x1, x2 = max(0, frame_w - 1 - x2), min(frame_w - 1, frame_w - 1 - x1)
             if spoof_suspected or presence == "spoof":
                 color = (60, 60, 255)  # sharp red in BGR
                 tag = f"SPOOF BLOCKED {match.score:.2f}"
@@ -651,7 +655,9 @@ class SecurityGuardianService:
         if liveness_hud and liveness_hud.get("landmarks_106") is not None and liveness_hud.get("challenge_active"):
             pts = liveness_hud["landmarks_106"]
             for idx in (35, 39, 40, 33, 89, 93, 94, 87, 86):
-                px, py = int(round(pts[idx, 0])), int(round(pts[idx, 1]))
+                raw_px = int(round(pts[idx, 0]))
+                px = (frame_w - 1 - raw_px) if mirror else raw_px
+                py = int(round(pts[idx, 1]))
                 cv2.circle(vis, (px, py), 2, (160, 255, 110), -1, cv2.LINE_AA)
 
         badge = f"{state} | {presence.upper()}"
@@ -763,7 +769,8 @@ class SecurityGuardianService:
             motion = self._compute_motion_energy(frame)
             metrics = analyze_frame_quality(frame)
 
-            ok_raw, raw_buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+            mirrored_display = cv2.flip(frame, 1)
+            ok_raw, raw_buf = cv2.imencode(".jpg", mirrored_display, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
             raw_jpeg = raw_buf.tobytes() if ok_raw else None
 
             if metrics.is_obstructed:

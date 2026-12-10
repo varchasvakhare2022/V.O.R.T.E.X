@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import ctypes
+from ctypes import wintypes
 import io
 import json
 from pathlib import Path
 import re
+import sys
 import threading
 import time
 from typing import Optional
+import uuid
 import wave
 
 import av
@@ -384,6 +388,106 @@ def analyze_speech_energy(audio_16k: np.ndarray) -> dict[str, float]:
     }
 
 
+def _query_or_unmute_windows_mic(*, unmute: bool = False) -> dict:
+    """Inspect or unmute the default Windows capture endpoint via CoreAudio COM."""
+    if sys.platform != "win32":
+        return {"supported": False, "muted": False, "volume_percent": None}
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.ULONG),
+            ("Data2", wintypes.USHORT),
+            ("Data3", wintypes.USHORT),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+        def __init__(self, spec: str) -> None:
+            parsed = uuid.UUID(spec)
+            super().__init__(
+                parsed.time_low,
+                parsed.time_mid,
+                parsed.time_hi_version,
+                (ctypes.c_ubyte * 8)(*parsed.bytes[8:]),
+            )
+
+    def _release(ptr: ctypes.c_void_p | None) -> None:
+        if ptr and ptr.value:
+            try:
+                vtbl = ctypes.cast(ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+                rel = ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)(vtbl[2])
+                rel(ptr)
+            except Exception:
+                pass
+
+    ole32 = ctypes.windll.ole32
+    co_hr = ole32.CoInitialize(None)
+    p_enum = ctypes.c_void_p()
+    p_dev = ctypes.c_void_p()
+    p_vol = ctypes.c_void_p()
+    try:
+        clsid_enum = _GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}")
+        iid_enum = _GUID("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+        iid_vol = _GUID("{5CDF2C82-841E-4546-9722-0CF74078229A}")
+
+        hr = ole32.CoCreateInstance(
+            ctypes.byref(clsid_enum),
+            None,
+            1,
+            ctypes.byref(iid_enum),
+            ctypes.byref(p_enum),
+        )
+        if hr < 0 or not p_enum.value:
+            return {"supported": False, "muted": False, "volume_percent": None}
+
+        enum_vtbl = ctypes.cast(ctypes.cast(p_enum, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+        get_default = ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(enum_vtbl[4])
+        if get_default(p_enum, 1, 0, ctypes.byref(p_dev)) < 0 or not p_dev.value:
+            return {"supported": False, "muted": False, "volume_percent": None}
+
+        dev_vtbl = ctypes.cast(ctypes.cast(p_dev, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+        activate = ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, ctypes.POINTER(_GUID), wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(dev_vtbl[3])
+        if activate(p_dev, ctypes.byref(iid_vol), 1, None, ctypes.byref(p_vol)) < 0 or not p_vol.value:
+            return {"supported": False, "muted": False, "volume_percent": None}
+
+        vol_vtbl = ctypes.cast(ctypes.cast(p_vol, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+        get_vol = ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, ctypes.POINTER(ctypes.c_float))(vol_vtbl[9])
+        get_mute = ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL))(vol_vtbl[15])
+
+        if unmute:
+            set_mute = ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, wintypes.BOOL, ctypes.c_void_p)(vol_vtbl[14])
+            set_mute(p_vol, wintypes.BOOL(False), None)
+            cur_lvl = ctypes.c_float()
+            if get_vol(p_vol, ctypes.byref(cur_lvl)) >= 0 and cur_lvl.value < 0.45:
+                set_vol = ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, ctypes.c_float, ctypes.c_void_p)(vol_vtbl[7])
+                set_vol(p_vol, ctypes.c_float(0.80), None)
+
+        level = ctypes.c_float()
+        muted = wintypes.BOOL()
+        get_vol(p_vol, ctypes.byref(level))
+        get_mute(p_vol, ctypes.byref(muted))
+        return {
+            "supported": True,
+            "muted": bool(muted.value),
+            "volume_percent": round(float(level.value) * 100.0, 1),
+        }
+    except Exception:
+        return {"supported": False, "muted": False, "volume_percent": None}
+    finally:
+        _release(p_vol)
+        _release(p_dev)
+        _release(p_enum)
+        if co_hr in (0, 1):
+            ole32.CoUninitialize()
+
+
+def get_windows_mic_status() -> dict:
+    return _query_or_unmute_windows_mic(unmute=False)
+
+
+def unmute_windows_mic() -> dict:
+    return _query_or_unmute_windows_mic(unmute=True)
+
+
 def normalize_quiet_speech(
     audio_16k: np.ndarray,
     *,
@@ -687,6 +791,21 @@ class VoiceIdentityService:
                 self.get_status(),
             )
         if metrics["peak"] < 0.0018 or metrics["active_rms"] < 0.0008:
+            mic = get_windows_mic_status()
+            if mic.get("muted"):
+                vol = mic.get("volume_percent")
+                vol_note = f", gain {vol:.0f}%" if isinstance(vol, (int, float)) else ""
+                return (
+                    False,
+                    f"No clear voice detected — your Windows microphone is MUTED (mic level {metrics['active_rms']:.4f}{vol_note}). Click 'Unmute Windows Mic' above or turn off your mic's mute switch, then record again.",
+                    self.get_status(),
+                )
+            if isinstance(mic.get("volume_percent"), (int, float)) and mic["volume_percent"] <= 5.0:
+                return (
+                    False,
+                    f"No clear voice detected — Windows mic input volume is {mic['volume_percent']:.0f}%. Increase mic volume above 50% and record again.",
+                    self.get_status(),
+                )
             return (
                 False,
                 f"No clear voice detected (mic level {metrics['active_rms']:.4f}). Check your selected microphone in Device Diagnostics and speak normally.",

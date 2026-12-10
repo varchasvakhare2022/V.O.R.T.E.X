@@ -944,6 +944,41 @@ class AdvancedUpgradeTests(TestCase):
             done_event = [ev for ev in events if ev["type"] == "done"][-1]
             self.assertEqual(done_event["payload"]["assistant_message"]["content"], "Hello owner!")
 
+    @override_settings(VORTEX_SECURITY_ENABLED=False)
+    def test_mic_status_unmute_and_muted_enrollment_diagnostics(self) -> None:
+        from assistant_api.speech_guard import VoiceIdentityService
+
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = VoiceIdentityService(data_dir=Path(tmp))
+            with patch(
+                "assistant_api.speech_guard.get_windows_mic_status",
+                return_value={"supported": True, "muted": True, "volume_percent": 81.6},
+            ):
+                ok, detail, _ = svc.enroll_sample(np.zeros(32000, dtype=np.float32))
+                self.assertFalse(ok)
+                self.assertIn("No clear voice detected", detail)
+                self.assertIn("MUTED", detail)
+
+        client = APIClient()
+        with (
+            patch(
+                "assistant_api.views.get_windows_mic_status",
+                return_value={"supported": True, "muted": True, "volume_percent": 81.6},
+            ),
+            patch(
+                "assistant_api.views.unmute_windows_mic",
+                return_value={"supported": True, "muted": False, "volume_percent": 81.6},
+            ),
+        ):
+            st = client.get("/api/speech/mic/status/")
+            self.assertEqual(st.status_code, 200)
+            self.assertTrue(st.data["muted"])
+
+            unm = client.post("/api/speech/mic/unmute/", {}, format="json")
+            self.assertEqual(unm.status_code, 200)
+            self.assertTrue(unm.data["ok"])
+            self.assertFalse(unm.data["mic"]["muted"])
+
 
 
 

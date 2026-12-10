@@ -104,10 +104,17 @@ export async function getMicStreamWithFallback(deviceId, extraAudio = {}) {
 
 export async function startWavStreamRecorder({
   deviceId = "",
-  echoCancellation = false,
+  echoCancellation = true,
   onLevel,
+  onTrackMuteChange,
 } = {}) {
   const stream = await getMicStreamWithFallback(deviceId, { echoCancellation });
+  const track = stream.getAudioTracks()[0] || null;
+  if (track) {
+    onTrackMuteChange?.(Boolean(track.muted));
+    track.onmute = () => onTrackMuteChange?.(true);
+    track.onunmute = () => onTrackMuteChange?.(false);
+  }
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
   const audioCtx = new AudioCtx();
   if (audioCtx.state === "suspended") {
@@ -148,6 +155,10 @@ export async function startWavStreamRecorder({
     if (closed) return;
     closed = true;
     try {
+      if (track) {
+        track.onmute = null;
+        track.onunmute = null;
+      }
       processorNode.onaudioprocess = null;
       processorNode.disconnect();
       sourceNode.disconnect();
@@ -156,10 +167,13 @@ export async function startWavStreamRecorder({
     } catch {
       // Ignore WebAudio teardown issues
     }
-    stream.getTracks().forEach((track) => track.stop());
+    stream.getTracks().forEach((t) => t.stop());
   };
 
   return {
+    isTrackMuted() {
+      return Boolean(track?.muted);
+    },
     stop() {
       cleanup();
       const merged = concatFloat32(chunks);

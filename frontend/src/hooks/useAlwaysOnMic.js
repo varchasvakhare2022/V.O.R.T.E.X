@@ -157,6 +157,28 @@ export function useAlwaysOnMic({
           return;
         }
 
+        const track = stream.getAudioTracks()[0] || null;
+        if (track) {
+          if (track.muted) {
+            callbacksRef.current.onStatus?.({
+              state: "muted",
+              label: "Windows mic is muted",
+            });
+          }
+          track.onmute = () => {
+            callbacksRef.current.onStatus?.({
+              state: "muted",
+              label: "Windows mic is muted",
+            });
+          };
+          track.onunmute = () => {
+            callbacksRef.current.onStatus?.({
+              state: "standby",
+              label: standbyLabelFor(listenModeRef.current || "smart"),
+            });
+          };
+        }
+
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         audioCtx = new AudioCtx();
         if (audioCtx.state === "suspended") {

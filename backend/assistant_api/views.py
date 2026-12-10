@@ -17,7 +17,12 @@ from .models import Conversation, Message
 from .proactive import get_proactive_engine, parse_reminder_request
 from .security import get_security_guardian
 from .speech import SpeechTranscriptionService
-from .speech_guard import decode_audio_to_16k_mono, get_always_on_speech_service
+from .speech_guard import (
+    decode_audio_to_16k_mono,
+    get_always_on_speech_service,
+    get_windows_mic_status,
+    unmute_windows_mic,
+)
 from .tools.system_health import SystemHealthTool
 from .serializers import (
     ChatRequestSerializer,
@@ -623,7 +628,7 @@ class VoiceEnrollSampleView(APIView):
         audio_16k, _ = decode_audio_to_16k_mono(audio_file.read())
         ok, message, state = get_always_on_speech_service().voice_id.enroll_sample(audio_16k, reset=reset)
         code = status.HTTP_200_OK if ok else status.HTTP_400_BAD_REQUEST
-        return Response({"ok": ok, "detail": message, "voice": state}, status=code)
+        return Response({"ok": ok, "detail": message, "voice": state, "mic": get_windows_mic_status()}, status=code)
 
 
 class VoiceEnrollCompleteView(APIView):
@@ -637,7 +642,7 @@ class VoiceEnrollCompleteView(APIView):
         mode = str(request.data.get("mode", "replace"))
         ok, message, state = get_always_on_speech_service().voice_id.complete_enrollment(mode=mode)
         code = status.HTTP_200_OK if ok else status.HTTP_400_BAD_REQUEST
-        return Response({"ok": ok, "detail": message, "voice": state}, status=code)
+        return Response({"ok": ok, "detail": message, "voice": state, "mic": get_windows_mic_status()}, status=code)
 
 
 class VoiceResetView(APIView):
@@ -667,6 +672,32 @@ class VoiceGuardSettingsView(APIView):
             threshold=float(threshold) if threshold is not None else None,
         )
         return Response({"ok": True, "voice": state})
+
+
+class MicStatusView(APIView):
+    authentication_classes = []
+    permission_classes = []
+
+    def get(self, request):
+        return Response(get_windows_mic_status())
+
+
+class MicUnmuteView(APIView):
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request):
+        locked = _locked_response()
+        if locked is not None:
+            return locked
+        mic = unmute_windows_mic()
+        ok = not bool(mic.get("muted"))
+        detail = (
+            f"Windows microphone unmuted ({mic.get('volume_percent') or 80:.0f}% gain)."
+            if ok
+            else "Windows still reports the microphone muted — release the physical mute switch on your mic/headset or check Windows Sound Settings."
+        )
+        return Response({"ok": ok, "detail": detail, "mic": mic})
 
 
 class SecurityStatusView(APIView):

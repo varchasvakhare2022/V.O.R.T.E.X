@@ -298,6 +298,16 @@ export async function updateVoiceGuardSettings({ guardEnabled, threshold }) {
   return response.data || {};
 }
 
+export async function fetchMicStatus() {
+  const response = await http.get("/speech/mic/status/");
+  return response.data || {};
+}
+
+export async function unmuteWindowsMic() {
+  const response = await http.post("/speech/mic/unmute/", {});
+  return response.data || {};
+}
+
 export async function fetchProactiveEvents(since = 0) {
   const response = await http.get(`/proactive/events/?since=${encodeURIComponent(since)}`);
   return response.data || { events: [], last_id: since };

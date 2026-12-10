@@ -3,8 +3,10 @@ import { ArrowLeft, Mic, Radio, RefreshCcw, Settings2, ShieldCheck, Trash2, Volu
 import {
   completeVoiceEnrollment,
   enrollVoiceSample,
+  fetchMicStatus,
   fetchVoiceProfileStatus,
   resetVoiceProfile,
+  unmuteWindowsMic,
   updateVoiceGuardSettings,
 } from "@/services/chatService";
 import { startWavStreamRecorder } from "@/utils/audioCapture";
@@ -39,6 +41,8 @@ export default function VoiceSettingsPanel({
   onOpenSoundSettings,
 }) {
   const [voiceProfile, setVoiceProfile] = useState(null);
+  const [micStatus, setMicStatus] = useState(null);
+  const [unmutingMic, setUnmutingMic] = useState(false);
   const [recordingSample, setRecordingSample] = useState(false);
   const [sampleLevel, setSampleLevel] = useState(0);
   const [voiceMsg, setVoiceMsg] = useState("");
@@ -59,6 +63,10 @@ export default function VoiceSettingsPanel({
         setVoiceProfile(res);
         if (typeof res?.threshold === "number") setVoiceThreshold(res.threshold);
       })
+      .catch(() => {});
+
+    fetchMicStatus()
+      .then((res) => setMicStatus(res))
       .catch(() => {});
 
     const handleKeyDown = (event) => {
@@ -82,22 +90,58 @@ export default function VoiceSettingsPanel({
     };
   }, [open]);
 
+  const handleUnmuteMic = async () => {
+    setUnmutingMic(true);
+    setVoiceErr("");
+    try {
+      const res = await unmuteWindowsMic();
+      if (res?.mic) setMicStatus(res.mic);
+      if (res?.ok) {
+        setVoiceMsg(res.detail || "Windows microphone unmuted.");
+      } else {
+        setVoiceErr(res?.detail || "Could not unmute Windows microphone.");
+      }
+    } catch (err) {
+      setVoiceErr(err?.message || "Failed to unmute Windows microphone.");
+    } finally {
+      setUnmutingMic(false);
+    }
+  };
+
   const recordVoiceEnrollSample = async () => {
     if (recordingSample || !navigator.mediaDevices?.getUserMedia) return;
     setVoiceErr("");
-    setVoiceMsg("Preparing microphone...");
+    setVoiceMsg("Checking microphone state...");
     setSampleLevel(0);
     setRecordingSample(true);
     setVoiceEnrollBusy?.(true);
 
     try {
+      const latestMic = await fetchMicStatus().catch(() => null);
+      if (latestMic) setMicStatus(latestMic);
+      if (latestMic?.muted) {
+        setVoiceMsg("");
+        setRecordingSample(false);
+        setVoiceEnrollBusy?.(false);
+        setVoiceErr(
+          "Your Windows microphone is MUTED. Click 'Unmute Windows Mic' above or turn off your headset/mic hardware mute switch, then record again.",
+        );
+        return;
+      }
+
+      setVoiceMsg("Preparing microphone...");
       // Allow always-on mic hook to release active stream cleanly first
-      await new Promise((resolve) => setTimeout(resolve, 280));
+      await new Promise((resolve) => setTimeout(resolve, 380));
       const controller = await startWavStreamRecorder({
         deviceId: selectedInputDeviceId,
-        echoCancellation: false,
+        echoCancellation: true,
         onLevel: (rms) => {
           setSampleLevel(Math.min(100, Math.round(rms * 4200)));
+        },
+        onTrackMuteChange: (muted) => {
+          if (muted) {
+            setMicStatus((prev) => ({ ...(prev || {}), muted: true }));
+          }
         },
       });
       wavRecorderRef.current = controller;
@@ -110,14 +154,20 @@ export default function VoiceSettingsPanel({
         if (!active) return;
 
         try {
+          const trackMutedDuringCapture = active.isTrackMuted?.();
           const { blob } = active.stop();
+          if (trackMutedDuringCapture) {
+            fetchMicStatus().then((m) => setMicStatus(m)).catch(() => {});
+          }
           setVoiceMsg("Saving voiceprint sample...");
           const isFirst = (voiceProfile?.staging_count || 0) === 0;
           const res = await enrollVoiceSample(blob, isFirst);
           setVoiceProfile(res.voice);
+          if (res?.mic) setMicStatus(res.mic);
           setVoiceErr("");
           setVoiceMsg(res.detail || "Sample recorded.");
         } catch (err) {
+          fetchMicStatus().then((m) => setMicStatus(m)).catch(() => {});
           setVoiceMsg("");
           setVoiceErr(err.message || "Failed to enroll voice sample.");
         } finally {
@@ -435,6 +485,32 @@ export default function VoiceSettingsPanel({
                 </div>
               ) : null}
 
+              {micStatus?.muted ||
+              (typeof micStatus?.volume_percent === "number" && micStatus.volume_percent <= 5) ? (
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/40 bg-amber-500/15 px-3.5 py-2.5 text-xs text-amber-100">
+                  <div className="min-w-0 flex-1">
+                    <div className="font-semibold text-amber-200">
+                      Windows Microphone{" "}
+                      {micStatus?.muted
+                        ? "is MUTED"
+                        : `Gain Too Low (${micStatus?.volume_percent}%)`}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-amber-100/85">
+                      Zero audio is reaching VORTEX ({micStatus?.volume_percent ?? "--"}% level).
+                      Unmute in Windows or check your mic&apos;s physical mute switch.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={unmutingMic}
+                    onClick={handleUnmuteMic}
+                    className="shrink-0 rounded-lg border border-amber-300/50 bg-amber-400/20 px-3 py-1.5 text-xs font-semibold text-amber-100 transition hover:bg-amber-400/35 disabled:opacity-50"
+                  >
+                    {unmutingMic ? "Unmuting..." : "Unmute Windows Mic"}
+                  </button>
+                </div>
+              ) : null}
+
               {voiceMsg ? (
                 <div className="mb-3 rounded-xl border border-emerald-400/25 bg-emerald-400/10 px-3.5 py-2 text-xs text-emerald-100">
                   {voiceMsg}
@@ -451,12 +527,15 @@ export default function VoiceSettingsPanel({
                   type="button"
                   onClick={() => setAlwaysOnMic(!alwaysOnMic)}
                   className={`w-full rounded-xl border px-4 py-3 text-left text-sm transition ${
-                    alwaysOnMic
-                      ? "border-emerald-400/45 bg-emerald-400/10 text-emerald-100"
-                      : "border-white/10 bg-white/[0.03] text-slate-300"
+                    micStatus?.muted
+                      ? "border-amber-400/40 bg-amber-400/10 text-amber-100"
+                      : alwaysOnMic
+                        ? "border-emerald-400/45 bg-emerald-400/10 text-emerald-100"
+                        : "border-white/10 bg-white/[0.03] text-slate-300"
                   }`}
                 >
-                  Always-Active Mic Sentinel: {alwaysOnMic ? "LISTENING 24/7" : "PAUSED"}
+                  Always-Active Mic Sentinel:{" "}
+                  {micStatus?.muted ? "OS MIC MUTED" : alwaysOnMic ? "LISTENING 24/7" : "PAUSED"}
                 </button>
 
                 <div className="rounded-xl border border-white/10 bg-slate-950/45 p-3">
@@ -581,6 +660,16 @@ export default function VoiceSettingsPanel({
                 <div className="flex items-center justify-between rounded-xl border border-white/8 bg-slate-950/40 px-4 py-3">
                   <span>Input devices</span>
                   <span>{inputDevices.length}</span>
+                </div>
+                <div className="flex items-center justify-between rounded-xl border border-white/8 bg-slate-950/40 px-4 py-3">
+                  <span>Windows mic state</span>
+                  <span className={micStatus?.muted ? "font-medium text-amber-300" : "text-emerald-300"}>
+                    {micStatus?.supported
+                      ? micStatus.muted
+                        ? `MUTED (${micStatus.volume_percent ?? "--"}%)`
+                        : `Live (${micStatus.volume_percent ?? "--"}%)`
+                      : "System default"}
+                  </span>
                 </div>
                 <div className="flex items-center justify-between rounded-xl border border-white/8 bg-slate-950/40 px-4 py-3">
                   <span>Output devices</span>

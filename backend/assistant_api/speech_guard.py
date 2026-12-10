@@ -192,6 +192,9 @@ DIRECT_ACTION_VERB_RE = re.compile(
 
 DIRECT_INFO_QUERY_RE = re.compile(
     r"^(?:what(?:'s| is)\s+(?:the\s+)?(?:time|date|day|weather|battery|ram|memory|cpu|disk|storage|network|ip|wifi|volume|brightness|on\s+(?:my\s+)?screen)\b|"
+    r"(?:who|what)\s+are\s+you\b|"
+    r"(?:do\s+you\s+have|are\s+you\s+using|does\s+(?:this|vortex)\s+have)\s+(?:an?\s+)?(?:llm|ai|brain|model|ollama|gpt)\b|"
+    r"(?:what(?:'s| is)\s+(?:your|the)\s+(?:llm|model|ai)|tell\s+me\s+(?:a\s+joke|about\s+yourself))\b|"
     r"what\s+time\s+is\s+it\b|"
     r"(?:battery|ram|memory|cpu|disk|system)\s+(?:status|health|telemetry|usage|level|percentage)\b|"
     r"(?:awaaz|volume)\s+(?:badhao|kam\s+karo|mute|band)\b|"
@@ -1003,7 +1006,7 @@ class AlwaysOnSpeechService:
         return time.time() < self._followup_until
 
     def extend_followup(self, seconds: float | None = None) -> float:
-        dur = float(seconds or getattr(settings, "VORTEX_WAKE_FOLLOWUP_SECONDS", 12.0))
+        dur = float(seconds or getattr(settings, "VORTEX_WAKE_FOLLOWUP_SECONDS", 18.0))
         self._followup_until = time.time() + dur
         return dur
 

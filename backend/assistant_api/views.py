@@ -102,14 +102,26 @@ class HealthView(APIView):
     permission_classes = []
 
     def get(self, request):
+        svc = get_assistant_service()
         provider = settings.VORTEX_LLM_PROVIDER or "fallback"
-        if _assistant_service is not None and _assistant_service.provider is not None:
-            provider = _assistant_service.provider.name
+        llm_online = False
+        llm_model = ""
+        if svc.provider is not None:
+            provider = svc.provider.name
+            if hasattr(svc.provider, "check_health"):
+                info = svc.provider.check_health(timeout=0.7)
+                llm_online = bool(info.get("online"))
+                llm_model = str(info.get("model") or "")
+            else:
+                llm_online = True
+                llm_model = str(getattr(svc.provider, "model", "") or "")
         return Response(
             {
                 "status": "ok",
                 "api_version": 3,
                 "provider": provider,
+                "llm_online": llm_online,
+                "llm_model": llm_model,
                 "database": getattr(settings, "ACTIVE_DB_BACKEND", "sqlite"),
                 "database_fallback_reason": getattr(settings, "DB_FALLBACK_REASON", ""),
             }

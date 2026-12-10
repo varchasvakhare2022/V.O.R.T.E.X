@@ -4,6 +4,7 @@ import {
   createConversation as createConversationRequest,
   deleteRemoteConversation,
   fetchConversations,
+  fetchHealthStatus,
   fetchMessages,
   sendMessageStream,
 } from "@/services/chatService";
@@ -221,7 +222,15 @@ export const useChatStore = create(
       hydrateSessions: async () => {
         set({ isHydrating: true, error: null });
         try {
-          const remote = await fetchConversations();
+          const [remote, health] = await Promise.all([
+            fetchConversations(),
+            fetchHealthStatus().catch(() => null),
+          ]);
+          const llmLabel = health?.llm_online
+            ? `${health.provider || "llm"}: ${health.llm_model || "ready"}`
+            : health?.provider
+              ? `${health.provider} offline`
+              : "API online";
           set((state) => {
             const merged = state.sessions.map((session) => {
               const match = remote.find((r) => String(r.id) === String(session.conversationId));
@@ -237,7 +246,7 @@ export const useChatStore = create(
               sessions: mergeSessionMeta(merged, []),
               remoteConversations: remote,
               isHydrating: false,
-              connectionLabel: "API online",
+              connectionLabel: llmLabel,
             };
           });
         } catch (error) {

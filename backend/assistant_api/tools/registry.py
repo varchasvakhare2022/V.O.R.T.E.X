@@ -82,9 +82,25 @@ class ToolRegistry:
         lowered = query.lower()
         return any(pattern in lowered for pattern in BLOCKED_TOOL_PATTERNS)
 
+    @staticmethod
+    def _is_conversational_feedback_or_question(lowered: str) -> bool:
+        """Detect past-tense complaints, meta-questions, or casual chat that shouldn't fire desktop actions."""
+        if re.match(
+            r"^\s*(?:i\s+(?:told|asked|said|meant|wanted)|you\s+(?:open(?:ed)?|close(?:d)?|keep|didn'?t|don'?t|just|never)|why\s+(?:did|do|are|is|would|was|can'?t)|did\s+you|do\s+you|does\s+(?:it|this|vortex)|are\s+you|can\s+we\s+talk|when\s+(?:do|does|did)|how\s+(?:do|can|did)\s+(?:i|you)|tell\s+me\s+(?:a\s+joke|about\s+yourself))\b",
+            lowered,
+        ):
+            return True
+        if lowered.endswith("?") and not re.match(
+            r"^\s*(?:can|could|would|will)\s+you\s+(?:open|close|launch|focus|minimize|maximize|check|list|take|what)\b|^\s*(?:what(?:'s|\s+is)\s+on\s+(?:my\s+)?screen|what\s+windows)\b",
+            lowered,
+        ):
+            return True
+        return False
+
     def choose_tools(self, query: str) -> list[str]:
         lowered = query.lower().strip()
         selected: list[str] = []
+        is_feedback_or_meta = self._is_conversational_feedback_or_question(lowered)
 
         wants_deep_research = any(
             token in lowered
@@ -129,8 +145,22 @@ class ToolRegistry:
         )
 
         app_aliases = [alias for cfg in APP_CATALOG.values() for alias in cfg.get("aliases", [])]
-        has_open_close_verb = bool(re.search(r"\b(?:open|close|launch|start|run|quit|kill|exit|stop)\b", lowered))
-        matches_catalog_app = any(re.search(rf"\b{re.escape(alias)}\b", lowered) for alias in app_aliases)
+        cleaned_for_verbs = re.sub(
+            r"(?:,?\s*(?:which|that)\s+is\s+(?:already\s+)?open\b|\bopen\s+source\b|\bclose\s+enough\b|\brun\s+out\b)",
+            "",
+            lowered,
+        )
+        has_imperative_open_close = bool(
+            re.match(
+                r"^\s*(?:please|pls|kindly|hey(?:\s+vortex)?|ok(?:ay)?|can\s+you|could\s+you|would\s+you|will\s+you|now|just)?[\s,]*(?:open|close|launch|start|run|quit|kill|exit|stop)\b",
+                cleaned_for_verbs,
+            )
+            or re.search(
+                r"(?:^|[;,]|\band\s+(?:then\s+)?|\bthen\s+)(?:open|close|launch|start|quit|kill|exit)\b",
+                cleaned_for_verbs,
+            )
+        )
+        matches_catalog_app = any(re.search(rf"\b{re.escape(alias)}\b", cleaned_for_verbs) for alias in app_aliases)
 
         wants_desktop_input = bool(
             re.search(
@@ -260,40 +290,45 @@ class ToolRegistry:
             )
         )
 
-        # Do not steal "type X in notepad", "list open windows", or "what windows are open" as app open/close
-        wants_desktop_app_control = has_open_close_verb and (
-            matches_catalog_app
-            or (
-                not wants_window_manager
-                and not wants_desktop_input
-                and not wants_browser_automation
-                and not wants_system_control
-                and not wants_meeting_agent
-                and "file" not in lowered
-                and "repo" not in lowered
+        # Do not steal conversational complaints/questions ("I told you to close it, you open it again") or "list open windows"
+        wants_desktop_app_control = (
+            not is_feedback_or_meta
+            and has_imperative_open_close
+            and (
+                matches_catalog_app
+                or (
+                    not wants_window_manager
+                    and not wants_desktop_input
+                    and not wants_browser_automation
+                    and not wants_system_control
+                    and not wants_meeting_agent
+                    and "file" not in lowered
+                    and "repo" not in lowered
+                )
             )
         )
 
-        if wants_workflow:
-            return ["workflow_engine"]
-        if wants_system_control:
-            return ["system_control"]
-        if wants_system_health:
-            return ["system_health"]
-        if wants_screen_observer:
-            return ["screen_observer"]
-        if wants_meeting_agent:
-            return ["meeting_agent"]
-        if wants_window_manager and not wants_desktop_input and not (has_open_close_verb and matches_catalog_app):
-            return ["window_manager"]
-        if wants_browser_automation and not wants_desktop_input:
-            return ["browser_automation"]
-        if wants_desktop_input and not wants_desktop_app_control:
-            return ["desktop_input_control"]
-        if wants_desktop_app_control:
-            return ["desktop_app_control"]
-        if wants_desktop_input:
-            return ["desktop_input_control"]
+        if not is_feedback_or_meta:
+            if wants_workflow:
+                return ["workflow_engine"]
+            if wants_system_control:
+                return ["system_control"]
+            if wants_system_health:
+                return ["system_health"]
+            if wants_screen_observer:
+                return ["screen_observer"]
+            if wants_meeting_agent:
+                return ["meeting_agent"]
+            if wants_window_manager and not wants_desktop_input and not (has_imperative_open_close and matches_catalog_app):
+                return ["window_manager"]
+            if wants_browser_automation and not wants_desktop_input:
+                return ["browser_automation"]
+            if wants_desktop_input and not wants_desktop_app_control:
+                return ["desktop_input_control"]
+            if wants_desktop_app_control:
+                return ["desktop_app_control"]
+            if wants_desktop_input:
+                return ["desktop_input_control"]
 
         if wants_deep_research:
             selected.append("deep_search")

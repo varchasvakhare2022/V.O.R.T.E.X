@@ -961,33 +961,42 @@ class DesktopAppControlTool(BaseTool):
 
     def _extract_target_name(self, query: str, action: str) -> str:
         patterns = OPEN_PATTERNS if action == "open" else CLOSE_PATTERNS
+        earliest_match = None
         for pat in patterns:
-            m = re.search(rf"\b{pat}\s+(?:the\s+|an\s+|a\s+|app\s+)?(?P<target>.+)$", query, re.IGNORECASE)
-            if m:
-                candidate = m.group("target").strip(" ,.!?\"'")
-                candidate = re.sub(r"\b(?:please|now|for me|app|application)\b", "", candidate, flags=re.IGNORECASE).strip()
-                if candidate:
-                    return candidate
+            m = re.search(rf"\b{pat}\b\s+(?:the\s+|an\s+|a\s+|app\s+)?(?P<target>.+)$", query, re.IGNORECASE)
+            if m and (earliest_match is None or m.start() < earliest_match.start()):
+                earliest_match = m
+        if earliest_match:
+            candidate = earliest_match.group("target").strip(" ,.!?\"'")
+            candidate = re.sub(r",?\s*(?:which|that)\s+is\s+(?:already\s+)?(?:open|running|minimized)\b.*$", "", candidate, flags=re.IGNORECASE)
+            candidate = re.sub(r"\b(?:please|now|for me|app|application|browser|window)\b", "", candidate, flags=re.IGNORECASE)
+            candidate = re.sub(r"\s+", " ", candidate).strip(" ,.!?\"'")
+            if candidate:
+                return candidate
         return ""
 
     def _detect_action(self, lowered: str) -> str | None:
-        for token in OPEN_PATTERNS:
-            if re.search(rf"\b{re.escape(token)}\b", lowered):
-                return "open"
-        for token in CLOSE_PATTERNS:
-            if re.search(rf"\b{re.escape(token)}\b", lowered):
-                return "close"
-        return None
+        cleaned = re.sub(r",?\s*(?:which|that)\s+is\s+(?:already\s+)?open\b", "", lowered)
+        earliest_pos: int | None = None
+        earliest_action: str | None = None
+        for action_name, pattern_list in (("close", CLOSE_PATTERNS), ("open", OPEN_PATTERNS)):
+            for token in pattern_list:
+                m = re.search(rf"\b{re.escape(token)}\b", cleaned)
+                if m and (earliest_pos is None or m.start() < earliest_pos):
+                    earliest_pos = m.start()
+                    earliest_action = action_name
+        return earliest_action
 
     def _detect_app(self, lowered: str) -> str | None:
         # Match longest alias first so "youtube music" matches before "youtube"
-        norm_q = _normalize_app_token(lowered)
+        cleaned = re.sub(r",?\s*(?:which|that)\s+is\s+(?:already\s+)?(?:open|running|minimized)\b", "", lowered)
+        norm_q = _normalize_app_token(cleaned)
         candidates: list[tuple[int, str, str]] = []
         for app_key, config in APP_CATALOG.items():
             for alias in config.get("aliases", []):
                 candidates.append((len(alias), alias, app_key))
         for _length, alias, app_key in sorted(candidates, reverse=True):
-            if re.search(rf"\b{re.escape(alias)}\b", lowered):
+            if re.search(rf"\b{re.escape(alias)}\b", cleaned):
                 return app_key
             na = _normalize_app_token(alias)
             if len(na) >= 6 and na in norm_q:

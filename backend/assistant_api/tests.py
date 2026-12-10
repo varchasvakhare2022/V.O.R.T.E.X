@@ -1118,6 +1118,46 @@ class AdvancedUpgradeTests(TestCase):
             self.assertEqual(out["command"], "Open Antigravity")
             self.assertIn("Antigravity", small_m.last_kwargs.get("hotwords", ""))
 
+    def test_close_app_with_trailing_open_clause_and_conversational_feedback_guard(self) -> None:
+        from assistant_api.tools.desktop_app_control import DesktopAppControlTool
+        from assistant_api.tools.registry import ToolRegistry
+
+        tool = DesktopAppControlTool()
+        self.assertEqual(tool._detect_action("close chrome, browser, which is open"), "close")
+        self.assertEqual(tool._detect_app("close chrome, browser, which is open"), "chrome")
+        self.assertEqual(tool._detect_action("open chrome"), "open")
+
+        reg = ToolRegistry()
+        self.assertEqual(reg.choose_tools("I told you to close it, you open it again."), [])
+        self.assertEqual(reg.choose_tools("do you have any llm?"), [])
+        self.assertEqual(reg.choose_tools("why did you open chrome?"), [])
+        self.assertEqual(reg.choose_tools("close chrome, browser, which is open"), ["desktop_app_control"])
+        self.assertEqual(reg.choose_tools("What is the price of Tesla stock today?"), ["financial_data", "web_search"])
+
+        svc = AssistantService()
+        resolved = svc._resolve_pronoun_command(
+            "close it",
+            [
+                {"role": "user", "content": "open chrome"},
+                {"role": "assistant", "content": "chrome is open now."},
+            ],
+        )
+        self.assertEqual(resolved, "close chrome")
+
+        class FakeHealthProvider:
+            name = "ollama"
+
+            def check_health(self, timeout: float = 0.7):
+                return {"online": True, "provider": "ollama", "model": "llama3.2:3b"}
+
+        svc.provider = FakeHealthProvider()
+        client = APIClient()
+        with patch("assistant_api.views.get_assistant_service", return_value=svc):
+            health_res = client.get("/api/health/")
+            self.assertEqual(health_res.status_code, 200)
+            self.assertTrue(health_res.data["llm_online"])
+            self.assertEqual(health_res.data["llm_model"], "llama3.2:3b")
+
 
 
 

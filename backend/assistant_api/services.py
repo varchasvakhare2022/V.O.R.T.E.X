@@ -2,8 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import sys
 import threading
 import time
 from typing import Iterable, Iterator
@@ -125,7 +129,7 @@ Core behavior:
 - Avoid flattery, speeches, and overly ceremonial phrasing.
 - Avoid sounding like a counselor unless the user is clearly asking for emotional support.
 - Do not address the user by name unless they explicitly ask for a more personal style or the name is directly relevant.
-- Never describe yourself as "Ollama", "OpenAI", "a model", "an LLM", or "the provider" unless the user explicitly asks about implementation details.
+- Do not describe yourself as an unattached cloud model unless the user asks how your local AI works; if asked whether you use an LLM or Ollama, explain accurately that you are VORTEX powered by a local Ollama LLM on this machine.
 - Present yourself as VORTEX, the assistant, not the backend.
 
 Tool behavior:
@@ -187,44 +191,112 @@ class OllamaProvider(BaseLLMProvider):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout = timeout
+        self._wake_lock = threading.Lock()
+        self._last_wake_attempt = 0.0
+
+    @staticmethod
+    def _locate_ollama_exe() -> str | None:
+        if sys.platform == "win32":
+            cand = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama.exe"
+            if cand.exists():
+                return str(cand)
+        return shutil.which("ollama")
+
+    def check_health(self, timeout: float = 0.8) -> dict:
+        try:
+            res = requests.get(f"{self.base_url}/api/tags", timeout=timeout)
+            if res.ok:
+                models = [str(m.get("name") or "") for m in (res.json().get("models") or []) if m.get("name")]
+                active_model = self.model if self.model in models or not models else models[0]
+                if active_model != self.model and active_model:
+                    self.model = active_model
+                return {"online": True, "provider": "ollama", "model": self.model, "models": models}
+        except Exception:
+            pass
+        return {"online": False, "provider": "ollama", "model": self.model, "models": []}
+
+    def _wake_ollama_server(self) -> bool:
+        if "test" in str(settings.DATABASES.get("default", {}).get("NAME", "")).lower():
+            return False
+        if self.check_health(timeout=0.6).get("online"):
+            return True
+        with self._wake_lock:
+            now = time.monotonic()
+            if now - self._last_wake_attempt < 10.0:
+                return self.check_health(timeout=1.0).get("online")
+            self._last_wake_attempt = now
+            exe = self._locate_ollama_exe()
+            if not exe:
+                return False
+            try:
+                kwargs: dict = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+                if sys.platform == "win32":
+                    kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                subprocess.Popen([exe, "serve"], **kwargs)
+            except Exception:
+                return False
+        deadline = time.monotonic() + 7.5
+        while time.monotonic() < deadline:
+            if self.check_health(timeout=0.8).get("online"):
+                return True
+            time.sleep(0.45)
+        return False
+
+    def _post_generate(self, payload: dict, *, stream: bool):
+        try:
+            response = requests.post(
+                f"{self.base_url}/api/generate",
+                json=payload,
+                stream=stream,
+                timeout=self.timeout,
+            )
+            response.raise_for_status()
+            return response
+        except (requests.ConnectionError, requests.Timeout):
+            if self._wake_ollama_server():
+                payload = {**payload, "model": self.model}
+                response = requests.post(
+                    f"{self.base_url}/api/generate",
+                    json=payload,
+                    stream=stream,
+                    timeout=self.timeout,
+                )
+                response.raise_for_status()
+                return response
+            raise
 
     def generate(self, system_prompt: str, prompt: str) -> str:
-        response = requests.post(
-            f"{self.base_url}/api/generate",
-            json={
+        response = self._post_generate(
+            {
                 "model": self.model,
                 "system": system_prompt,
                 "prompt": prompt,
                 "stream": False,
-                "keep_alive": "15m",
+                "keep_alive": "20m",
                 "options": {
-                    "temperature": 0.2,
+                    "temperature": 0.25,
                     "num_ctx": 2048,
                 },
             },
-            timeout=self.timeout,
+            stream=False,
         )
-        response.raise_for_status()
         return (response.json().get("response") or "").strip()
 
     def generate_stream(self, system_prompt: str, prompt: str) -> Iterator[str]:
-        with requests.post(
-            f"{self.base_url}/api/generate",
-            json={
+        with self._post_generate(
+            {
                 "model": self.model,
                 "system": system_prompt,
                 "prompt": prompt,
                 "stream": True,
-                "keep_alive": "15m",
+                "keep_alive": "20m",
                 "options": {
-                    "temperature": 0.2,
+                    "temperature": 0.25,
                     "num_ctx": 2048,
                 },
             },
             stream=True,
-            timeout=self.timeout,
         ) as response:
-            response.raise_for_status()
             for raw_line in response.iter_lines(decode_unicode=True):
                 if not raw_line:
                     continue
@@ -299,10 +371,37 @@ class AssistantService:
         self._pending_lock = threading.Lock()
         self._pending_actions: dict[str, dict] = {}
 
+    @staticmethod
+    def _resolve_pronoun_command(normalized: str, history: Iterable[dict[str, str]]) -> str:
+        """Resolve standalone pronoun commands like 'close it' / 'maximize it' using recent conversation."""
+        m = re.match(
+            r"^\s*(?P<prefix>(?:please|pls|can\s+you|could\s+you|just|now)?\s*(?:open|close|launch|start|quit|kill|exit|focus|switch\s+to|maximize|maximise|minimize|minimise|restore))\s+(?:it|that|this|this\s+app|that\s+app|that\s+window)\s*[.!?]*$",
+            normalized,
+            re.IGNORECASE,
+        )
+        if not m:
+            return normalized
+
+        app_aliases = sorted(
+            (alias for cfg in APP_CATALOG.values() for alias in cfg.get("aliases", [])),
+            key=len,
+            reverse=True,
+        )
+        recent = list(history)[-8:]
+        for msg in reversed(recent):
+            txt = str(msg.get("content") or "").lower()
+            if not txt:
+                continue
+            for alias in app_aliases:
+                if re.search(rf"\b{re.escape(alias)}\b", txt):
+                    return f"{m.group('prefix').strip()} {alias}"
+        return normalized
+
     def _prepare_reply_pre_tools(
         self,
         *,
         user_text: str,
+        history: Iterable[dict[str, str]] = (),
         user_id: str,
         conversation_id: int | None,
         memory_enabled: bool = True,
@@ -310,7 +409,7 @@ class AssistantService:
         exclude_message_ids: Iterable[int] | None = None,
     ) -> tuple[AssistantReply | None, dict]:
         get_proactive_engine().note_user_activity()
-        normalized = user_text.strip()
+        normalized = self._resolve_pronoun_command(user_text.strip(), history)
         lowered = normalized.lower()
         language_profile = self._resolve_response_language(normalized, lowered)
         intent_profile = self._infer_prompt_intent(normalized, lowered)
@@ -442,6 +541,7 @@ class AssistantService:
     ) -> tuple[AssistantReply | None, dict]:
         ready, pre = self._prepare_reply_pre_tools(
             user_text=user_text,
+            history=history,
             user_id=user_id,
             conversation_id=conversation_id,
             memory_enabled=memory_enabled,
@@ -549,6 +649,7 @@ class AssistantService:
         }
         ready, pre = self._prepare_reply_pre_tools(
             user_text=user_text,
+            history=history,
             user_id=user_id,
             conversation_id=conversation_id,
             memory_enabled=memory_enabled,

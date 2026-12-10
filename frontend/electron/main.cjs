@@ -215,13 +215,13 @@ async function ensureOllamaRunning() {
     return false;
   }
 
-  const deadline = Date.now() + 4000;
+  const deadline = Date.now() + 10000;
   while (Date.now() < deadline) {
     try {
-      await httpGetJson(`${OLLAMA_ORIGIN}/api/tags`, 800);
+      await httpGetJson(`${OLLAMA_ORIGIN}/api/tags`, 1200);
       return true;
     } catch {
-      await new Promise((resolve) => setTimeout(resolve, 350));
+      await new Promise((resolve) => setTimeout(resolve, 450));
     }
   }
   return false;
@@ -870,6 +870,12 @@ app.whenReady().then(async () => {
   applyWindowLockMode(isLocked, true);
 
   void ensureOllamaRunning();
+  const ollamaKeepaliveTimer = setInterval(() => {
+    if (!isLocked && !isQuitting) {
+      void ensureOllamaRunning();
+    }
+  }, 45000);
+  app.once("before-quit", () => clearInterval(ollamaKeepaliveTimer));
   await ensureBackendRunning();
 
   try {

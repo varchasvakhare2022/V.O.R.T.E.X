@@ -47,6 +47,11 @@ export async function fetchConversations() {
   return items.map((item) => normalizeConversation(item));
 }
 
+export async function fetchHealthStatus() {
+  const response = await http.get("/health/", { timeout: 2500 });
+  return response.data || {};
+}
+
 export async function createConversation(initialMessage = "", options = {}) {
   const payload = {
     title: slugTitle(initialMessage),

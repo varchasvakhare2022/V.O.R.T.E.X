@@ -142,7 +142,7 @@ class SecurityGuardianAndAPITests(TestCase):
             health = self.client.get("/api/health/")
             self.assertEqual(health.status_code, 200)
             self.assertEqual(health.json()["status"], "ok")
-            self.assertEqual(health.json()["api_version"], 4)
+            self.assertEqual(health.json()["api_version"], 5)
 
             status_res = self.client.get("/api/security/status/")
             self.assertEqual(status_res.status_code, 200)
@@ -1174,8 +1174,18 @@ class AdvancedUpgradeTests(TestCase):
             self.assertEqual(parsed.reason, "empty_or_filler")
 
         self.assertEqual(_normalize_spoken_command("Open shrome. Open shrome."), "Open Chrome.")
+        self.assertEqual(_normalize_spoken_command("open, Brave Bowser"), "open Brave Browser")
+        self.assertTrue(is_whisper_hallucination("Chrome, Antigravity, VS Code"))
+        self.assertFalse(parse_directed_utterance("Chrome, Antigravity, VS Code", in_followup_window=True).accepted)
+
+        polite_brave = parse_directed_utterance("I want you to open, Brave Bowser.", in_followup_window=False)
+        self.assertTrue(polite_brave.accepted)
+        self.assertEqual(_normalize_spoken_command(polite_brave.command), "open Brave Browser")
+        self.assertFalse(parse_directed_utterance("I told you to close it, you open it again.", in_followup_window=False).accepted)
+
         tool = DesktopAppControlTool()
         self.assertEqual(tool._detect_app("open shrome"), "chrome")
+        self.assertEqual(tool._detect_app("open Brave Bowser"), "brave")
         pronoun_res = tool.run("open it again")
         self.assertFalse(pronoun_res.success)
         self.assertIn("Please specify the app name", pronoun_res.summary)

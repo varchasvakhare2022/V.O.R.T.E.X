@@ -61,7 +61,7 @@ APP_CATALOG: dict[str, dict] = {
         "allow_close": False,
     },
     "chrome": {
-        "aliases": ["chrome", "google chrome", "shrome", "crome", "grome", "chrom", "google shrome"],
+        "aliases": ["chrome", "google chrome", "shrome", "crome", "grome", "chrom", "google shrome", "krome", "crow"],
         "focus_titles": ["Chrome", "Google Chrome"],
         "launch": ["cmd.exe", "/c", "start", "", "chrome"],
         "process_names": ["chrome.exe"],
@@ -73,7 +73,7 @@ APP_CATALOG: dict[str, dict] = {
         "process_names": ["msedge.exe"],
     },
     "brave": {
-        "aliases": ["brave", "brave browser"],
+        "aliases": ["brave", "brave browser", "brave bowser"],
         "focus_titles": ["Brave"],
         "launch": ["cmd.exe", "/c", "start", "", "brave"],
         "process_names": ["brave.exe"],
@@ -967,7 +967,7 @@ class DesktopAppControlTool(BaseTool):
         patterns = OPEN_PATTERNS if action == "open" else CLOSE_PATTERNS
         earliest_match = None
         for pat in patterns:
-            m = re.search(rf"\b{pat}\b\s+(?:the\s+|an\s+|a\s+|app\s+)?(?P<target>.+)$", query, re.IGNORECASE)
+            m = re.search(rf"\b{pat}\b[\s,:;]+(?:the\s+|an\s+|a\s+|app\s+)?(?P<target>.+)$", query, re.IGNORECASE)
             if m and (earliest_match is None or m.start() < earliest_match.start()):
                 earliest_match = m
         if earliest_match:

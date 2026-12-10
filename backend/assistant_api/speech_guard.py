@@ -93,13 +93,21 @@ HALLUCINATION_SUBSTRINGS = (
     "mbc ",
 )
 
+HOTWORD_ECHO_RE = re.compile(
+    r"^(?:chrome|google\s+chrome|antigravity(?:\s+ide)?|vs\s*code|visual\s+studio\s+code|notepad|settings|youtube|spotify|brave|discord|whatsapp)"
+    r"(?:\s*,\s*(?:chrome|google\s+chrome|antigravity(?:\s+ide)?|vs\s*code|visual\s+studio\s+code|notepad|settings|youtube|spotify|brave|discord|whatsapp))+$",
+    re.IGNORECASE,
+)
+
 
 def is_whisper_hallucination(text: str) -> bool:
-    """Detect common Whisper silence/outro hallucinations before routing or follow-up acceptance."""
+    """Detect common Whisper silence/outro/hotword hallucinations before routing or follow-up acceptance."""
     lowered = " ".join((text or "").strip().lower().split()).strip(".,!?;:\"' ")
     if not lowered or len(lowered) < 2 or lowered in WHISPER_HALLUCINATIONS:
         return True
     if any(sub in lowered for sub in HALLUCINATION_SUBSTRINGS):
+        return True
+    if HOTWORD_ECHO_RE.match(lowered):
         return True
     words = lowered.split()
     if len(words) >= 6 and len(set(words)) <= 2:
@@ -175,7 +183,9 @@ PHYSICAL_WORLD_NOUN_RE = re.compile(
 )
 
 POLITE_CMD_PREFIX_RE = re.compile(
-    r"^(?:please|pls|kindly|hey|can you please|can you|could you please|could you|would you|will you|just|now)\s+",
+    r"^(?:please|pls|kindly|hey|can you please|can you|could you please|could you|would you please|would you|will you|"
+    r"i want you to|i need you to|i would like you to|i'd like you to|i want to|i need to|i'd like to|"
+    r"help me(?:\s+to)?|go ahead and|just|now)\s+",
     re.IGNORECASE,
 )
 
@@ -256,17 +266,23 @@ def classify_direct_command(transcript: str) -> Optional[str]:
         return None
     if HUMAN_ADDRESSED_RE.match(low) or SOCIAL_CONVO_RE.search(low):
         return None
-    if FIRST_OR_THIRD_PERSON_NARRATIVE_RE.match(low):
-        return None
     if PHYSICAL_WORLD_NOUN_RE.search(low) and "windows" not in low:
         return None
 
     candidate = stripped
-    for _ in range(2):
+    for _ in range(3):
         m = POLITE_CMD_PREFIX_RE.match(candidate)
         if not m:
             break
         candidate = candidate[m.end() :].strip(" ,.:;!?-")
+
+    # Normalize Whisper pause punctuation right after an action verb (e.g. "open, Brave Browser" -> "open Brave Browser")
+    candidate = re.sub(
+        r"^(open|launch|start|run|close|quit|exit|kill|focus|check|search|find|lock)\s*[,.:;]+\s+",
+        r"\1 ",
+        candidate,
+        flags=re.IGNORECASE,
+    )
 
     if not candidate:
         return None
@@ -907,35 +923,8 @@ class VoiceIdentityService:
 
 
 def build_stt_bias(language_hint: str = "hinglish") -> tuple[str, str]:
-    """Build concise hotword vocabulary from Vortex commands and installed desktop apps without looping initial_prompt."""
-    try:
-        from assistant_api.tools.desktop_app_control import get_installed_app_names
-
-        apps = get_installed_app_names(limit=22)
-    except Exception:
-        apps = ["Antigravity", "Antigravity IDE", "Chrome", "Visual Studio Code", "Notepad", "Settings"]
-
-    vocab = []
-    seen = set()
-    for term in [
-        "Vortex",
-        "Hey Vortex",
-        "Chrome",
-        "Google Chrome",
-        "Antigravity",
-        "VS Code",
-        "Notepad",
-        "Settings",
-        "YouTube",
-        "Spotify",
-        *apps[:18],
-    ]:
-        key = term.lower().strip()
-        if key and key not in seen:
-            seen.add(key)
-            vocab.append(term.strip())
-    hotwords = ", ".join(vocab[:24])
-    return "", hotwords
+    """Keep STT vocabulary compact (only custom names) so Whisper never echoes long app lists."""
+    return "", "Vortex, Antigravity"
 
 
 def _extract_app_action_target(command: str) -> str | None:
@@ -975,12 +964,20 @@ def _dedupe_repeated_clauses(text: str) -> str:
 
 
 def _normalize_spoken_command(command: str) -> str:
-    """Fix common STT phonetic slips ('anti gravity' -> 'Antigravity', 'shrome'/'crome' -> 'Chrome') and echo loops."""
+    """Fix common STT phonetic slips ('anti gravity' -> 'Antigravity', 'shrome'/'crow' -> 'Chrome', 'bowser' -> 'Browser') and echo loops."""
     if not command:
         return ""
     out = _dedupe_repeated_clauses(command)
+    out = re.sub(
+        r"^(open|launch|start|run|close|quit|exit|kill|focus|switch\s+to)\s*[,.:;]+\s+",
+        r"\1 ",
+        out,
+        flags=re.IGNORECASE,
+    )
     out = re.sub(r"\banti[\s-]+gravity(?:\s+ide)?\b", "Antigravity", out, flags=re.IGNORECASE)
-    out = re.sub(r"\b(?:shrome|crome|grome|chrom|chrone)\b", "Chrome", out, flags=re.IGNORECASE)
+    out = re.sub(r"\b(?:shrome|crome|grome|chrom|chrone|krome|crow|crohm|chorme)\b", "Chrome", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bbrave\s+bowser\b", "Brave Browser", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bbowser\b", "Browser", out, flags=re.IGNORECASE)
     return " ".join(out.split())
 
 
@@ -1119,7 +1116,7 @@ class AlwaysOnSpeechService:
         norm_audio = normalize_quiet_speech(audio_16k)
         is_hindi_explicit = "hi" in language_hint.lower() and language_hint.lower() not in {"hinglish", "mixed", "auto"}
         primary_lang = "hi" if is_hindi_explicit else "en"
-        initial_prompt, hotwords = build_stt_bias(language_hint)
+        initial_prompt, rescue_hotwords = build_stt_bias(language_hint)
         transcribe_kwargs = {
             "task": "transcribe",
             "language": primary_lang,
@@ -1130,7 +1127,6 @@ class AlwaysOnSpeechService:
             "condition_on_previous_text": False,
             "repetition_penalty": 1.18,
             "no_repeat_ngram_size": 3,
-            "hotwords": hotwords,
         }
         if initial_prompt:
             transcribe_kwargs["initial_prompt"] = initial_prompt
@@ -1185,6 +1181,7 @@ class AlwaysOnSpeechService:
                     "beam_size": 1,
                     "best_of": 1,
                     "vad_filter": False,
+                    "hotwords": rescue_hotwords,
                 }
                 try:
                     rescue_txt, rescue_lp = self._decode_segments(rescue_model, norm_audio, rescue_kwargs)

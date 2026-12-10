@@ -264,7 +264,7 @@ class SecurityGuardianService:
                 and self.engine.has_enrolled_face()
                 and now >= self._enrolling_until
             ):
-                if self.presence_status == "owner" and seconds_since_owner < 1.2:
+                if self.presence_status == "owner" and seconds_since_owner < 1.8:
                     seconds_until_lock = float(self.config.absence_lock_seconds)
                 else:
                     seconds_until_lock = max(0.0, self.config.absence_lock_seconds - seconds_since_owner)

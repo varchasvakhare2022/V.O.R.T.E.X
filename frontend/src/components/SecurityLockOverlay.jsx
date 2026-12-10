@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { AlertTriangle, Eye, KeyRound, Lock, ShieldAlert, ShieldCheck } from "lucide-react";
 import CameraFeed from "@/components/CameraFeed";
+import LedMeter from "@/components/LedMeter";
 import VortexCoreCanvas from "@/components/VortexCoreCanvas";
 import {
   performInitialSetupBypass,
@@ -90,33 +91,39 @@ export default function SecurityLockOverlay({
         : "locked";
 
   return (
-    <div className="fixed inset-0 z-[2000] flex items-center justify-center bg-[#030712] p-6 text-slate-100 select-none">
-      <div className="vortex-aurora pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_top_left,rgba(0,217,255,0.16),transparent_38%),radial-gradient(circle_at_bottom_right,rgba(163,102,255,0.14),transparent_40%)]" />
+    <div className="vortex-led-bg fixed inset-0 z-[2000] flex items-center justify-center p-6 text-[#e8fffa] select-none">
+      <div className="px px-panel crt-on relative z-10 grid w-full max-w-5xl gap-6 p-7 shadow-[0_24px_80px_rgba(0,0,0,0.7)] lg:grid-cols-[1.15fr_0.85fr]">
+        <span className="pointer-events-none absolute left-6 top-[1.5px] h-[1px] w-44 bg-white/45" />
 
-      <div className="relative z-10 grid w-full max-w-5xl gap-6 rounded-3xl border border-cyan-400/25 bg-[linear-gradient(160deg,rgba(10,16,38,0.96),rgba(5,9,22,0.98))] p-8 shadow-[0_32px_120px_rgba(0,0,0,0.7)] lg:grid-cols-[1.15fr_0.85fr]">
         {/* Left: Live Webcam Feed & Biometric Scanner */}
         <section className="flex flex-col gap-4">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between border-b border-dashed border-[#1d4a48] pb-3">
             <div className="flex items-center gap-3">
-              <VortexCoreCanvas state={lockCoreState} size={52} />
+              <VortexCoreCanvas state={lockCoreState} size={54} />
               <div>
-                <div className="font-['Orbitron'] text-lg font-bold tracking-[0.2em] text-cyan-300">
+                <div className="font-display text-xl font-black tracking-[0.06em] text-[#78ffe2] drop-shadow-[0_0_10px_rgba(120,255,226,0.35)]">
                   VORTEX BIOMETRIC LOCK
                 </div>
-                <div className="text-xs uppercase tracking-[0.14em] text-slate-400">
+                <div className="text-[11px] uppercase tracking-[0.1em] text-[#8ab8b0]">
                   {security ? formatLockReason(security.lock_reason) : "Connecting to security guardian..."}
                 </div>
               </div>
             </div>
 
-            <span className="inline-flex items-center gap-2 rounded-full border border-rose-400/35 bg-rose-500/10 px-3 py-1.5 text-xs uppercase tracking-[0.12em] text-rose-200">
-              <span className="h-2 w-2 animate-pulse rounded-full bg-rose-400" />
-              <Lock className="h-3.5 w-3.5" />
+            <span
+              style={{ "--bc": "#ffb4a8", "--fill": "#281110" }}
+              className="px inline-flex items-center gap-2 px-3 py-1.5 text-[11px] uppercase tracking-[0.1em] text-[#ffb4a8]"
+            >
+              <span className="px-led danger" />
+              <Lock className="h-3 w-3" />
               Locked
             </span>
           </div>
 
-          <div className="relative aspect-[4/3] w-full overflow-hidden rounded-2xl border border-cyan-400/25 bg-slate-950">
+          <div
+            style={{ "--bc": "#4fbfa9", "--fill": "#030c0d" }}
+            className="px relative aspect-[4/3] w-full overflow-hidden p-[2px]"
+          >
             <CameraFeed
               active
               overlay
@@ -129,10 +136,19 @@ export default function SecurityLockOverlay({
               }
               emptySubtitle="Waiting for laptop webcam feed... Ensure no other app is locking the camera."
             />
-            <div className="vortex-scan-sweep pointer-events-none absolute inset-x-0 top-0 h-14 bg-gradient-to-b from-cyan-400/0 via-cyan-400/20 to-cyan-400/0" />
+            {/* Corner HUD aiming brackets */}
+            <span className="pointer-events-none absolute left-3 top-3 h-4 w-4 border-l-2 border-t-2 border-[#78ffe2]/80" />
+            <span className="pointer-events-none absolute right-3 top-3 h-4 w-4 border-r-2 border-t-2 border-[#78ffe2]/80" />
+            <span className="pointer-events-none absolute bottom-14 left-3 h-4 w-4 border-b-2 border-l-2 border-[#78ffe2]/80" />
+            <span className="pointer-events-none absolute bottom-14 right-3 h-4 w-4 border-b-2 border-r-2 border-[#78ffe2]/80" />
 
-            <div className="absolute bottom-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-slate-950/80 px-4 py-2.5 text-xs backdrop-blur-md">
-              <span className="inline-flex items-center gap-2 text-cyan-200">
+            <div className="vortex-scan-sweep pointer-events-none absolute inset-x-0 top-0 h-12 bg-gradient-to-b from-[#78ffe2]/0 via-[#78ffe2]/25 to-[#78ffe2]/0" />
+
+            <div
+              style={{ "--bc": "#2f7c74", "--fill": "rgba(5, 18, 20, 0.92)" }}
+              className="px absolute bottom-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-[11px]"
+            >
+              <span className="inline-flex items-center gap-2 text-[#78ffe2]">
                 <Eye className="h-3.5 w-3.5" />
                 {liveness.spoof_suspected || security?.presence_status === "spoof"
                   ? "Photo or screen detected — use your live face"
@@ -146,30 +162,36 @@ export default function SecurityLockOverlay({
                           ? "Camera obstructed / too dark"
                           : "Scanning for your face..."}
               </span>
-              <span className="text-slate-300">
-                Brightness {security?.brightness ?? "--"} · Mode {security?.enhancement_used ?? "auto"}
+              <span className="text-[#8ab8b0]">
+                Brightness {security?.brightness ?? "--"} · {security?.enhancement_used ?? "auto"}
               </span>
             </div>
           </div>
 
           {liveness.spoof_suspected || security?.presence_status === "spoof" ? (
-            <div className="rounded-2xl border border-rose-400/45 bg-rose-500/12 p-4">
-              <div className="flex items-center justify-between text-xs uppercase tracking-[0.14em] text-rose-200">
-                <span className="inline-flex items-center gap-2 font-semibold">
+            <div
+              style={{ "--bc": "#ffb4a8", "--fill": "rgba(38, 15, 14, 0.94)" }}
+              className="px p-3.5"
+            >
+              <div className="flex items-center justify-between text-[11px] uppercase tracking-[0.1em] text-[#ffb4a8]">
+                <span className="inline-flex items-center gap-2 font-bold">
                   <ShieldAlert className="h-4 w-4" />
                   Anti-Photo Shield Triggered
                 </span>
-                <span>Spoof risk {Math.round((liveness.spoof_risk || 0) * 100)}%</span>
+                <span>Risk {Math.round((liveness.spoof_risk || 0) * 100)}%</span>
               </div>
-              <p className="mt-1.5 text-xs text-rose-100/90">
+              <p className="mt-1.5 text-xs text-[#ffd6cf]">
                 {liveness.spoof_reason ||
                   "Static image, phone display, or rigid card movement blocked. Look directly into the webcam."}
               </p>
             </div>
           ) : liveness.challenge_active ? (
-            <div className="space-y-2 rounded-2xl border border-emerald-400/40 bg-emerald-500/10 p-4">
-              <div className="flex items-center justify-between text-xs uppercase tracking-[0.14em] text-emerald-200">
-                <span className="font-semibold">
+            <div
+              style={{ "--bc": "#78ffe2", "--fill": "#0a2a28" }}
+              className="px space-y-2 p-3.5"
+            >
+              <div className="flex items-center justify-between text-[11px] uppercase tracking-[0.1em] text-[#78ffe2]">
+                <span className="font-bold">
                   Live Check:{" "}
                   {liveness.challenge_action === "blink"
                     ? "Blink Once"
@@ -179,42 +201,28 @@ export default function SecurityLockOverlay({
                 </span>
                 <span>{liveness.challenge_seconds_left ?? 0}s left</span>
               </div>
-              <div className="text-sm font-medium text-white">
+              <div className="text-xs font-bold text-[#e8fffa]">
                 {liveness.challenge_prompt || "Follow prompt on screen"}
               </div>
-              <div className="h-2 overflow-hidden rounded-full bg-slate-900">
-                <div
-                  className="h-full bg-gradient-to-r from-cyan-400 to-emerald-400 transition-all duration-150"
-                  style={{ width: `${challengePct}%` }}
-                />
-              </div>
+              <LedMeter value={challengePct} segments={18} tone="accent" />
             </div>
           ) : null}
 
-          <div className="space-y-2 rounded-2xl border border-white/10 bg-white/[0.03] p-4">
-            <div className="flex items-center justify-between text-xs uppercase tracking-[0.12em] text-slate-300">
+          <div className="px px-card space-y-2 p-3.5">
+            <div className="flex items-center justify-between text-[11px] uppercase tracking-[0.08em] text-[#b4d8d1]">
               <span>Face Match Confidence</span>
-              <span>
-                {scorePct}% (Threshold {thresholdPct}%)
+              <span className="text-[#78ffe2] tabular-nums">
+                {scorePct}% (Gate {thresholdPct}%)
               </span>
             </div>
-            <div className="relative h-2.5 overflow-hidden rounded-full bg-slate-900">
-              <div
-                className={`h-full transition-all duration-200 ${
-                  scorePct >= thresholdPct
-                    ? "bg-gradient-to-r from-cyan-400 to-emerald-400"
-                    : "bg-gradient-to-r from-amber-400 to-rose-400"
-                }`}
-                style={{ width: `${scorePct}%` }}
-              />
-              <div
-                className="absolute bottom-0 top-0 w-0.5 bg-white/80"
-                style={{ left: `${thresholdPct}%` }}
-                title="Unlock threshold"
-              />
-            </div>
+            <LedMeter
+              value={scorePct}
+              segments={20}
+              thresholdPct={thresholdPct}
+              tone={scorePct >= thresholdPct ? "accent" : "danger"}
+            />
             {security?.quality_warning ? (
-              <p className="flex items-center gap-2 pt-1 text-xs text-amber-200">
+              <p className="flex items-center gap-2 pt-1 text-xs text-[#ffd480]">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                 {security.quality_warning}
               </p>
@@ -223,83 +231,88 @@ export default function SecurityLockOverlay({
         </section>
 
         {/* Right: Status & Fallback PIN */}
-        <section className="flex flex-col justify-between gap-5">
+        <section className="flex flex-col justify-between gap-5 border-t border-dashed border-[#1d4a48] pt-5 lg:border-l lg:border-t-0 lg:pl-6 lg:pt-0">
           <div className="space-y-4">
-            <div className="rounded-2xl border border-cyan-400/20 bg-cyan-400/[0.04] p-5">
-              <div className="flex items-center gap-2 text-xs uppercase tracking-[0.16em] text-cyan-200">
-                <ShieldAlert className="h-4 w-4" />
+            <div className="px px-card-hot p-4">
+              <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-[0.12em] text-[#78ffe2]">
+                <span className="px-led on" />
+                <ShieldAlert className="h-3.5 w-3.5" />
                 24/7 Laptop Guard
               </div>
-              <p className="mt-2 text-sm leading-6 text-slate-300">
+              <p className="mt-2 text-xs leading-6 text-[#b4d8d1]">
                 {security?.message ||
                   "Everything remains locked until your face is recognized. Low-light enhancement and multi-angle matching are active."}
               </p>
-              <div className="mt-3 grid grid-cols-2 gap-2 text-xs text-slate-400">
-                <div className="rounded-xl border border-white/8 bg-slate-950/50 px-3 py-2">
+              <div className="mt-3 grid grid-cols-2 gap-2 text-[11px] text-[#8ab8b0]">
+                <div style={{ "--bc": "#1d4a48", "--fill": "#030c0d" }} className="px px-3 py-2">
                   Profile:{" "}
-                  <span className="text-slate-100">
+                  <span className="text-[#e8fffa]">
                     {security?.profile_source === "multi_pose_gallery"
                       ? `Gallery (${security?.template_count ?? 0})`
                       : security?.profile_source === "legacy_faceprint"
-                        ? "Saved faceprint.npy (1)"
-                        : "Not enrolled"}
+                        ? "Legacy (1)"
+                        : "None"}
                   </span>
                 </div>
-                <div className="rounded-xl border border-white/8 bg-slate-950/50 px-3 py-2">
-                  Models: <span className="text-slate-100">{security?.models_ready ? "ArcFace Ready" : "Loading"}</span>
+                <div style={{ "--bc": "#1d4a48", "--fill": "#030c0d" }} className="px px-3 py-2">
+                  Models: <span className="text-[#e8fffa]">{security?.models_ready ? "ArcFace Ready" : "Loading"}</span>
                 </div>
-                <div className="col-span-2 rounded-xl border border-white/8 bg-slate-950/50 px-3 py-2 flex items-center justify-between">
+                <div
+                  style={{ "--bc": "#1d4a48", "--fill": "#030c0d" }}
+                  className="px col-span-2 flex items-center justify-between px-3 py-2"
+                >
                   <span>Anti-Photo Liveness</span>
-                  <span className="text-cyan-200">
+                  <span className="text-[#78ffe2]">
                     {liveness.mode === "challenge"
-                      ? "Active Challenge (Blink / 3D Head)"
+                      ? "Active Challenge"
                       : liveness.mode === "passive"
-                        ? "Passive Anti-Spoof"
-                        : "Off (Similarity Only)"}
+                        ? "Passive Guard"
+                        : "Off"}
                   </span>
                 </div>
               </div>
               {security?.profile_source === "legacy_faceprint" ? (
-                <p className="mt-2 text-xs leading-5 text-cyan-200/80">
-                  Matching against your previously enrolled biometric vector (`data/faceprint.npy`). Re-enroll in
-                  Security Settings for 6-pose multi-lighting accuracy.
+                <p className="mt-2 text-[11px] leading-5 text-[#8ab8b0]">
+                  Matching legacy `data/faceprint.npy`. Calibrate 6 poses in Security after unlock.
                 </p>
               ) : null}
             </div>
 
             {!security ? (
-              <div className="space-y-2 rounded-2xl border border-cyan-400/20 bg-slate-950/60 p-5">
-                <div className="text-xs uppercase tracking-[0.16em] text-cyan-200">
+              <div className="px px-card space-y-2 p-4">
+                <div className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#78ffe2]">
                   Initializing Security Guardian
                 </div>
-                <p className="text-xs leading-5 text-slate-400">
+                <p className="text-xs leading-5 text-[#8ab8b0]">
                   Waiting for backend biometric guard and camera stream...
                 </p>
               </div>
             ) : security.has_pin ? (
               <form
                 onSubmit={handlePinSubmit}
-                className="space-y-3 rounded-2xl border border-violet-400/20 bg-violet-400/[0.04] p-5"
+                className="px px-card space-y-3 p-4"
               >
-                <div className="flex items-center gap-2 text-xs uppercase tracking-[0.16em] text-violet-200">
-                  <KeyRound className="h-4 w-4" />
+                <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-[0.12em] text-[#78ffe2]">
+                  <KeyRound className="h-3.5 w-3.5" />
                   Emergency Backup PIN
                 </div>
-                <p className="text-xs leading-5 text-slate-400">
+                <p className="text-xs leading-5 text-[#8ab8b0]">
                   Use your backup PIN if lighting is completely dark or your webcam is unavailable.
                 </p>
-                <input
-                  type="password"
-                  value={pin}
-                  onChange={(event) => setPin(event.target.value)}
-                  placeholder="Enter backup PIN / passphrase"
-                  autoFocus={!security?.camera_available}
-                  className="w-full rounded-xl border border-white/12 bg-slate-950/80 px-4 py-3 text-sm text-slate-100 outline-none transition focus:border-cyan-300/50"
-                />
+                <div style={{ "--bc": "#2f7c74", "--fill": "#030c0d" }} className="px px-3 py-2.5">
+                  <input
+                    type="password"
+                    value={pin}
+                    onChange={(event) => setPin(event.target.value)}
+                    placeholder="Enter backup PIN..."
+                    autoFocus={!security?.camera_available}
+                    className="w-full bg-transparent text-xs text-[#e8fffa] caret-[#78ffe2] outline-none placeholder:text-[#8ab8b0]"
+                  />
+                </div>
                 <button
                   type="submit"
                   disabled={pinBusy || !pin.trim() || (security?.pin_cooldown_seconds || 0) > 0}
-                  className="w-full rounded-xl bg-gradient-to-r from-cyan-400 to-violet-400 px-4 py-3 text-sm font-semibold text-slate-950 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="px px-btn px-btn-primary w-full px-4 py-2.5 text-xs"
                 >
                   {security?.pin_cooldown_seconds > 0
                     ? `Wait ${security.pin_cooldown_seconds}s`
@@ -307,34 +320,38 @@ export default function SecurityLockOverlay({
                       ? "Verifying..."
                       : "Unlock with Backup PIN"}
                 </button>
-                {pinMessage ? <p className="text-xs text-rose-300">{pinMessage}</p> : null}
+                {pinMessage ? <p className="text-xs text-[#ffb4a8]">{pinMessage}</p> : null}
               </form>
             ) : (
-              <div className="space-y-3 rounded-2xl border border-amber-400/25 bg-amber-400/[0.05] p-5">
-                <div className="flex items-center gap-2 text-xs uppercase tracking-[0.16em] text-amber-200">
+              <div
+                style={{ "--bc": "#ffd480", "--fill": "rgba(32, 24, 10, 0.92)" }}
+                className="px space-y-3 p-4"
+              >
+                <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-[0.12em] text-[#ffd480]">
                   <ShieldCheck className="h-4 w-4" />
                   First-Time Calibration Needed
                 </div>
-                <p className="text-xs leading-5 text-slate-300">
-                  No Backup PIN has been configured yet. If your old faceprint does not match this laptop camera,
-                  enter setup now to enroll multi-angle face samples and create a Backup PIN.
+                <p className="text-xs leading-5 text-[#e8fffa]">
+                  No Backup PIN has been configured yet. Enter setup now to enroll multi-angle face samples and create a Backup PIN.
                 </p>
                 <button
                   type="button"
                   disabled={pinBusy}
                   onClick={handleFirstTimeSetup}
-                  className="w-full rounded-xl border border-amber-300/40 bg-amber-400/15 px-4 py-3 text-sm font-semibold text-amber-100 transition hover:bg-amber-400/25 disabled:opacity-50"
+                  className="px px-btn px-btn-primary w-full px-4 py-2.5 text-xs"
                 >
                   {pinBusy ? "Opening Setup..." : "First-Time Setup: Calibrate Face & PIN"}
                 </button>
-                {pinMessage ? <p className="text-xs text-rose-300">{pinMessage}</p> : null}
+                {pinMessage ? <p className="text-xs text-[#ffb4a8]">{pinMessage}</p> : null}
               </div>
             )}
           </div>
 
-          <div className="rounded-xl border border-white/8 bg-slate-950/60 px-4 py-3 text-xs leading-5 text-slate-400">
-            All facial embeddings stay local on this laptop (`data/face_gallery.npz`). Only VORTEX uses the webcam
-            while active.
+          <div
+            style={{ "--bc": "#1d4a48", "--fill": "#030c0d" }}
+            className="px px-4 py-2.5 text-[11px] leading-5 text-[#8ab8b0]"
+          >
+            All facial embeddings stay local (`data/face_gallery.npz`). Only VORTEX accesses the webcam while active.
           </div>
         </section>
       </div>

@@ -46,7 +46,8 @@ export default function CameraFeed({
 
         if (res.status === 200) {
           const blob = await res.blob();
-          if (!cancelled && blob.size > 0) {
+          const isValidImage = !blob.type || blob.type.startsWith("image/");
+          if (!cancelled && blob.size > 0 && isValidImage) {
             const nextUrl = URL.createObjectURL(blob);
             const prevUrl = objectUrlRef.current;
             objectUrlRef.current = nextUrl;
@@ -55,6 +56,10 @@ export default function CameraFeed({
             if (prevUrl) {
               setTimeout(() => URL.revokeObjectURL(prevUrl), 120);
             }
+          } else if (!cancelled && !isValidImage) {
+            errored = true;
+            setFrameSrc("");
+            setHasError(true);
           }
         } else if (res.status === 204) {
           waitingForCam = true;
@@ -92,8 +97,18 @@ export default function CameraFeed({
     };
   }, [active, overlay, fps]);
 
-  if (frameSrc) {
-    return <img src={frameSrc} alt={alt} className={className} />;
+  if (frameSrc && !hasError) {
+    return (
+      <img
+        src={frameSrc}
+        alt={alt}
+        className={className}
+        onError={() => {
+          setFrameSrc("");
+          setHasError(true);
+        }}
+      />
+    );
   }
 
   return (

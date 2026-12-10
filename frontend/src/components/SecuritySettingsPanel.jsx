@@ -13,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import CameraFeed from "@/components/CameraFeed";
+import LedMeter from "@/components/LedMeter";
 import {
   beginFaceEnrollment,
   captureFaceSample,
@@ -57,6 +58,13 @@ export default function SecuritySettingsPanel({
 
   const [openAtLogin, setOpenAtLogin] = useState(false);
   const [startupSupported, setStartupSupported] = useState(false);
+  const [armResetFace, setArmResetFace] = useState(false);
+
+  useEffect(() => {
+    if (!armResetFace) return undefined;
+    const t = setTimeout(() => setArmResetFace(false), 4000);
+    return () => clearTimeout(t);
+  }, [armResetFace]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -166,6 +174,7 @@ export default function SecuritySettingsPanel({
   const handleResetFace = async () => {
     setBusy(true);
     setErrorMsg("");
+    setArmResetFace(false);
     try {
       const res = await resetFaceProfile();
       setEnrollingActive(false);
@@ -240,32 +249,35 @@ export default function SecuritySettingsPanel({
     onClose();
   };
 
+  const posePct = Math.round(((poseIndex + 1) / CALIBRATION_POSES.length) * 100);
+
   return (
     <div
-      className="fixed inset-0 z-[1200] flex items-center justify-center bg-slate-950/75 px-6 py-8 backdrop-blur-md"
+      className="fixed inset-0 z-[1200] flex items-center justify-center bg-[#030b0d]/85 px-6 py-8 backdrop-blur-sm"
       onClick={onClose}
     >
       <div
-        className="max-h-[90vh] w-full max-w-5xl overflow-hidden rounded-2xl border border-cyan-400/25 bg-[linear-gradient(180deg,rgba(12,17,40,0.97),rgba(8,12,28,0.96))] shadow-[0_32px_120px_rgba(0,0,0,0.55)]"
+        className="px px-panel crt-on flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden p-[2px] shadow-[0_24px_90px_rgba(0,0,0,0.65)]"
         onClick={(event) => event.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-white/10 px-6 py-4">
+        <div className="flex shrink-0 items-center justify-between border-b border-dashed border-[#1d4a48] px-5 py-4">
           <div className="flex items-center gap-3">
             <button
               type="button"
               onClick={onClose}
-              className="inline-flex items-center gap-2 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-sm text-slate-300 transition hover:border-cyan-300/30 hover:text-cyan-100"
+              className="px px-btn inline-flex items-center gap-2 px-3 py-1.5 text-xs text-[#b4d8d1]"
             >
-              <ArrowLeft className="h-4 w-4" />
+              <ArrowLeft className="h-3.5 w-3.5" />
               Back
             </button>
-            <Shield className="h-5 w-5 text-cyan-300" />
+            <span className="px-led on" />
+            <Shield className="h-4 w-4 text-[#78ffe2]" />
             <div>
-              <h2 className="font-['Orbitron'] text-lg font-bold uppercase tracking-[0.16em] text-white">
+              <h2 className="font-display text-lg font-black uppercase tracking-[0.1em] text-[#e8fffa]">
                 Face Guard & Lock Control
               </h2>
-              <p className="text-xs text-slate-400">
-                Calibrate multi-angle face templates for laptop cameras, backup PIN, and login auto-launch.
+              <p className="text-[11px] text-[#8ab8b0]">
+                Calibrate multi-angle templates, backup PIN, and Windows auto-launch.
               </p>
             </div>
           </div>
@@ -274,7 +286,7 @@ export default function SecuritySettingsPanel({
             <button
               type="button"
               onClick={handleLockNow}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/35 bg-rose-500/15 px-3 py-2 text-xs font-medium uppercase tracking-[0.1em] text-rose-100 transition hover:bg-rose-500/25"
+              className="px px-btn px-btn-danger inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px]"
             >
               <Lock className="h-3.5 w-3.5" />
               Lock Now
@@ -282,43 +294,53 @@ export default function SecuritySettingsPanel({
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg border border-white/10 bg-white/[0.03] p-2 text-slate-300 transition hover:border-cyan-300/30 hover:text-cyan-100"
+              className="px px-btn p-2 text-[#b4d8d1]"
+              aria-label="Close security settings"
             >
               <X className="h-4 w-4" />
             </button>
           </div>
         </div>
 
-        <div className="max-h-[calc(90vh-80px)] overflow-y-auto p-6">
+        <div className="min-h-0 flex-1 overflow-y-auto p-5">
           {feedback ? (
-            <div className="mb-4 flex items-center gap-2 rounded-xl border border-emerald-400/30 bg-emerald-400/10 px-4 py-3 text-sm text-emerald-100">
-              <CheckCircle2 className="h-4 w-4 shrink-0" />
+            <div
+              style={{ "--bc": "#78ffe2", "--fill": "#0a2a28" }}
+              className="px mb-4 flex items-center gap-2 px-4 py-2.5 text-xs text-[#e8fffa]"
+            >
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-[#78ffe2]" />
               <span>{feedback}</span>
             </div>
           ) : null}
           {errorMsg ? (
-            <div className="mb-4 rounded-xl border border-rose-400/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
+            <div
+              style={{ "--bc": "#ffb4a8", "--fill": "#281110" }}
+              className="px mb-4 px-4 py-2.5 text-xs text-[#ffb4a8]"
+            >
               {errorMsg}
             </div>
           ) : null}
 
-          <div className="grid gap-6 lg:grid-cols-[1.1fr_0.9fr]">
+          <div className="grid gap-5 lg:grid-cols-[1.1fr_0.9fr]">
             {/* Left: Multi-Condition Face Calibration */}
-            <section className="space-y-4 rounded-2xl border border-cyan-400/18 bg-cyan-400/[0.03] p-5">
-              <div className="flex items-center justify-between">
+            <section className="px px-card-hot space-y-4 p-4">
+              <div className="flex items-center justify-between border-b border-dashed border-[#12302e] pb-2">
                 <div className="flex items-center gap-2">
-                  <Camera className="h-4 w-4 text-cyan-300" />
-                  <h3 className="font-['Orbitron'] text-sm uppercase tracking-[0.15em] text-white">
+                  <Camera className="h-3.5 w-3.5 text-[#78ffe2]" />
+                  <h3 className="text-xs font-bold uppercase tracking-[0.1em] text-[#e8fffa]">
                     Face Calibration ({security?.template_count ?? 0}{" "}
-                    {security?.profile_source === "legacy_faceprint" ? "Legacy Template" : "Saved Templates"})
+                    {security?.profile_source === "legacy_faceprint" ? "Legacy" : "Templates"})
                   </h3>
                 </div>
-                <span className="text-xs text-cyan-200">
+                <span className="text-[11px] text-[#78ffe2]">
                   Staged: {security?.staging_sample_count ?? 0}
                 </span>
               </div>
 
-              <div className="relative aspect-[4/3] overflow-hidden rounded-xl border border-white/10 bg-slate-950">
+              <div
+                style={{ "--bc": "#4fbfa9", "--fill": "#030c0d" }}
+                className="px relative aspect-[4/3] overflow-hidden p-[2px]"
+              >
                 {security?.camera_available !== false ? (
                   <CameraFeed
                     active={open}
@@ -328,181 +350,185 @@ export default function SecuritySettingsPanel({
                     emptyTitle="Starting webcam preview..."
                   />
                 ) : (
-                  <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-sm text-slate-400">
-                    <Camera className="h-8 w-8 text-amber-300" />
+                  <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-xs text-[#8ab8b0]">
+                    <Camera className="h-8 w-8 text-[#ffd480]" />
                     <span>Webcam unavailable. Check Windows Camera Privacy or camera index.</span>
                     <button
                       type="button"
                       onClick={() => window.vortexDesktop?.openSystemSettings?.("camera-privacy")}
-                      className="rounded-lg border border-cyan-400/30 px-3 py-1.5 text-xs text-cyan-200"
+                      className="px px-btn px-3 py-1.5 text-[11px] text-[#78ffe2]"
                     >
                       Open Windows Camera Privacy
                     </button>
                   </div>
                 )}
-                <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between rounded-lg bg-slate-950/80 px-3 py-1.5 text-xs text-slate-300">
+                <div
+                  style={{ "--bc": "#1d4a48", "--fill": "rgba(5, 18, 20, 0.88)" }}
+                  className="px absolute bottom-2 left-2 right-2 flex items-center justify-between px-3 py-1.5 text-[11px] text-[#b4d8d1]"
+                >
                   <span>
                     Sharpness: {security?.sharpness ?? 0} · Frontal: {security?.frontal_score ?? 0}
                   </span>
-                  <span>
+                  <span className="text-[#78ffe2]">
                     Score: {Math.round((security?.score || 0) * 100)}%
                   </span>
                 </div>
               </div>
 
-              <div className="rounded-xl border border-white/10 bg-slate-950/60 p-4">
-                <div className="text-xs uppercase tracking-[0.14em] text-cyan-300">
-                  Guided Step ({poseIndex + 1}/{CALIBRATION_POSES.length})
+              <div style={{ "--bc": "#1d4a48", "--fill": "#030c0d" }} className="px space-y-2.5 p-3.5">
+                <div className="flex items-center justify-between text-[11px] uppercase tracking-[0.1em] text-[#78ffe2]">
+                  <span>Guided Step ({poseIndex + 1}/{CALIBRATION_POSES.length})</span>
+                  <span>{posePct}%</span>
                 </div>
-                <div className="mt-1 text-sm font-medium text-white">{activePose.title}</div>
-                <div className="mt-0.5 text-xs text-slate-400">{activePose.hint}</div>
+                <LedMeter value={posePct} segments={CALIBRATION_POSES.length} />
+                <div className="pt-1 text-xs font-bold text-[#e8fffa]">{activePose.title}</div>
+                <div className="text-[11px] text-[#8ab8b0]">{activePose.hint}</div>
 
-                <div className="mt-3 flex flex-wrap gap-2">
+                <div className="flex flex-wrap gap-2 pt-1">
                   <button
                     type="button"
                     disabled={busy}
                     onClick={handleStartEnrollment}
-                    className="rounded-lg border border-white/15 bg-white/[0.04] px-3 py-2 text-xs text-slate-200 hover:border-cyan-300/40"
+                    className="px px-btn px-3 py-1.5 text-[11px] text-[#b4d8d1]"
                   >
-                    <RotateCcw className="mr-1.5 inline h-3.5 w-3.5" />
-                    Start Fresh Calibration
+                    <RotateCcw className="mr-1.5 inline h-3 w-3" />
+                    Fresh Start
                   </button>
                   <button
                     type="button"
                     disabled={busy || !security?.camera_available}
                     onClick={() => handleCapturePose(activePose.id)}
-                    className="rounded-lg bg-cyan-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:brightness-110 disabled:opacity-50"
+                    className="px px-btn px-btn-primary px-3.5 py-1.5 text-[11px]"
                   >
-                    Capture Step Sample
+                    Capture Sample
                   </button>
                   <button
                     type="button"
                     disabled={busy || !security?.camera_available}
                     onClick={handleQuickAddLightingSample}
-                    className="rounded-lg border border-cyan-400/35 bg-cyan-400/10 px-3 py-2 text-xs text-cyan-100 hover:bg-cyan-400/20 disabled:opacity-50"
+                    className="px px-btn px-3 py-1.5 text-[11px] text-[#78ffe2]"
                   >
-                    + Add Current Room Lighting
+                    + Lighting Sample
                   </button>
                 </div>
 
                 {(security?.staging_sample_count || 0) > 0 ? (
-                  <div className="mt-3 flex flex-wrap gap-2 border-t border-white/10 pt-3">
+                  <div className="mt-2 flex flex-wrap gap-2 border-t border-dashed border-[#12302e] pt-3">
                     <button
                       type="button"
                       disabled={busy}
                       onClick={() => handleSaveEnrollment("replace")}
-                      className="rounded-lg bg-emerald-400 px-3 py-2 text-xs font-semibold text-slate-950 hover:brightness-110"
+                      className="px px-btn px-btn-primary px-3 py-1.5 text-[11px]"
                     >
-                      Save & Replace Face Profile ({security.staging_sample_count})
+                      Save & Replace ({security.staging_sample_count})
                     </button>
                     <button
                       type="button"
                       disabled={busy}
                       onClick={() => handleSaveEnrollment("append")}
-                      className="rounded-lg border border-emerald-400/40 bg-emerald-400/10 px-3 py-2 text-xs text-emerald-100 hover:bg-emerald-400/20"
+                      className="px px-btn px-btn-active px-3 py-1.5 text-[11px]"
                     >
-                      Append to Existing Profile
+                      Append
                     </button>
                   </div>
                 ) : null}
               </div>
 
               <div className="flex items-center justify-between pt-1">
-                <span className="text-xs text-slate-400">
-                  Tip: Capture 4–6 poses across both bright and dim monitor lighting for rock-solid recognition.
+                <span className="text-[11px] text-[#8ab8b0]">
+                  Capture 4–6 poses across bright and dim monitor lighting.
                 </span>
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={handleResetFace}
-                  className="inline-flex items-center gap-1 rounded-lg border border-rose-400/25 px-2.5 py-1.5 text-xs text-rose-300 hover:bg-rose-500/10"
+                  onClick={() => {
+                    if (armResetFace) handleResetFace();
+                    else setArmResetFace(true);
+                  }}
+                  className={`px px-btn inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] ${
+                    armResetFace ? "px-btn-danger-hot" : "px-btn-danger"
+                  }`}
                 >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  Clear Face
+                  <Trash2 className="h-3 w-3" />
+                  {armResetFace ? "Confirm" : "Clear Face"}
                 </button>
               </div>
             </section>
 
             {/* Right: Backup PIN, Auto-Launch & Threshold Tuning */}
-            <section className="space-y-5">
-              <form
-                onSubmit={handleSavePin}
-                className="space-y-3 rounded-2xl border border-violet-400/18 bg-violet-400/[0.03] p-5"
-              >
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <KeyRound className="h-4 w-4 text-violet-300" />
-                    <h3 className="font-['Orbitron'] text-sm uppercase tracking-[0.15em] text-white">
-                      Backup PIN {security?.has_pin ? "(Configured)" : "(Required)"}
-                    </h3>
-                  </div>
+            <section className="space-y-4">
+              <form onSubmit={handleSavePin} className="px px-card space-y-2.5 p-4">
+                <div className="flex items-center gap-2 border-b border-dashed border-[#12302e] pb-2">
+                  <KeyRound className="h-3.5 w-3.5 text-[#78ffe2]" />
+                  <h3 className="text-xs font-bold uppercase tracking-[0.1em] text-[#e8fffa]">
+                    Backup PIN {security?.has_pin ? "(Configured)" : "(Required)"}
+                  </h3>
                 </div>
                 {security?.has_pin ? (
+                  <div style={{ "--bc": "#1d4a48", "--fill": "#030c0d" }} className="px px-3 py-2">
+                    <input
+                      type="password"
+                      value={currentPin}
+                      onChange={(event) => setCurrentPin(event.target.value)}
+                      placeholder="Current PIN (optional unlocked)"
+                      className="w-full bg-transparent text-xs text-[#e8fffa] outline-none placeholder:text-[#8ab8b0]"
+                    />
+                  </div>
+                ) : null}
+                <div style={{ "--bc": "#1d4a48", "--fill": "#030c0d" }} className="px px-3 py-2">
                   <input
                     type="password"
-                    value={currentPin}
-                    onChange={(event) => setCurrentPin(event.target.value)}
-                    placeholder="Current PIN (optional while unlocked)"
-                    className="w-full rounded-xl border border-white/10 bg-slate-950/75 px-3.5 py-2.5 text-sm text-slate-100 outline-none focus:border-violet-300/40"
+                    value={newPin}
+                    onChange={(event) => setNewPin(event.target.value)}
+                    placeholder="New backup PIN (min 4 chars)"
+                    className="w-full bg-transparent text-xs text-[#e8fffa] outline-none placeholder:text-[#8ab8b0]"
                   />
-                ) : null}
-                <input
-                  type="password"
-                  value={newPin}
-                  onChange={(event) => setNewPin(event.target.value)}
-                  placeholder="New backup PIN / passphrase (min 4 chars)"
-                  className="w-full rounded-xl border border-white/10 bg-slate-950/75 px-3.5 py-2.5 text-sm text-slate-100 outline-none focus:border-violet-300/40"
-                />
+                </div>
                 <button
                   type="submit"
                   disabled={busy || newPin.trim().length < 4}
-                  className="w-full rounded-xl border border-violet-400/35 bg-violet-400/15 px-4 py-2.5 text-sm font-medium text-violet-100 transition hover:bg-violet-400/25 disabled:opacity-50"
+                  className="px px-btn w-full px-4 py-2 text-[11px] text-[#78ffe2]"
                 >
                   {security?.has_pin ? "Update Backup PIN" : "Set Backup PIN"}
                 </button>
               </form>
 
-              <div className="space-y-3 rounded-2xl border border-white/10 bg-white/[0.03] p-5">
-                <div className="flex items-center gap-2">
-                  <Power className="h-4 w-4 text-cyan-300" />
-                  <h3 className="font-['Orbitron'] text-sm uppercase tracking-[0.15em] text-white">
-                    Windows Login Startup
-                  </h3>
+              <div className="px px-card space-y-2.5 p-4">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-[0.1em] text-[#e8fffa]">
+                      <Power className="h-3.5 w-3.5 text-[#78ffe2]" />
+                      Windows Login Auto-Launch
+                    </div>
+                    <p className="mt-1 text-[11px] leading-5 text-[#8ab8b0]">
+                      {startupSupported
+                        ? "Launch and lock all monitors automatically when signing into Windows."
+                        : "Launch via Electron desktop app to toggle Windows startup."}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    disabled={!startupSupported}
+                    aria-checked={String(openAtLogin)}
+                    onClick={handleToggleOpenAtLogin}
+                    className="px px-switch shrink-0"
+                  />
                 </div>
-                <p className="text-xs leading-5 text-slate-400">
-                  Enable this once you have calibrated your face and tested unlocking. VORTEX will launch
-                  automatically on Windows login and lock all monitors until your face is verified.
-                </p>
-                <button
-                  type="button"
-                  disabled={!startupSupported}
-                  onClick={handleToggleOpenAtLogin}
-                  className={`w-full rounded-xl border px-4 py-3 text-left text-sm transition ${
-                    openAtLogin
-                      ? "border-cyan-400/45 bg-cyan-400/15 text-cyan-100"
-                      : "border-white/10 bg-slate-950/60 text-slate-300"
-                  }`}
-                >
-                  {startupSupported
-                    ? openAtLogin
-                      ? "Auto-launch on Windows login: ENABLED"
-                      : "Auto-launch on Windows login: DISABLED (Click to enable)"
-                    : "Open VORTEX via Electron desktop app to toggle Windows startup"}
-                </button>
               </div>
 
-              <div className="space-y-4 rounded-2xl border border-white/10 bg-white/[0.03] p-5">
-                <div className="flex items-center gap-2">
-                  <Sliders className="h-4 w-4 text-cyan-300" />
-                  <h3 className="font-['Orbitron'] text-sm uppercase tracking-[0.15em] text-white">
+              <div className="px px-card space-y-3 p-4">
+                <div className="flex items-center gap-2 border-b border-dashed border-[#12302e] pb-2">
+                  <Sliders className="h-3.5 w-3.5 text-[#78ffe2]" />
+                  <h3 className="text-xs font-bold uppercase tracking-[0.1em] text-[#e8fffa]">
                     24/7 Guard Tuning
                   </h3>
                 </div>
 
                 <label className="block space-y-1">
-                  <div className="flex justify-between text-xs text-slate-300">
+                  <div className="flex justify-between text-[11px] text-[#b4d8d1]">
                     <span>Unlock Strictness Threshold</span>
-                    <span>{Math.round(unlockThreshold * 100)}%</span>
+                    <span className="text-[#78ffe2]">{Math.round(unlockThreshold * 100)}%</span>
                   </div>
                   <input
                     type="range"
@@ -511,17 +537,14 @@ export default function SecuritySettingsPanel({
                     step="0.01"
                     value={unlockThreshold}
                     onChange={(e) => setUnlockThreshold(Number(e.target.value))}
-                    className="w-full accent-cyan-300"
+                    className="px-slider"
                   />
-                  <span className="block text-[11px] text-slate-400">
-                    Recommended 42–48% for noisy laptop cameras (lower = easier in dim light).
-                  </span>
                 </label>
 
                 <label className="block space-y-1">
-                  <div className="flex justify-between text-xs text-slate-300">
+                  <div className="flex justify-between text-[11px] text-[#b4d8d1]">
                     <span>Keep-Alive Threshold</span>
-                    <span>{Math.round(keepaliveThreshold * 100)}%</span>
+                    <span className="text-[#78ffe2]">{Math.round(keepaliveThreshold * 100)}%</span>
                   </div>
                   <input
                     type="range"
@@ -530,14 +553,14 @@ export default function SecuritySettingsPanel({
                     step="0.01"
                     value={keepaliveThreshold}
                     onChange={(e) => setKeepaliveThreshold(Number(e.target.value))}
-                    className="w-full accent-cyan-300"
+                    className="px-slider"
                   />
                 </label>
 
                 <label className="block space-y-1">
-                  <div className="flex justify-between text-xs text-slate-300">
+                  <div className="flex justify-between text-[11px] text-[#b4d8d1]">
                     <span>Auto-Lock When Absent</span>
-                    <span>{absenceSeconds}s</span>
+                    <span className="text-[#78ffe2]">{absenceSeconds}s</span>
                   </div>
                   <input
                     type="range"
@@ -546,82 +569,79 @@ export default function SecuritySettingsPanel({
                     step="1"
                     value={absenceSeconds}
                     onChange={(e) => setAbsenceSeconds(Number(e.target.value))}
-                    className="w-full accent-cyan-300"
+                    className="px-slider"
                   />
                 </label>
 
-                <div className="grid grid-cols-2 gap-2 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => setLockOnStartup((v) => !v)}
-                    className={`rounded-lg border px-3 py-2 text-left ${
-                      lockOnStartup
-                        ? "border-cyan-400/40 bg-cyan-400/10 text-cyan-100"
-                        : "border-white/10 text-slate-400"
-                    }`}
-                  >
-                    Lock on startup: {lockOnStartup ? "ON" : "OFF"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setContinuousGuard((v) => !v)}
-                    className={`rounded-lg border px-3 py-2 text-left ${
-                      continuousGuard
-                        ? "border-cyan-400/40 bg-cyan-400/10 text-cyan-100"
-                        : "border-white/10 text-slate-400"
-                    }`}
-                  >
-                    24/7 Face Guard: {continuousGuard ? "ON" : "OFF"}
-                  </button>
-                  <label className="col-span-2 block space-y-1.5 rounded-lg border border-white/10 bg-slate-950/50 p-3">
-                    <div className="flex items-center justify-between text-slate-200">
-                      <span>Anti-Photo & Liveness Mode</span>
-                      <span className="text-[11px] text-cyan-200">
-                        {security?.liveness?.landmarks_106_ready ? "106-pt Eye + 3D Active" : "5-pt 3D Active"}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-3 gap-1.5 pt-1">
-                      {[
-                        { id: "challenge", label: "Active Challenge" },
-                        { id: "passive", label: "Passive Guard" },
-                        { id: "off", label: "Off" },
-                      ].map((modeOpt) => (
-                        <button
-                          key={modeOpt.id}
-                          type="button"
-                          onClick={() => setLivenessMode(modeOpt.id)}
-                          className={`rounded-md border px-2 py-1.5 text-center transition ${
-                            livenessMode === modeOpt.id
-                              ? "border-cyan-300/60 bg-cyan-400/20 font-medium text-cyan-100"
-                              : "border-white/10 text-slate-400 hover:text-slate-200"
-                          }`}
-                        >
-                          {modeOpt.label}
-                        </button>
-                      ))}
-                    </div>
-                    <span className="block text-[11px] text-slate-400">
-                      Active Challenge blocks printed photos, phone screens, and videos with a quick randomized blink or 3D head turn.
+                <div className="space-y-2 border-t border-dashed border-[#12302e] pt-2.5 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[#e8fffa]">Lock on startup</span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={String(lockOnStartup)}
+                      onClick={() => setLockOnStartup((v) => !v)}
+                      className="px px-switch"
+                    />
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-[#e8fffa]">24/7 Continuous Face Guard</span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={String(continuousGuard)}
+                      onClick={() => setContinuousGuard((v) => !v)}
+                      className="px px-switch"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-2 border-t border-dashed border-[#12302e] pt-2.5">
+                  <div className="flex items-center justify-between text-[11px] text-[#b4d8d1]">
+                    <span>Anti-Photo Liveness</span>
+                    <span className="text-[#78ffe2]">
+                      {security?.liveness?.landmarks_106_ready ? "106-pt 3D Active" : "5-pt 3D Active"}
                     </span>
-                  </label>
-                  <label className="col-span-2 flex items-center justify-between rounded-lg border border-white/10 px-3 py-2 text-slate-300">
-                    <span>Camera Index</span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5 text-[11px]">
+                    {[
+                      { id: "challenge", label: "Active Challenge" },
+                      { id: "passive", label: "Passive" },
+                      { id: "off", label: "Off" },
+                    ].map((modeOpt) => (
+                      <button
+                        key={modeOpt.id}
+                        type="button"
+                        onClick={() => setLivenessMode(modeOpt.id)}
+                        className={`px px-btn px-2 py-1.5 text-center ${
+                          livenessMode === modeOpt.id ? "px-btn-active" : "text-[#8ab8b0]"
+                        }`}
+                      >
+                        {modeOpt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="flex items-center justify-between border-t border-dashed border-[#12302e] pt-2.5 text-xs text-[#b4d8d1]">
+                  <span>Camera Index</span>
+                  <div style={{ "--bc": "#1d4a48", "--fill": "#030c0d" }} className="px px-2 py-1">
                     <input
                       type="number"
                       min="0"
                       max="10"
                       value={cameraIndex}
                       onChange={(e) => setCameraIndex(Number(e.target.value))}
-                      className="w-12 bg-transparent text-right text-cyan-200 outline-none"
+                      className="w-12 bg-transparent text-right text-xs text-[#78ffe2] outline-none"
                     />
-                  </label>
-                </div>
+                  </div>
+                </label>
 
                 <button
                   type="button"
                   disabled={busy}
                   onClick={handleSaveGuardSettings}
-                  className="w-full rounded-xl bg-gradient-to-r from-cyan-400 to-sky-400 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:brightness-110 disabled:opacity-50"
+                  className="px px-btn px-btn-primary w-full px-4 py-2 text-xs"
                 >
                   Save Guard Settings
                 </button>

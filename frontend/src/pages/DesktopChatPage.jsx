@@ -279,7 +279,8 @@ export default function DesktopChatPage() {
     return activeMessages.filter((message) => message.content.toLowerCase().includes(query));
   }, [activeMessages, globalSearchQuery]);
 
-  useAutoScroll(transcriptRef, `${filteredMessages.length}-${showThinking}`);
+  const shouldAutoScroll = filteredMessages.length > 1 || showThinking;
+  useAutoScroll(transcriptRef, `${filteredMessages.length}-${showThinking}`, shouldAutoScroll);
 
   const refreshNotes = useCallback(async () => {
     try {
@@ -888,9 +889,7 @@ export default function DesktopChatPage() {
   ]);
 
   return (
-    <div className="vortex-grid relative flex h-screen w-screen flex-col overflow-hidden bg-[#030712] text-slate-100">
-      <div className="vortex-aurora pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_top_left,rgba(34,211,238,0.14),transparent_38%),radial-gradient(circle_at_bottom_right,rgba(139,92,246,0.13),transparent_42%),radial-gradient(circle_at_center,rgba(14,165,233,0.06),transparent_55%)]" />
-
+    <div className="vortex-led-bg relative flex h-screen w-screen flex-col overflow-hidden text-[#e8fffa]">
       <VoiceSettingsPanel
         open={settingsOpen}
         onClose={closeVoiceSettings}
@@ -945,48 +944,49 @@ export default function DesktopChatPage() {
         />
       ) : null}
 
-      {/* Top Frameless HUD Header */}
-      <header className="drag-region relative z-20 flex h-14 shrink-0 items-center justify-between border-b border-white/10 bg-slate-950/80 px-4 backdrop-blur-xl">
+      {/* Top Frameless Hardware HUD Header */}
+      <header className="drag-region relative z-20 flex h-14 shrink-0 items-center justify-between border-b border-dashed border-[#1d4a48] bg-[#051214]/95 px-4">
         <div className="no-drag flex items-center gap-3">
           <button
             type="button"
             onClick={() => setSidebarOpen((v) => !v)}
-            className="rounded-lg border border-white/10 bg-white/[0.03] p-2 text-slate-300 transition hover:border-cyan-400/35 hover:text-cyan-200"
+            className="px px-btn p-2 text-[#b4d8d1]"
             title="Toggle workspace sidebar"
           >
-            <PanelLeft className="h-4 w-4" />
+            <PanelLeft className="h-3.5 w-3.5" />
           </button>
 
           <div className="flex items-center gap-2.5">
-            <VortexSpiralLogo size={28} glow={false} />
-            <span className="font-['Orbitron'] text-sm font-bold tracking-[0.22em] text-cyan-300">
+            <VortexSpiralLogo size={24} glow={false} />
+            <span className="font-display text-lg font-black tracking-[0.14em] text-[#78ffe2] drop-shadow-[0_0_10px_rgba(120,255,226,0.35)]">
               VORTEX
             </span>
           </div>
 
-          <span className="hidden rounded-full border border-white/10 bg-white/[0.04] px-3 py-1 text-xs text-slate-300 sm:inline-flex">
-            {activeSession?.icon} {activeSession?.title}
+          <span
+            style={{ "--bc": "#1d4a48", "--fill": "#071a1c" }}
+            className="px hidden items-center gap-2 px-3 py-1 text-[11px] uppercase tracking-[0.06em] text-[#b4d8d1] sm:inline-flex"
+          >
+            <span className="px-led on" />
+            {activeSession?.title}
           </span>
         </div>
 
-        {/* Live Status Pill */}
-        <div className="hidden items-center gap-2 rounded-full border border-white/10 bg-slate-900/80 px-3.5 py-1.5 text-xs md:flex">
-          <span
-            className={`h-2 w-2 rounded-full ${
-              absenceWarning
-                ? "animate-pulse bg-amber-400 shadow-[0_0_10px_#fbbf24]"
-                : "bg-cyan-400 shadow-[0_0_10px_#22d3ee]"
-            }`}
-          />
-          <span className={absenceWarning ? "font-medium text-amber-200" : "text-slate-200"}>
+        {/* Live Biometric Status LED Strip */}
+        <div
+          style={{ "--bc": absenceWarning ? "#ffd480" : "#1d4a48", "--fill": "#071a1c" }}
+          className="px hidden items-center gap-2 px-3.5 py-1.5 text-[11px] uppercase tracking-[0.06em] md:flex"
+        >
+          <span className={`px-led ${absenceWarning ? "warn" : "on"}`} />
+          <span className={absenceWarning ? "font-bold text-[#ffd480]" : "text-[#e8fffa]"}>
             {absenceWarning
               ? `Owner away · Locking in ${Math.ceil(security.seconds_until_lock)}s`
               : security?.config?.continuous_guard_enabled && security?.has_enrolled_face
-                ? `24/7 Face Guard ON (${Math.round((security?.score || 0) * 100)}%)`
+                ? `Face Guard ON (${Math.round((security?.score || 0) * 100)}%)`
                 : "Face Guard Ready"}
           </span>
-          <span className="text-slate-500">·</span>
-          <span className="text-slate-400">{connectionLabel}</span>
+          <span className="text-[#1d4a48]">|</span>
+          <span className="text-[#8ab8b0]">{connectionLabel}</span>
         </div>
 
         {/* Right Controls */}
@@ -994,10 +994,8 @@ export default function DesktopChatPage() {
           <button
             type="button"
             onClick={() => setAlwaysOnMic((v) => !v)}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition ${
-              alwaysOnMic
-                ? "border-emerald-400/35 bg-emerald-400/10 text-emerald-200 hover:bg-emerald-400/20"
-                : "border-white/10 bg-white/[0.03] text-slate-400 hover:border-cyan-400/35"
+            className={`px px-btn inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] ${
+              alwaysOnMic ? "px-btn-active" : "text-[#8ab8b0]"
             }`}
             title={
               alwaysOnMic
@@ -1005,37 +1003,40 @@ export default function DesktopChatPage() {
                 : "Always-On Command Mic paused (click to resume)"
             }
           >
-            <Radio className={`h-3.5 w-3.5 ${alwaysOnMic ? "animate-pulse" : ""}`} />
-            <span className="hidden sm:inline">{alwaysOnMic ? "Voice Active" : "Mic Paused"}</span>
+            <span className={`px-led ${alwaysOnMic ? "busy" : ""}`} />
+            <Radio className="h-3 w-3" />
+            <span className="hidden sm:inline">{alwaysOnMic ? "Mic On" : "Mic Off"}</span>
           </button>
 
           <button
             type="button"
             onClick={toggleVoiceOutput}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-1.5 text-xs text-slate-300 transition hover:border-cyan-400/35 hover:text-cyan-200"
+            className={`px px-btn inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] ${
+              voiceEnabled ? "text-[#e8fffa]" : "text-[#8ab8b0]"
+            }`}
             title={voiceEnabled ? "Mute voice replies" : "Enable voice replies"}
           >
-            {voiceEnabled ? <Volume2 className="h-3.5 w-3.5 text-cyan-300" /> : <VolumeX className="h-3.5 w-3.5" />}
+            {voiceEnabled ? <Volume2 className="h-3 w-3 text-[#78ffe2]" /> : <VolumeX className="h-3 w-3" />}
             <span className="hidden sm:inline">{voiceEnabled ? "Voice" : "Muted"}</span>
           </button>
 
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-1.5 text-xs text-slate-300 transition hover:border-cyan-400/35 hover:text-cyan-200"
+            className="px px-btn inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] text-[#b4d8d1]"
             title="Voice & Audio Settings"
           >
-            <Sliders className="h-3.5 w-3.5" />
+            <Sliders className="h-3 w-3 text-[#78ffe2]" />
             <span className="hidden lg:inline">Voice Lab</span>
           </button>
 
           <button
             type="button"
             onClick={() => setSecurityPanelOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-400/25 bg-cyan-400/10 px-2.5 py-1.5 text-xs text-cyan-100 transition hover:bg-cyan-400/20"
+            className="px px-btn inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] text-[#78ffe2]"
             title="Face Calibration, PIN & Startup Settings"
           >
-            <Shield className="h-3.5 w-3.5" />
+            <Shield className="h-3 w-3" />
             <span className="hidden sm:inline">Security</span>
           </button>
 
@@ -1048,52 +1049,50 @@ export default function DesktopChatPage() {
                   setOrbPinned(res.orbPinnedAlways);
                 }
               }}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition ${
-                orbPinned
-                  ? "border-cyan-400/45 bg-cyan-400/20 text-cyan-100"
-                  : "border-white/10 bg-white/[0.03] text-slate-300 hover:border-cyan-400/35 hover:text-cyan-200"
+              className={`px px-btn inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] ${
+                orbPinned ? "px-btn-active" : "text-[#b4d8d1]"
               }`}
               title="Pin or unpin Floating Desktop Orb HUD (auto-shows when minimized/unfocused)"
             >
-              <Sparkles className="h-3.5 w-3.5 text-cyan-300" />
-              <span className="hidden xl:inline">{orbPinned ? "Orb Pinned" : "Orb"}</span>
+              <Sparkles className="h-3 w-3 text-[#78ffe2]" />
+              <span className="hidden xl:inline">{orbPinned ? "Orb On" : "Orb"}</span>
             </button>
           ) : null}
 
           <button
             type="button"
             onClick={handleManualLock}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/30 bg-rose-500/15 px-2.5 py-1.5 text-xs text-rose-100 transition hover:bg-rose-500/25"
+            className="px px-btn px-btn-danger inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px]"
             title="Lock Laptop Now"
           >
-            <Lock className="h-3.5 w-3.5" />
+            <Lock className="h-3 w-3" />
             <span className="hidden sm:inline">Lock</span>
           </button>
 
-          <div className="ml-1 flex items-center gap-1 border-l border-white/10 pl-2">
+          <div className="ml-1 flex items-center gap-1 border-l border-dashed border-[#1d4a48] pl-2">
             <button
               type="button"
               onClick={() => window.vortexDesktop?.minimizeWindow?.()}
-              className="rounded-lg p-1.5 text-slate-400 transition hover:bg-white/[0.08] hover:text-white"
+              className="px px-btn p-1.5 text-[#8ab8b0]"
               title="Minimize window"
             >
-              <Minus className="h-3.5 w-3.5" />
+              <Minus className="h-3 w-3" />
             </button>
             <button
               type="button"
               onClick={() => window.vortexDesktop?.toggleFullscreen?.()}
-              className="rounded-lg p-1.5 text-slate-400 transition hover:bg-white/[0.08] hover:text-white"
+              className="px px-btn p-1.5 text-[#8ab8b0]"
               title="Toggle fullscreen"
             >
-              <Maximize2 className="h-3.5 w-3.5" />
+              <Maximize2 className="h-3 w-3" />
             </button>
             <button
               type="button"
               onClick={() => window.vortexDesktop?.quitApp?.()}
-              className="rounded-lg p-1.5 text-slate-400 transition hover:bg-rose-500/25 hover:text-rose-200"
+              className="px px-btn px-btn-danger p-1.5"
               title="Quit VORTEX (unlocked only)"
             >
-              <Power className="h-3.5 w-3.5" />
+              <Power className="h-3 w-3" />
             </button>
           </div>
         </div>
@@ -1130,14 +1129,14 @@ export default function DesktopChatPage() {
         <main className="flex min-w-0 flex-1 flex-col">
           {/* Compact Always-Alive Presence Strip */}
           {filteredMessages.length > 1 || globalSearchQuery ? (
-            <div className="mx-6 mt-3 flex items-center justify-between gap-3 rounded-2xl border border-cyan-400/18 bg-[linear-gradient(90deg,rgba(10,18,40,0.85),rgba(13,24,52,0.72),rgba(10,18,40,0.85))] px-4 py-2 backdrop-blur-md">
+            <div className="px px-card-hot mx-6 mt-3 flex items-center justify-between gap-3 px-4 py-2">
               <div className="flex min-w-0 items-center gap-3">
                 <VortexCoreCanvas state={coreState} audioLevel={audioLevel} size={40} />
                 <div className="min-w-0">
-                  <div className="truncate text-xs font-medium text-cyan-100">
+                  <div className="truncate text-xs font-bold text-[#78ffe2]">
                     {livePresenceHeadline}
                   </div>
-                  <div className="text-[11px] text-slate-400">
+                  <div className="text-[11px] text-[#8ab8b0]">
                     {getTimeGreeting()}, Varchasva · Full desktop, voice & biometric control online
                   </div>
                 </div>
@@ -1153,17 +1152,21 @@ export default function DesktopChatPage() {
             </div>
           ) : null}
 
-          <div className="px-6 pt-3 space-y-2">
+          <div className="space-y-2 px-6 pt-3">
             {proactiveToast ? (
-              <div className="flex items-center justify-between gap-3 rounded-xl border border-cyan-400/35 bg-cyan-500/10 px-4 py-2 text-xs text-cyan-100 shadow-[0_8px_28px_rgba(34,211,238,0.12)]">
-                <div className="min-w-0">
-                  <span className="font-semibold text-cyan-200">{proactiveToast.title || "VORTEX Proactive"}: </span>
-                  <span className="text-slate-200">{proactiveToast.message}</span>
+              <div
+                style={{ "--bc": "#78ffe2", "--fill": "rgba(7, 26, 28, 0.96)" }}
+                className="px dissolve-in flex items-center justify-between gap-3 px-4 py-2 text-xs text-[#e8fffa]"
+              >
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <span className="px-led on shrink-0" />
+                  <span className="font-bold text-[#78ffe2]">{proactiveToast.title || "VORTEX"}:</span>
+                  <span className="truncate text-[#b4d8d1]">{proactiveToast.message}</span>
                 </div>
                 <button
                   type="button"
                   onClick={() => setProactiveToast(null)}
-                  className="shrink-0 rounded-md border border-white/10 px-2 py-0.5 text-[11px] text-slate-300 hover:text-white"
+                  className="px px-btn shrink-0 px-2.5 py-0.5 text-[10px]"
                 >
                   Dismiss
                 </button>
@@ -1183,16 +1186,20 @@ export default function DesktopChatPage() {
           <div ref={transcriptRef} className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
             <div className="mx-auto flex w-full max-w-4xl flex-col gap-5">
               {filteredMessages.length <= 1 && !globalSearchQuery ? (
-                <section className="relative overflow-hidden rounded-3xl border border-cyan-400/20 bg-[linear-gradient(160deg,rgba(10,18,42,0.9),rgba(5,9,22,0.94))] p-6 shadow-[0_24px_90px_rgba(6,182,212,0.12)]">
-                  <div className="flex flex-col items-center gap-6 text-center sm:flex-row sm:items-center sm:text-left">
-                    <div className="relative flex shrink-0 items-center justify-center">
-                      <div className="pointer-events-none absolute inset-0 rounded-full bg-cyan-400/10 blur-2xl" />
-                      <VortexCoreCanvas state={coreState} audioLevel={audioLevel} size={136} />
+                <section className="px px-panel relative overflow-hidden p-5 shadow-[0_18px_48px_rgba(0,0,0,0.45)]">
+                  <span className="pointer-events-none absolute left-6 top-[1.5px] h-[1px] w-36 bg-white/45" />
+                  <div className="flex flex-col items-center gap-5 text-center sm:flex-row sm:items-center sm:text-left">
+                    <div className="relative flex shrink-0 flex-col items-center justify-center px-2">
+                      <VortexCoreCanvas state={coreState} audioLevel={audioLevel} size={126} />
+                      <div className="mt-1 h-4 w-24 rounded-[50%] border-2 border-dashed border-[#78ffe2]/30 bg-[radial-gradient(closest-side,rgba(120,255,226,0.12),transparent)]" />
                     </div>
                     <div className="min-w-0 flex-1">
-                      <div className="inline-flex items-center gap-2 rounded-full border border-cyan-400/25 bg-cyan-400/10 px-3 py-1 text-[11px] uppercase tracking-[0.16em] text-cyan-200">
-                        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
-                        <span>V.O.R.T.E.X Neural OS Online</span>
+                      <div
+                        style={{ "--bc": "#2f7c74", "--fill": "#0a2426" }}
+                        className="px inline-flex items-center gap-2 px-3 py-1 text-[10.5px] uppercase tracking-[0.14em] text-[#78ffe2]"
+                      >
+                        <span className="px-led on" />
+                        <span>V.O.R.T.E.X Neural Companion</span>
                         <LiveWaveformBars
                           level={audioLevel}
                           active={alwaysOnMic}
@@ -1201,21 +1208,22 @@ export default function DesktopChatPage() {
                           bars={7}
                         />
                       </div>
-                      <h1 className="mt-3 text-2xl font-semibold tracking-tight text-white">
+                      <h1 className="font-display mt-2.5 text-[26px] font-black leading-[1.1] tracking-[0.02em] text-[#e8fffa] drop-shadow-[0_0_14px_rgba(120,255,226,0.3)]">
                         {getTimeGreeting()}, Varchasva
                       </h1>
-                      <p className="mt-1.5 text-sm text-cyan-100/85">
+                      <p className="mt-1.5 text-xs font-medium text-[#78ffe2]">
                         {livePresenceHeadline}
                       </p>
-                      <p className="mt-1 text-xs text-slate-400">
-                        Speak any command naturally anytime (e.g. <span className="text-cyan-200">&ldquo;Open Chrome&rdquo;</span>,{" "}
-                        <span className="text-cyan-200">&ldquo;Check RAM&rdquo;</span>) or say{" "}
-                        <span className="text-cyan-200">&ldquo;Hey Vortex&rdquo;</span> while casual background chatter stays ignored.
+                      <p className="mt-1.5 text-xs leading-5 text-[#8ab8b0]">
+                        Speak commands naturally anytime (e.g.{" "}
+                        <span className="text-[#e8fffa]">&ldquo;Open Chrome&rdquo;</span>,{" "}
+                        <span className="text-[#e8fffa]">&ldquo;Check RAM&rdquo;</span>) or say{" "}
+                        <span className="text-[#78ffe2]">&ldquo;Hey Vortex&rdquo;</span>. Casual chatter stays ignored.
                       </p>
                     </div>
                   </div>
 
-                  <div className="mt-6 grid gap-3 sm:grid-cols-2">
+                  <div className="mt-4 grid gap-2.5 border-t border-dashed border-[#1d4a48] pt-4 sm:grid-cols-2">
                     {CAPABILITY_CARDS.map((card) => {
                       const Icon = card.icon;
                       return (
@@ -1223,13 +1231,13 @@ export default function DesktopChatPage() {
                           key={card.title}
                           type="button"
                           onClick={() => sendPrompt(card.prompt)}
-                          className="group rounded-2xl border border-white/10 bg-white/[0.03] p-4 text-left transition-all duration-200 hover:-translate-y-0.5 hover:border-cyan-400/40 hover:bg-cyan-400/[0.07] hover:shadow-[0_12px_32px_rgba(34,211,238,0.10)]"
+                          className="px px-card group p-3.5 text-left transition hover:-translate-y-0.5"
                         >
-                          <div className="flex items-center gap-2 text-sm font-medium text-cyan-200 group-hover:text-cyan-100">
-                            <Icon className="h-4 w-4 transition-transform group-hover:scale-110" />
+                          <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-[0.06em] text-[#78ffe2] group-hover:text-[#a8ffed]">
+                            <Icon className="h-3.5 w-3.5" />
                             <span>{card.title}</span>
                           </div>
-                          <p className="mt-1.5 text-xs leading-5 text-slate-400">{card.desc}</p>
+                          <p className="mt-1 text-[11px] leading-5 text-[#8ab8b0]">{card.desc}</p>
                         </button>
                       );
                     })}
@@ -1238,7 +1246,7 @@ export default function DesktopChatPage() {
               ) : null}
 
               {isHydrating || isLoadingMessages ? (
-                <div className="rounded-2xl border border-white/10 bg-white/[0.03] px-5 py-4 text-sm text-slate-400">
+                <div className="px px-card px-4 py-3 text-xs text-[#8ab8b0]">
                   Synchronizing session history...
                 </div>
               ) : (
@@ -1256,16 +1264,16 @@ export default function DesktopChatPage() {
               )}
 
               {showThinking ? (
-                <div className="inline-flex w-fit items-center gap-2.5 rounded-full border border-violet-400/35 bg-violet-500/10 px-4 py-1.5 text-xs text-cyan-100 shadow-[0_0_24px_rgba(168,85,247,0.2)]">
+                <div className="px px-card-hot inline-flex w-fit items-center gap-2.5 px-4 py-2 text-xs text-[#78ffe2]">
                   <VortexCoreCanvas state="thinking" size={26} />
-                  <span>VORTEX thinking & executing...</span>
+                  <span>Executing command & thinking...</span>
                 </div>
               ) : null}
             </div>
           </div>
 
-          {/* Bottom Unified Command Dock */}
-          <div className="shrink-0 border-t border-white/10 bg-slate-950/75 px-6 py-4 backdrop-blur-xl">
+          {/* Bottom Roamies Ask-Bar Style Command Dock */}
+          <div className="shrink-0 border-t border-dashed border-[#1d4a48] bg-[#051214]/95 px-6 py-3.5">
             <div className="mx-auto w-full max-w-4xl">
               <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -1281,7 +1289,7 @@ export default function DesktopChatPage() {
                           composerRef.current?.focus();
                         }
                       }}
-                      className="rounded-full border border-white/10 bg-white/[0.03] px-3 py-1 text-[11px] text-slate-300 transition hover:border-cyan-400/35 hover:bg-cyan-400/10 hover:text-cyan-100 active:scale-95"
+                      className="px px-btn px-2.5 py-1 text-[10.5px] text-[#b4d8d1]"
                     >
                       {chip.label}
                     </button>
@@ -1289,15 +1297,16 @@ export default function DesktopChatPage() {
                 </div>
                 {alwaysOnMic ? (
                   <span
-                    className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-[11px] transition ${
-                      sentinelStatus.state === "followup" || sentinelStatus.state === "accepted"
-                        ? "border-emerald-400/40 bg-emerald-400/15 text-emerald-200"
-                        : sentinelStatus.state === "hearing"
-                          ? "border-cyan-400/45 bg-cyan-400/15 text-cyan-100"
-                          : sentinelStatus.state === "filtered"
-                            ? "border-amber-400/35 bg-amber-400/10 text-amber-200"
-                            : "border-white/10 bg-white/[0.03] text-slate-300"
-                    }`}
+                    style={{
+                      "--bc":
+                        sentinelStatus.state === "followup" || sentinelStatus.state === "accepted"
+                          ? "#78ffe2"
+                          : sentinelStatus.state === "muted" || sentinelStatus.state === "filtered"
+                            ? "#ffd480"
+                            : "#2f7c74",
+                      "--fill": "#071a1c",
+                    }}
+                    className="px inline-flex items-center gap-2 px-3 py-1 text-[10.5px] text-[#b4d8d1]"
                   >
                     <LiveWaveformBars
                       level={audioLevel}
@@ -1311,7 +1320,11 @@ export default function DesktopChatPage() {
                 ) : null}
               </div>
 
-              <div className="flex items-end gap-2.5 rounded-2xl border border-cyan-400/25 bg-slate-900/85 p-2.5 shadow-[0_12px_40px_rgba(0,0,0,0.45)] transition focus-within:border-cyan-300/60 focus-within:shadow-[0_0_32px_rgba(34,211,238,0.16)]">
+              <div
+                style={{ "--bc": "#4fbfa9", "--fill": "rgba(5, 18, 20, 0.98)" }}
+                className="px relative flex items-center gap-2.5 p-2 shadow-[0_8px_28px_rgba(0,0,0,0.5)]"
+              >
+                <span className="ml-2 h-[7px] w-[7px] shrink-0 bg-[#78ffe2] shadow-[0_0_8px_#78ffe2]" />
                 <textarea
                   ref={composerRef}
                   rows={1}
@@ -1323,9 +1336,9 @@ export default function DesktopChatPage() {
                       submit();
                     }
                   }}
-                  placeholder="Say any command anytime or type here — open Chrome, click Save, scroll down, check RAM..."
+                  placeholder="Ask or command VORTEX — open Chrome, what's on screen, start focus mode..."
                   lang={resolveSpeechLanguage(speechLanguage)}
-                  className="max-h-36 min-h-[44px] flex-1 resize-none bg-transparent px-2.5 py-2 text-sm leading-6 text-slate-100 outline-none placeholder:text-slate-500"
+                  className="max-h-36 min-h-[38px] flex-1 resize-none bg-transparent px-1 py-2 text-[13px] leading-6 text-[#e8fffa] caret-[#78ffe2] outline-none placeholder:text-[#8ab8b0]"
                 />
 
                 <button
@@ -1333,9 +1346,9 @@ export default function DesktopChatPage() {
                   onClick={submit}
                   disabled={!commandInput.trim() || isSending}
                   aria-label="Send command"
-                  className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-cyan-400 to-sky-400 text-slate-950 shadow-[0_0_20px_rgba(34,211,238,0.3)] transition hover:brightness-110 active:scale-95 disabled:cursor-not-allowed disabled:opacity-40 disabled:shadow-none"
+                  className="px px-btn px-btn-primary flex h-10 w-10 shrink-0 items-center justify-center"
                 >
-                  <ArrowUp className="h-5 w-5" />
+                  <ArrowUp className="h-4 w-4" />
                 </button>
               </div>
             </div>

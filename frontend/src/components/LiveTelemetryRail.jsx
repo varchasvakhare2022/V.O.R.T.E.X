@@ -14,12 +14,13 @@ import {
   VolumeX,
 } from "lucide-react";
 import CameraFeed from "@/components/CameraFeed";
+import LedMeter from "@/components/LedMeter";
 import LiveWaveformBars from "@/components/LiveWaveformBars";
 import VortexCoreCanvas from "@/components/VortexCoreCanvas";
 
 const STATE_LABELS = {
-  thinking: { title: "NEURAL ACTIVE", subtitle: "Executing command & reasoning" },
-  speaking: { title: "VOCALIZING", subtitle: "Speaking live through audio out" },
+  thinking: { title: "NEURAL ACTIVE", subtitle: "Executing command pipeline" },
+  speaking: { title: "VOCALIZING", subtitle: "Streaming voice reply live" },
   listening: { title: "EARS LOCKED ON", subtitle: "Capturing spoken command" },
   warning: { title: "ALERT GUARD", subtitle: "Biometric anomaly check" },
   standby: { title: "VORTEX ALIVE", subtitle: "24/7 Biometric & Control Core" },
@@ -47,16 +48,16 @@ export default function LiveTelemetryRail({
   const batteryPct = Math.min(100, Math.max(0, telemetry?.battery_percent ?? 0));
 
   return (
-    <aside className="hidden h-full w-[320px] shrink-0 flex-col gap-3.5 overflow-y-auto border-l border-white/10 bg-slate-950/70 p-4 backdrop-blur-xl xl:flex">
-      {/* Living AI Core Header */}
-      <div className="relative overflow-hidden rounded-2xl border border-cyan-400/22 bg-[linear-gradient(155deg,rgba(14,26,56,0.88),rgba(6,11,24,0.95))] p-3.5 shadow-[0_14px_40px_rgba(6,182,212,0.10)]">
+    <aside className="hidden h-full w-[312px] shrink-0 flex-col gap-3.5 overflow-y-auto border-l border-dashed border-[#1d4a48] bg-[#051214]/95 p-3.5 xl:flex">
+      {/* Living LED JARVIS Core Header */}
+      <div className="px px-card-hot p-3.5">
         <div className="flex items-center gap-3">
-          <div className="shrink-0">
-            <VortexCoreCanvas state={coreState} audioLevel={audioLevel} size={58} />
+          <div className="relative shrink-0">
+            <VortexCoreCanvas state={coreState} audioLevel={audioLevel} size={62} />
           </div>
           <div className="min-w-0 flex-1">
             <div className="flex items-center justify-between gap-2">
-              <div className="font-['Orbitron'] text-xs font-bold tracking-[0.18em] text-cyan-300">
+              <div className="font-display text-sm font-black tracking-[0.06em] text-[#78ffe2]">
                 {stateInfo.title}
               </div>
               <LiveWaveformBars
@@ -64,43 +65,44 @@ export default function LiveTelemetryRail({
                 active={alwaysOnMic || coreState === "listening"}
                 speaking={coreState === "speaking"}
                 thinking={coreState === "thinking"}
-                bars={7}
+                bars={6}
               />
             </div>
-            <div className="mt-0.5 truncate text-xs text-slate-300">
+            <div className="mt-0.5 truncate text-[11px] text-[#b4d8d1]">
               {stateInfo.subtitle}
             </div>
-            <div className="mt-1.5 flex items-center gap-2 text-[10px] uppercase tracking-[0.14em] text-slate-400">
-              <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
-              <span>Continuous Sense Active</span>
+            <div className="mt-1.5 flex items-center gap-2 text-[10px] uppercase tracking-[0.08em] text-[#8ab8b0]">
+              <span className={`px-led ${coreState === "warning" ? "warn" : "on"}`} />
+              <span>Continuous Sense On</span>
             </div>
           </div>
         </div>
       </div>
 
       {/* 24/7 Biometric Face Guard */}
-      <div className="space-y-3 rounded-2xl border border-white/10 bg-white/[0.03] p-4 transition hover:border-cyan-400/20">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.14em] text-slate-200">
-            <ShieldCheck className="h-4 w-4 text-cyan-300" />
+      <div className="px px-card space-y-3 p-3.5">
+        <div className="flex items-center justify-between border-b border-dashed border-[#12302e] pb-2">
+          <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-[0.1em] text-[#e8fffa]">
+            <ShieldCheck className="h-3.5 w-3.5 text-[#78ffe2]" />
             <span>Face Guard</span>
           </div>
           <button
             type="button"
             onClick={() => setShowLiveCam((v) => !v)}
-            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition ${
-              showLiveCam
-                ? "border-cyan-400/40 bg-cyan-400/15 text-cyan-100"
-                : "border-white/10 bg-slate-950/70 text-slate-300 hover:border-cyan-400/35 hover:text-cyan-200"
+            className={`px px-btn inline-flex items-center gap-1 px-2 py-1 text-[10px] ${
+              showLiveCam ? "px-btn-active" : "text-[#b4d8d1]"
             }`}
           >
             {showLiveCam ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
-            {showLiveCam ? "Hide Cam" : "Live Cam"}
+            {showLiveCam ? "Hide" : "Live Cam"}
           </button>
         </div>
 
         {showLiveCam ? (
-          <div className="relative aspect-[4/3] overflow-hidden rounded-xl border border-cyan-400/25 bg-slate-950">
+          <div
+            style={{ "--bc": "#4fbfa9", "--fill": "#030c0d" }}
+            className="px relative aspect-[4/3] overflow-hidden p-[2px]"
+          >
             <CameraFeed
               active={showLiveCam}
               overlay
@@ -112,15 +114,15 @@ export default function LiveTelemetryRail({
         ) : null}
 
         <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-xs">
-            <span className="flex items-center gap-1.5 text-slate-300">
+          <div className="flex items-center justify-between text-[11.5px]">
+            <span className="flex items-center gap-2 text-[#b4d8d1]">
               <span
-                className={`h-1.5 w-1.5 rounded-full ${
+                className={`px-led ${
                   security?.presence_status === "owner"
-                    ? "bg-emerald-400 shadow-[0_0_8px_#34d399]"
+                    ? "on"
                     : security?.presence_status === "unknown"
-                      ? "animate-ping bg-rose-400"
-                      : "animate-pulse bg-amber-300"
+                      ? "danger"
+                      : "warn"
                 }`}
               />
               {security?.presence_status === "owner"
@@ -129,34 +131,30 @@ export default function LiveTelemetryRail({
                   ? "Owner Away"
                   : security?.presence_status || "Scanning"}
             </span>
-            <span className="font-mono text-cyan-200">
+            <span className="text-[#78ffe2] tabular-nums">
               {scorePct}% / {thresholdPct}%
             </span>
           </div>
-          <div className="relative h-2 overflow-hidden rounded-full bg-slate-900">
-            <div
-              className={`h-full transition-all duration-300 ${
-                scorePct >= thresholdPct
-                  ? "bg-gradient-to-r from-cyan-400 to-emerald-400 shadow-[0_0_12px_rgba(52,211,153,0.4)]"
-                  : "bg-gradient-to-r from-amber-400 to-rose-400"
-              }`}
-              style={{ width: `${scorePct}%` }}
-            />
-          </div>
+          <LedMeter
+            value={scorePct}
+            segments={16}
+            thresholdPct={thresholdPct}
+            tone={scorePct >= thresholdPct ? "accent" : "danger"}
+          />
         </div>
 
         {untilLock !== null && untilLock !== undefined && security?.has_enrolled_face ? (
-          <div className="flex items-center justify-between text-[11px] text-slate-400">
+          <div className="flex items-center justify-between text-[11px] text-[#8ab8b0]">
             <span>Absence Auto-Lock</span>
-            <span className={untilLock < 3.5 ? "font-semibold text-amber-300" : "text-slate-300"}>
+            <span className={untilLock < 3.5 ? "font-bold text-[#ffb4a8]" : "text-[#e8fffa]"}>
               {Math.ceil(untilLock)}s / {absenceTotal}s
             </span>
           </div>
         ) : null}
 
-        <div className="flex items-center justify-between text-[11px] text-slate-400">
+        <div className="flex items-center justify-between text-[11px] text-[#8ab8b0]">
           <span>Enrolled Profile</span>
-          <span className="text-slate-200">
+          <span className="text-[#e8fffa]">
             {security?.profile_source === "multi_pose_gallery"
               ? `${security.template_count} poses`
               : security?.profile_source === "legacy_faceprint"
@@ -169,79 +167,77 @@ export default function LiveTelemetryRail({
           <button
             type="button"
             onClick={onOpenSecurity}
-            className="rounded-xl border border-cyan-400/30 bg-cyan-400/10 px-3 py-2 text-xs font-medium text-cyan-100 transition hover:bg-cyan-400/20 active:scale-[0.98]"
+            className="px px-btn px-3 py-2 text-[11px] text-[#78ffe2]"
           >
             Calibrate
           </button>
           <button
             type="button"
             onClick={onLockNow}
-            className="inline-flex items-center justify-center gap-1 rounded-xl border border-rose-400/30 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-200 transition hover:bg-rose-500/20 active:scale-[0.98]"
+            className="px px-btn px-btn-danger inline-flex items-center justify-center gap-1 px-3 py-2 text-[11px]"
           >
-            <Lock className="h-3.5 w-3.5" />
-            Lock Now
+            <Lock className="h-3 w-3" />
+            Lock
           </button>
         </div>
       </div>
 
       {/* Live Laptop Telemetry */}
-      <div className="space-y-3 rounded-2xl border border-white/10 bg-white/[0.03] p-4">
-        <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.14em] text-slate-200">
-          <Activity className="h-4 w-4 text-violet-300" />
+      <div className="px px-card space-y-2.5 p-3.5">
+        <div className="flex items-center gap-2 border-b border-dashed border-[#12302e] pb-2 text-[11px] font-bold uppercase tracking-[0.1em] text-[#e8fffa]">
+          <Activity className="h-3.5 w-3.5 text-[#78ffe2]" />
           <span>System Vitals</span>
         </div>
 
         <div className="grid grid-cols-2 gap-2 text-xs">
-          <div className="rounded-xl border border-white/8 bg-slate-950/60 p-2.5">
-            <div className="flex items-center justify-between text-slate-400">
+          <div style={{ "--bc": "#1d4a48", "--fill": "#030c0d" }} className="px p-2.5">
+            <div className="flex items-center justify-between text-[11px] text-[#8ab8b0]">
               <span className="inline-flex items-center gap-1">
-                <Battery className="h-3.5 w-3.5 text-emerald-300" />
-                Battery
+                <Battery className="h-3 w-3 text-[#78ffe2]" />
+                Batt
               </span>
-              <span className="text-[10px] text-emerald-300">
+              <span className="text-[10px] text-[#78ffe2]">
                 {telemetry?.ac_plugged_in ? "AC" : "DC"}
               </span>
             </div>
-            <div className="mt-1 font-semibold text-slate-100">
+            <div className="mt-1 font-bold text-[#e8fffa] tabular-nums">
               {telemetry?.battery_percent !== null && telemetry?.battery_percent !== undefined
                 ? `${telemetry.battery_percent}%`
                 : "--"}
             </div>
-            <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-slate-800">
-              <div
-                className="h-full bg-emerald-400 transition-all duration-500"
-                style={{ width: `${batteryPct}%` }}
-              />
-            </div>
+            <LedMeter value={batteryPct} segments={8} className="mt-1.5" />
           </div>
 
-          <div className="rounded-xl border border-white/8 bg-slate-950/60 p-2.5">
-            <div className="flex items-center justify-between text-slate-400">
+          <div style={{ "--bc": "#1d4a48", "--fill": "#030c0d" }} className="px p-2.5">
+            <div className="flex items-center justify-between text-[11px] text-[#8ab8b0]">
               <span className="inline-flex items-center gap-1">
-                <Monitor className="h-3.5 w-3.5 text-cyan-300" />
+                <Monitor className="h-3 w-3 text-[#78ffe2]" />
                 RAM
               </span>
-              <span className="text-[10px] text-slate-400">
+              <span className="text-[10px] text-[#8ab8b0]">
                 {telemetry?.ram_total_gb ? `${telemetry.ram_total_gb}G` : ""}
               </span>
             </div>
-            <div className="mt-1 font-semibold text-slate-100">
+            <div className="mt-1 font-bold text-[#e8fffa] tabular-nums">
               {telemetry?.ram_percent !== undefined ? `${telemetry.ram_percent}%` : "--"}
             </div>
-            <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-slate-800">
-              <div
-                className="h-full bg-gradient-to-r from-cyan-400 to-violet-400 transition-all duration-500"
-                style={{ width: `${ramPct}%` }}
-              />
-            </div>
+            <LedMeter
+              value={ramPct}
+              segments={8}
+              tone={ramPct >= 88 ? "warn" : "accent"}
+              className="mt-1.5"
+            />
           </div>
 
-          <div className="col-span-2 flex items-center justify-between rounded-xl border border-white/8 bg-slate-950/60 px-3 py-2">
-            <span className="inline-flex items-center gap-1.5 text-slate-400">
-              <HardDrive className="h-3.5 w-3.5 text-violet-300" />
-              Disk Free ({telemetry?.disk_drive || "C:"})
+          <div
+            style={{ "--bc": "#1d4a48", "--fill": "#030c0d" }}
+            className="px col-span-2 flex items-center justify-between px-3 py-2 text-[11px]"
+          >
+            <span className="inline-flex items-center gap-1.5 text-[#8ab8b0]">
+              <HardDrive className="h-3 w-3 text-[#78ffe2]" />
+              Disk ({telemetry?.disk_drive || "C:"})
             </span>
-            <span className="font-semibold text-slate-100">
+            <span className="font-bold text-[#e8fffa] tabular-nums">
               {telemetry?.disk_free_gb ? `${telemetry.disk_free_gb} / ${telemetry.disk_total_gb} GB` : "--"}
             </span>
           </div>
@@ -249,22 +245,22 @@ export default function LiveTelemetryRail({
       </div>
 
       {/* Instant Device Controls */}
-      <div className="space-y-2.5 rounded-2xl border border-white/10 bg-white/[0.03] p-4">
-        <div className="text-xs font-semibold uppercase tracking-[0.14em] text-slate-200">
-          Quick Device Control
+      <div className="px px-card space-y-2.5 p-3.5">
+        <div className="border-b border-dashed border-[#12302e] pb-2 text-[11px] font-bold uppercase tracking-[0.1em] text-[#e8fffa]">
+          Quick Control
         </div>
-        <div className="grid grid-cols-3 gap-1.5 text-xs">
+        <div className="grid grid-cols-3 gap-1.5 text-[11px]">
           <button
             type="button"
             onClick={() => onRunCommand("decrease volume")}
-            className="rounded-lg border border-white/10 bg-slate-950/60 px-2 py-2 text-slate-200 transition hover:border-cyan-400/35 active:scale-95"
+            className="px px-btn px-2 py-2"
           >
             Vol -
           </button>
           <button
             type="button"
             onClick={() => onRunCommand("mute volume")}
-            className="inline-flex items-center justify-center rounded-lg border border-white/10 bg-slate-950/60 px-2 py-2 text-slate-200 transition hover:border-cyan-400/35 active:scale-95"
+            className="px px-btn inline-flex items-center justify-center px-2 py-2"
             title="Mute / Unmute"
           >
             <VolumeX className="h-3.5 w-3.5" />
@@ -272,14 +268,14 @@ export default function LiveTelemetryRail({
           <button
             type="button"
             onClick={() => onRunCommand("increase volume")}
-            className="inline-flex items-center justify-center gap-1 rounded-lg border border-white/10 bg-slate-950/60 px-2 py-2 text-slate-200 transition hover:border-cyan-400/35 active:scale-95"
+            className="px px-btn inline-flex items-center justify-center gap-1 px-2 py-2"
           >
             <Volume2 className="h-3.5 w-3.5" />+
           </button>
           <button
             type="button"
             onClick={() => onRunCommand("play music")}
-            className="inline-flex items-center justify-center gap-1 rounded-lg border border-white/10 bg-slate-950/60 px-2 py-2 text-slate-200 transition hover:border-cyan-400/35 active:scale-95"
+            className="px px-btn inline-flex items-center justify-center gap-1 px-2 py-2"
           >
             <Play className="h-3 w-3" />
             Media
@@ -287,14 +283,14 @@ export default function LiveTelemetryRail({
           <button
             type="button"
             onClick={() => onRunCommand("what is on my screen?")}
-            className="rounded-lg border border-white/10 bg-slate-950/60 px-2 py-2 text-slate-200 transition hover:border-cyan-400/35 active:scale-95"
+            className="px px-btn px-2 py-2"
           >
             Screen
           </button>
           <button
             type="button"
             onClick={() => onRunCommand("open settings")}
-            className="inline-flex items-center justify-center rounded-lg border border-white/10 bg-slate-950/60 px-2 py-2 text-slate-200 transition hover:border-cyan-400/35 active:scale-95"
+            className="px px-btn inline-flex items-center justify-center px-2 py-2"
             title="Windows Settings"
           >
             <Settings className="h-3.5 w-3.5" />

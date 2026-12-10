@@ -10,39 +10,39 @@ export default function LiveWaveformBars({
 
   return (
     <div
-      className={`inline-flex h-4 items-center gap-[2.5px] ${className}`}
+      className={`inline-flex h-4 items-end gap-[2.5px] ${className}`}
       aria-hidden="true"
     >
       {Array.from({ length: bars }, (_, idx) => {
-        const centerDist = Math.abs(idx - (bars - 1) / 2) / ((bars - 1) / 2);
+        const centerDist = Math.abs(idx - (bars - 1) / 2) / Math.max(1, (bars - 1) / 2);
         const shape = 1 - centerDist * 0.55;
         let pct = 20;
         if (speaking) {
-          pct = 32 + shape * 62;
+          pct = 32 + shape * 66;
         } else if (thinking) {
-          pct = 26 + ((idx % 3) + 1) * 18;
+          pct = 26 + ((idx % 3) + 1) * 20;
         } else if (active) {
           pct = Math.min(100, Math.max(18, Math.round(18 + effectiveLevel * 92 * shape)));
         }
         const barColor = speaking
-          ? "bg-cyan-300"
+          ? "bg-[#78ffe2] shadow-[0_0_6px_rgba(120,255,226,0.7)]"
           : thinking
-            ? "bg-violet-300"
-            : active && effectiveLevel > 0.08
-              ? "bg-emerald-300"
+            ? "bg-[#a8ffed]"
+            : active && effectiveLevel > 0.06
+              ? "bg-[#78ffe2]"
               : active
-                ? "bg-cyan-400/65"
-                : "bg-slate-600/70";
+                ? "bg-[#2f7c74]"
+                : "bg-[#1d4a48]";
 
         return (
           <span
             key={idx}
-            className={`w-[2.5px] rounded-full transition-all duration-100 ${barColor} ${
+            className={`w-[3px] transition-all duration-75 ${barColor} ${
               speaking || thinking ? "animate-pulse" : ""
             }`}
             style={{
               height: `${pct}%`,
-              animationDelay: speaking || thinking ? `${idx * 70}ms` : undefined,
+              animationDelay: speaking || thinking ? `${idx * 65}ms` : undefined,
             }}
           />
         );

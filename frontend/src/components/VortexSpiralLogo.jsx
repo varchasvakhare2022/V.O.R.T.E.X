@@ -23,7 +23,7 @@ export default function VortexSpiralLogo({
         objectFit: "contain",
         display: "block",
         filter: glow
-          ? "drop-shadow(0 0 20px rgba(96, 234, 255, 0.35)) drop-shadow(0 0 42px rgba(37, 99, 235, 0.28))"
+          ? "drop-shadow(0 0 14px rgba(120, 255, 226, 0.45)) drop-shadow(0 0 28px rgba(79, 191, 169, 0.25))"
           : "none",
       }}
     />

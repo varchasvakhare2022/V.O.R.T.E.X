@@ -1,8 +1,8 @@
 import { useEffect } from "react";
 
-export function useAutoScroll(ref, dependency) {
+export function useAutoScroll(ref, dependency, scrollToBottom = true) {
   useEffect(() => {
     if (!ref.current) return;
-    ref.current.scrollTop = ref.current.scrollHeight;
-  }, [ref, dependency]);
+    ref.current.scrollTop = scrollToBottom ? ref.current.scrollHeight : 0;
+  }, [ref, dependency, scrollToBottom]);
 }

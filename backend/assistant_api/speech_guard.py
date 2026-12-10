@@ -62,16 +62,49 @@ SLEEP_PHRASES = (
 WHISPER_HALLUCINATIONS = {
     "thank you",
     "thank you.",
+    "thank you very much",
+    "thank you very much.",
     "thanks for watching",
     "thanks for watching.",
+    "thanks for watching!",
     "bye",
     "bye.",
+    "bye-bye",
     "you",
     "you.",
     "...",
     "subtitles by",
     "amara.org",
 }
+
+HALLUCINATION_SUBSTRINGS = (
+    "thanks for watching",
+    "thank you for watching",
+    "see you in the next video",
+    "see you next time",
+    "like and subscribe",
+    "subscribe to my channel",
+    "subscribe to the channel",
+    "hit the bell",
+    "thanks for listening",
+    "subtitles by",
+    "amara.org",
+    "translated by",
+    "mbc ",
+)
+
+
+def is_whisper_hallucination(text: str) -> bool:
+    """Detect common Whisper silence/outro hallucinations before routing or follow-up acceptance."""
+    lowered = " ".join((text or "").strip().lower().split()).strip(".,!?;:\"' ")
+    if not lowered or len(lowered) < 2 or lowered in WHISPER_HALLUCINATIONS:
+        return True
+    if any(sub in lowered for sub in HALLUCINATION_SUBSTRINGS):
+        return True
+    words = lowered.split()
+    if len(words) >= 6 and len(set(words)) <= 2:
+        return True
+    return False
 
 CONVERSATION_FILLERS = {
     "hmm",
@@ -541,7 +574,7 @@ def parse_directed_utterance(
     """
     cleaned = " ".join((transcript or "").strip().split())
     lowered = cleaned.lower().strip(".,!?;:\"' ")
-    if not lowered or lowered in WHISPER_HALLUCINATIONS or len(lowered) < 2:
+    if is_whisper_hallucination(cleaned):
         return DirectedParseResult(
             accepted=False,
             action="ignored",
@@ -765,7 +798,13 @@ class VoiceIdentityService:
         emb = encoder.embed_utterance(wav)
         return _l2_norm(emb)
 
-    def verify_speaker(self, audio_16k: np.ndarray, duration_sec: float) -> tuple[bool, float]:
+    def verify_speaker(
+        self,
+        audio_16k: np.ndarray,
+        duration_sec: float,
+        *,
+        camera_presence: str = "owner",
+    ) -> tuple[bool, float]:
         gallery, source = self.load_gallery()
         if gallery.shape[0] == 0 or not self.guard_enabled:
             return True, 1.0
@@ -778,12 +817,13 @@ class VoiceIdentityService:
         score = 0.7 * best + 0.3 * centroid_sim if gallery.shape[0] > 1 else best
 
         if source == "legacy_voiceprint":
-            # Legacy single-vector voiceprints have wider variance across mics until re-enrolled in Voice Lab
-            eff_thresh = max(0.46, self.threshold - 0.14)
-        elif duration_sec < 1.05:
-            eff_thresh = max(0.50, self.threshold - 0.06)
+            # Legacy single-vector voiceprints have wider variance across mics until re-enrolled in Voice Lab;
+            # when 24/7 Face Guard already confirms the owner on camera, soften the single-vector floor slightly.
+            eff_thresh = max(0.36, self.threshold - 0.24) if camera_presence == "owner" else max(0.46, self.threshold - 0.14)
+        elif duration_sec < 1.15:
+            eff_thresh = max(0.48, self.threshold - (0.10 if camera_presence == "owner" else 0.06))
         else:
-            eff_thresh = self.threshold
+            eff_thresh = max(0.48, self.threshold - 0.04) if camera_presence == "owner" else self.threshold
         return score >= eff_thresh, score
 
     def enroll_sample(self, audio_16k: np.ndarray, *, reset: bool = False) -> tuple[bool, str, dict]:
@@ -867,25 +907,35 @@ class VoiceIdentityService:
 
 
 def build_stt_bias(language_hint: str = "hinglish") -> tuple[str, str]:
-    """Build dynamic initial_prompt and hotwords from Vortex core commands and installed desktop apps."""
+    """Build concise hotword vocabulary from Vortex commands and installed desktop apps without looping initial_prompt."""
     try:
         from assistant_api.tools.desktop_app_control import get_installed_app_names
 
-        apps = get_installed_app_names(limit=28)
+        apps = get_installed_app_names(limit=22)
     except Exception:
         apps = ["Antigravity", "Antigravity IDE", "Chrome", "Visual Studio Code", "Notepad", "Settings"]
 
-    app_list_str = ", ".join(apps[:22])
-    hotwords = ", ".join(["Vortex", "Hey Vortex", *apps[:24]])
-    lowered = (language_hint or "").strip().lower()
-    if lowered in {"hi", "hi-in", "hindi"}:
-        prompt = f"Hey Vortex. {app_list_str} kholo, band karo, check battery, search the web, kya time hua hai."
-    else:
-        prompt = (
-            f"Hey Vortex. Open {app_list_str}. Close Chrome, maximize Antigravity, switch to Visual Studio Code, "
-            "lock laptop, check battery and RAM, search the web, what's on screen, kya time hua hai."
-        )
-    return prompt, hotwords
+    vocab = []
+    seen = set()
+    for term in [
+        "Vortex",
+        "Hey Vortex",
+        "Chrome",
+        "Google Chrome",
+        "Antigravity",
+        "VS Code",
+        "Notepad",
+        "Settings",
+        "YouTube",
+        "Spotify",
+        *apps[:18],
+    ]:
+        key = term.lower().strip()
+        if key and key not in seen:
+            seen.add(key)
+            vocab.append(term.strip())
+    hotwords = ", ".join(vocab[:24])
+    return "", hotwords
 
 
 def _extract_app_action_target(command: str) -> str | None:
@@ -915,11 +965,22 @@ def _is_unresolved_app_command(command: str) -> bool:
         return False
 
 
+def _dedupe_repeated_clauses(text: str) -> str:
+    parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", text or "") if p.strip()]
+    if len(parts) >= 2:
+        norm0 = re.sub(r"[^a-z0-9 ]", "", parts[0].lower()).strip()
+        if norm0 and all(re.sub(r"[^a-z0-9 ]", "", p.lower()).strip() == norm0 for p in parts[1:]):
+            return parts[0]
+    return text
+
+
 def _normalize_spoken_command(command: str) -> str:
-    """Fix common spaced-word artifacts like 'open anti gravity' -> 'open Antigravity'."""
+    """Fix common STT phonetic slips ('anti gravity' -> 'Antigravity', 'shrome'/'crome' -> 'Chrome') and echo loops."""
     if not command:
         return ""
-    out = re.sub(r"\banti[\s-]+gravity(?:\s+ide)?\b", "Antigravity", command, flags=re.IGNORECASE)
+    out = _dedupe_repeated_clauses(command)
+    out = re.sub(r"\banti[\s-]+gravity(?:\s+ide)?\b", "Antigravity", out, flags=re.IGNORECASE)
+    out = re.sub(r"\b(?:shrome|crome|grome|chrom|chrone)\b", "Chrome", out, flags=re.IGNORECASE)
     return " ".join(out.split())
 
 
@@ -1026,10 +1087,10 @@ class AlwaysOnSpeechService:
         metrics = analyze_speech_energy(audio_16k)
 
         if (
-            duration < 0.35
-            or metrics["peak"] < 0.0018
-            or metrics["active_rms"] < 0.0008
-            or metrics["active_seconds"] < 0.16
+            duration < 0.28
+            or metrics["peak"] < 0.0012
+            or metrics["active_rms"] < 0.0005
+            or metrics["active_seconds"] < 0.12
         ):
             return {
                 "accepted": False,
@@ -1062,14 +1123,17 @@ class AlwaysOnSpeechService:
         transcribe_kwargs = {
             "task": "transcribe",
             "language": primary_lang,
-            "beam_size": 4,
-            "best_of": 4,
+            "beam_size": 2,
+            "best_of": 2,
             "vad_filter": True,
-            "vad_parameters": {"min_silence_duration_ms": 350, "speech_pad_ms": 220},
+            "vad_parameters": {"min_silence_duration_ms": 240, "speech_pad_ms": 220},
             "condition_on_previous_text": False,
-            "initial_prompt": initial_prompt,
+            "repetition_penalty": 1.18,
+            "no_repeat_ngram_size": 3,
             "hotwords": hotwords,
         }
+        if initial_prompt:
+            transcribe_kwargs["initial_prompt"] = initial_prompt
 
         try:
             model = self._get_wake_model()
@@ -1080,6 +1144,8 @@ class AlwaysOnSpeechService:
                 transcript, mean_logprob = self._decode_segments(model, norm_audio, transcribe_kwargs)
             else:
                 raise
+
+        transcript = _normalize_spoken_command(transcript) if transcript else ""
 
         mode = (listen_mode or ("smart" if require_wake_word else "open")).strip().lower()
         if mode == "strict":
@@ -1102,11 +1168,11 @@ class AlwaysOnSpeechService:
             else DirectedParseResult(False, "ignored", "", "low_speech_confidence", False)
         )
 
-        # Two-stage adaptive rescue using cached small Whisper when fast pass has low confidence,
-        # Hindi mixed audio in Hinglish mode, or an unrecognized app target (e.g. "open and dig it...")
+        # Two-stage adaptive rescue using cached small Whisper when fast pass was blank/hallucinated on active speech,
+        # had very low confidence, or returned an unrecognized app target (e.g. "open and dig it...")
         needs_rescue = (
-            (not transcript and metrics["active_rms"] >= 0.004)
-            or (transcript and mean_logprob < -0.58)
+            ((not transcript or is_whisper_hallucination(transcript)) and metrics["active_rms"] >= 0.0025 and metrics["active_seconds"] >= 0.25)
+            or (transcript and mean_logprob < -0.78)
             or (parsed.accepted and parsed.action == "command" and _is_unresolved_app_command(parsed.command))
         )
         if needs_rescue:
@@ -1116,12 +1182,14 @@ class AlwaysOnSpeechService:
                 rescue_kwargs = {
                     **transcribe_kwargs,
                     "language": rescue_lang,
-                    "beam_size": 2,
-                    "best_of": 2,
+                    "beam_size": 1,
+                    "best_of": 1,
+                    "vad_filter": False,
                 }
                 try:
                     rescue_txt, rescue_lp = self._decode_segments(rescue_model, norm_audio, rescue_kwargs)
-                    if rescue_txt:
+                    rescue_txt = _normalize_spoken_command(rescue_txt) if rescue_txt else ""
+                    if rescue_txt and not is_whisper_hallucination(rescue_txt):
                         rescue_parsed = parse_directed_utterance(
                             rescue_txt,
                             in_followup_window=in_window,
@@ -1145,7 +1213,7 @@ class AlwaysOnSpeechService:
                 except Exception:
                     pass
 
-        if not transcript:
+        if not transcript or is_whisper_hallucination(transcript):
             return {
                 "accepted": False,
                 "action": "ignored",
@@ -1173,7 +1241,11 @@ class AlwaysOnSpeechService:
             }
 
         # Verify speaker voiceprint if enrolled and enabled
-        speaker_ok, speaker_score = self.voice_id.verify_speaker(norm_audio, duration)
+        speaker_ok, speaker_score = self.voice_id.verify_speaker(
+            norm_audio,
+            duration,
+            camera_presence=camera_presence,
+        )
         if not speaker_ok:
             return {
                 "accepted": False,

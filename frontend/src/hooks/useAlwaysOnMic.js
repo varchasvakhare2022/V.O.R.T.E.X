@@ -52,7 +52,7 @@ export function useAlwaysOnMic({
     let sourceNode = null;
     let processorNode = null;
     let processingInFlight = false;
-    let queuedChunks = null;
+    const queuedSegments = [];
 
     const preRollChunks = [];
     let preRollSamples = 0;
@@ -76,12 +76,15 @@ export function useAlwaysOnMic({
     const flushSegment = async (chunksToSend) => {
       if (cancelled) return;
       if (processingInFlight) {
-        queuedChunks = chunksToSend;
+        if (queuedSegments.length >= 2) {
+          queuedSegments.shift();
+        }
+        queuedSegments.push(chunksToSend);
         return;
       }
 
       const merged = concatFloat32(chunksToSend);
-      if (merged.length < 16000 * 0.35) return;
+      if (merged.length < 16000 * 0.28) return;
 
       processingInFlight = true;
       callbacksRef.current.onStatus?.({ state: "analyzing", label: "Identifying command..." });
@@ -105,27 +108,36 @@ export function useAlwaysOnMic({
           }
         } else {
           const reason = result.reason || "ignored";
+          const heardRaw = String(result.transcript || "").trim();
+          const heardShort = heardRaw.length > 34 ? `${heardRaw.slice(0, 31)}...` : heardRaw;
           if (reason === "speaker_mismatch") {
             const legacyHint = result.profile_source === "legacy_voiceprint" ? " · Re-enroll in Voice Lab" : "";
+            const heardNote = heardShort ? ` ["${heardShort}"]` : "";
             callbacksRef.current.onStatus?.({
               state: "filtered",
-              label: `Ignored non-owner voice (${Math.round((result.speaker_score || 0) * 100)}%)${legacyHint}`,
+              label: `Voice ID rejected (${Math.round((result.speaker_score || 0) * 100)}%)${heardNote}${legacyHint}`,
               followupActive: result.followup_active,
             });
           } else if (reason === "casual_mention") {
             callbacksRef.current.onStatus?.({
               state: "filtered",
-              label: "Ignored casual mention of Vortex",
+              label: heardShort ? `Casual chatter: "${heardShort}"` : "Ignored casual mention of Vortex",
               followupActive: result.followup_active,
             });
-          } else if (reason === "no_wake_word" && result.transcript) {
+          } else if (reason === "no_wake_word" && heardShort) {
             callbacksRef.current.onStatus?.({
               state: "filtered",
               label:
                 curMode === "strict"
-                  ? "Background speech ignored (no 'Vortex' wake)"
-                  : "Conversation ignored (not a command)",
+                  ? `Ignored (no wake): "${heardShort}"`
+                  : `Not a command: "${heardShort}"`,
               followupActive: result.followup_active,
+            });
+          } else if (reason === "unknown_face_present") {
+            callbacksRef.current.onStatus?.({
+              state: "filtered",
+              label: "Unrecognized face on camera — voice paused",
+              followupActive: false,
             });
           } else {
             callbacksRef.current.onStatus?.({
@@ -141,8 +153,7 @@ export function useAlwaysOnMic({
         // Ignore transient network errors while passive listening
       } finally {
         processingInFlight = false;
-        const pending = queuedChunks;
-        queuedChunks = null;
+        const pending = queuedSegments.shift() || null;
         if (pending && !cancelled) {
           flushSegment(pending);
         }
@@ -228,10 +239,10 @@ export function useAlwaysOnMic({
 
           if (synthSpeaking || inCooldown) {
             if (synthSpeaking && callbacksRef.current.onBargeIn) {
-              const bargeThresh = Math.max(0.032, noiseFloor * 11.0);
+              const bargeThresh = Math.min(0.065, Math.max(0.022, noiseFloor * 5.0));
               if (rms > bargeThresh) {
                 bargeStreak += 1;
-                if (bargeStreak >= 4) {
+                if (bargeStreak >= 3) {
                   bargeStreak = 0;
                   if (ttsCooldownUntilRef) ttsCooldownUntilRef.current = 0;
                   callbacksRef.current.onBargeIn();
@@ -256,13 +267,13 @@ export function useAlwaysOnMic({
           }
 
           bargeStreak = 0;
-          const speechThresh = Math.max(0.0012, noiseFloor * 2.5);
+          const speechThresh = Math.max(0.001, noiseFloor * 2.2);
 
           if (now - lastUiLevelAt >= 55) {
             lastUiLevelAt = now;
             const normLevel = Math.min(
               1,
-              Math.max(0, (rms - noiseFloor * 0.8) / Math.max(0.0055, noiseFloor * 7)),
+              Math.max(0, (rms - noiseFloor * 0.8) / Math.max(0.005, noiseFloor * 6.5)),
             );
             callbacksRef.current.onAudioLevel?.(normLevel);
           }
@@ -286,19 +297,19 @@ export function useAlwaysOnMic({
               }
             } else {
               voiceStreak = 0;
-              noiseFloor = Math.min(0.025, Math.max(0.00015, noiseFloor * 0.96 + rms * 0.04));
+              noiseFloor = Math.min(0.012, Math.max(0.00015, noiseFloor * 0.96 + rms * 0.04));
             }
             return;
           }
 
           speechChunks.push(copy);
           speechSamples += copy.length;
-          if (rms > speechThresh * 0.72) {
+          if (rms > speechThresh * 0.68) {
             lastVoiceAt = now;
           }
 
           const silenceElapsed = now - lastVoiceAt;
-          if (silenceElapsed >= 760 || speechSamples >= 16000 * 7.5) {
+          if (silenceElapsed >= 560 || speechSamples >= 16000 * 7.5) {
             const payload = speechChunks;
             resetSegment();
             flushSegment(payload);
@@ -328,7 +339,7 @@ export function useAlwaysOnMic({
 
     return () => {
       cancelled = true;
-      queuedChunks = null;
+      queuedSegments.length = 0;
       cleanupKeepalive?.();
       callbacksRef.current.onAudioLevel?.(0);
       try {

@@ -14,40 +14,16 @@ function randomId() {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-const DEFAULT_SESSIONS = [
-  {
-    id: "general",
-    icon: "⚡",
-    title: "General",
-    description: "All-purpose personal assistant, daily tasks, web & system control.",
-    pinned: true,
-    quickActions: ["Check battery & RAM", "Search the web for AI news"],
-  },
-  {
-    id: "desktop",
-    icon: "🖥️",
-    title: "Desktop Control",
-    description: "Launch apps, manage windows, clipboard, audio, brightness, screen.",
-    pinned: true,
-    quickActions: ["Open Chrome", "What is on my screen?"],
-  },
-  {
-    id: "coding",
-    icon: "🧠",
-    title: "Coding",
-    description: "Codebase exploration, debugging, architecture, file reading.",
-    pinned: true,
-    quickActions: ["Inspect project context", "Read README.md"],
-  },
-  {
-    id: "learning",
-    icon: "📚",
-    title: "Research & Study",
-    description: "Deep research, Wikipedia synthesis, stock & factual lookup.",
-    pinned: false,
-    quickActions: ["Deep research on WebAssembly", "Price of Tesla stock"],
-  },
-];
+const COMPANION_SESSION = {
+  id: "general",
+  icon: "✦",
+  title: "VORTEX Companion",
+  description: "One continuous personal assistant conversation with shared desktop, voice, and memory context.",
+  pinned: true,
+  quickActions: ["Check battery & RAM", "Search the web for AI news"],
+};
+
+const DEFAULT_SESSIONS = [COMPANION_SESSION];
 
 const DEFAULT_SUGGESTIONS = [
   "Explain a concept",
@@ -56,12 +32,12 @@ const DEFAULT_SUGGESTIONS = [
   "Ask anything",
 ];
 
-function buildStarterMessages(sessionTitle) {
+function buildStarterMessages(sessionTitle = "VORTEX Companion") {
   return [
     {
       id: randomId(),
       role: "assistant",
-      content: `Ready in ${sessionTitle} workspace. Ask anything, control your laptop, search the web, inspect files, or manage memory.`,
+      content: `${sessionTitle} online. Ask anything, control your laptop, search the web, inspect files, or save memory — all in this single continuous space.`,
       createdAt: new Date().toISOString(),
       status: "sent",
       toolResults: [],
@@ -197,15 +173,10 @@ let liveActivityClearTimer = null;
 export const useChatStore = create(
   persist(
     (set, get) => ({
-      sessions: DEFAULT_SESSIONS.map((session) =>
-        createSessionPayload({ ...session, updatedAt: new Date().toISOString() }),
-      ),
-      activeSessionId: DEFAULT_SESSIONS[0].id,
+      sessions: [createSessionPayload({ ...COMPANION_SESSION, updatedAt: new Date().toISOString() })],
+      activeSessionId: COMPANION_SESSION.id,
       messagesBySession: {
-        general: buildStarterMessages("General"),
-        desktop: buildStarterMessages("Desktop Control"),
-        coding: buildStarterMessages("Coding"),
-        learning: buildStarterMessages("Research & Study"),
+        [COMPANION_SESSION.id]: buildStarterMessages(COMPANION_SESSION.title),
       },
       remoteConversations: [],
       latestLiveReply: null,
@@ -231,19 +202,47 @@ export const useChatStore = create(
             : health?.provider
               ? `${health.provider} offline`
               : "API online";
+
+          const primaryConv = get().sessions.find((s) => s.id === "general") || get().sessions[0];
+          const resolvedConvId =
+            primaryConv?.conversationId ||
+            remote.find((r) => (r.mode || "general") === "general")?.id ||
+            remote[0]?.id ||
+            null;
+
+          let fetchedMessages = null;
+          const existingMsgs = get().messagesBySession.general || [];
+          const hasOnlyStarter =
+            existingMsgs.length === 0 || (existingMsgs.length === 1 && existingMsgs[0].role === "assistant");
+          if (resolvedConvId && hasOnlyStarter) {
+            try {
+              const msgs = await fetchMessages(resolvedConvId);
+              if (msgs.length > 0) {
+                fetchedMessages = msgs;
+              }
+            } catch {
+              // Keep local starter messages if remote history fetch fails
+            }
+          }
+
           set((state) => {
-            const merged = state.sessions.map((session) => {
-              const match = remote.find((r) => String(r.id) === String(session.conversationId));
-              return match
-                ? {
-                    ...session,
-                    updatedAt: match.updatedAt,
-                  }
-                : session;
+            const base = state.sessions.find((s) => s.id === "general") || state.sessions[0] || COMPANION_SESSION;
+            const match = remote.find((r) => String(r.id) === String(resolvedConvId));
+            const singleSession = createSessionPayload({
+              ...COMPANION_SESSION,
+              ...base,
+              title: COMPANION_SESSION.title,
+              pinned: true,
+              conversationId: resolvedConvId,
+              updatedAt: match?.updatedAt || base.updatedAt,
             });
 
             return {
-              sessions: mergeSessionMeta(merged, []),
+              sessions: [singleSession],
+              activeSessionId: "general",
+              messagesBySession: fetchedMessages
+                ? { general: fetchedMessages }
+                : { general: state.messagesBySession.general || buildStarterMessages(COMPANION_SESSION.title) },
               remoteConversations: remote,
               isHydrating: false,
               connectionLabel: llmLabel,
@@ -258,102 +257,23 @@ export const useChatStore = create(
         }
       },
 
-      selectSession: async (sessionId) => {
-        const session = get().sessions.find((item) => item.id === sessionId);
-        set({ activeSessionId: sessionId, error: null });
-        if (!session?.conversationId) {
-          return;
-        }
-
-        const existingMessages = get().messagesBySession[sessionId];
-        if (existingMessages?.length > 1) {
-          return;
-        }
-
-        set({ isLoadingMessages: true });
-        try {
-          const messages = await fetchMessages(session.conversationId);
-          set((state) => ({
-            messagesBySession: {
-              ...state.messagesBySession,
-              [sessionId]: messages.length ? messages : state.messagesBySession[sessionId],
-            },
-            isLoadingMessages: false,
-            connectionLabel: "API online",
-          }));
-        } catch (error) {
-          set({
-            isLoadingMessages: false,
-            error: error.message,
-            connectionLabel: "Offline mode",
-          });
-        }
+      selectSession: async () => {
+        set({ activeSessionId: "general", error: null });
       },
 
       createSession: () => {
-        const session = createSessionPayload({
-          icon: "⚡",
-          title: "New Session",
-          description: "Fresh context for a new line of thought.",
-          quickActions: DEFAULT_SUGGESTIONS.slice(0, 2),
-        });
-
-        set((state) => ({
-          sessions: [session, ...state.sessions],
-          activeSessionId: session.id,
-          messagesBySession: {
-            ...state.messagesBySession,
-            [session.id]: buildStarterMessages(session.title),
-          },
-          error: null,
-        }));
+        set({ activeSessionId: "general", error: null });
       },
 
-      deleteSession: async (sessionId) => {
-        const target = get().sessions.find((s) => s.id === sessionId);
-        if (!target || target.pinned) return;
-
-        if (target.conversationId) {
-          try {
-            await deleteRemoteConversation(target.conversationId);
-          } catch {
-            // Continue removing local session entry
-          }
-        }
-
-        set((state) => {
-          const remaining = state.sessions.filter((s) => s.id !== sessionId);
-          const nextActive =
-            state.activeSessionId === sessionId ? remaining[0]?.id || "general" : state.activeSessionId;
-          const nextMessages = { ...state.messagesBySession };
-          delete nextMessages[sessionId];
-          return {
-            sessions: remaining,
-            activeSessionId: nextActive,
-            messagesBySession: nextMessages,
-          };
-        });
+      deleteSession: async () => {
+        set({ activeSessionId: "general" });
       },
 
       clearUnpinnedSessions: () => {
-        set((state) => {
-          const pinnedIds = new Set(DEFAULT_SESSIONS.map((s) => s.id));
-          const keptSessions = DEFAULT_SESSIONS.map((def) => {
-            const existing = state.sessions.find((s) => s.id === def.id);
-            return existing
-              ? { ...createSessionPayload({ ...def, ...existing, pinned: true }) }
-              : createSessionPayload({ ...def, updatedAt: new Date().toISOString() });
-          });
-          const nextMessages = {};
-          for (const s of keptSessions) {
-            nextMessages[s.id] = state.messagesBySession[s.id] || buildStarterMessages(s.title);
-          }
-          return {
-            sessions: keptSessions,
-            activeSessionId: pinnedIds.has(state.activeSessionId) ? state.activeSessionId : "general",
-            messagesBySession: nextMessages,
-          };
-        });
+        set((state) => ({
+          sessions: state.sessions.slice(0, 1),
+          activeSessionId: "general",
+        }));
       },
 
       setGlobalSearchQuery: (query) => set({ globalSearchQuery: query }),
@@ -683,23 +603,23 @@ export const useChatStore = create(
       }),
       onRehydrateStorage: () => (state) => {
         if (!state) return;
-        const existingMap = new Map((state.sessions || []).map((s) => [s.id, s]));
-        const ensured = [];
-        for (const def of DEFAULT_SESSIONS) {
-          const prev = existingMap.get(def.id);
-          ensured.push(
-            createSessionPayload({
-              ...def,
-              ...(prev || {}),
-              pinned: true,
-            }),
-          );
-          existingMap.delete(def.id);
-        }
-        for (const extra of existingMap.values()) {
-          ensured.push(extra);
-        }
-        state.sessions = ensured;
+        const existingList = state.sessions || [];
+        const generalPrev = existingList.find((s) => s.id === "general") || existingList[0];
+        const msgsMap = state.messagesBySession || {};
+        const preservedMessages =
+          (Array.isArray(msgsMap.general) && msgsMap.general.length > 0 && msgsMap.general) ||
+          buildStarterMessages(COMPANION_SESSION.title);
+
+        state.sessions = [
+          createSessionPayload({
+            ...COMPANION_SESSION,
+            ...(generalPrev || {}),
+            id: "general",
+            title: COMPANION_SESSION.title,
+            pinned: true,
+          }),
+        ];
+        state.messagesBySession = { general: preservedMessages };
         state.activeSessionId = "general";
         state.latestLiveReply = null;
         state.streamingReply = null;

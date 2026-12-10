@@ -234,6 +234,7 @@ export default function DesktopChatPage() {
   const speechQueueRef = useRef([]);
   const isSpeakingRef = useRef(false);
   const streamSpeechStateRef = useRef({ streamKey: null, offset: 0, cancelled: false });
+  const queuedVoicePromptRef = useRef("");
   const [proactiveToast, setProactiveToast] = useState(null);
   const closeVoiceSettings = useCallback(() => setSettingsOpen(false), []);
   const closeSecuritySettings = useCallback(() => setSecurityPanelOpen(false), []);
@@ -255,10 +256,6 @@ export default function DesktopChatPage() {
     connectionLabel,
     globalSearchQuery,
     hydrateSessions,
-    selectSession,
-    createSession,
-    deleteSession,
-    clearUnpinnedSessions,
     sendCurrentMessage,
     receiveProactiveEvent,
     retryMessage,
@@ -618,7 +615,11 @@ export default function DesktopChatPage() {
   const sendPrompt = useCallback(
     async (textToSend) => {
       const trimmed = String(textToSend || "").trim();
-      if (!trimmed || isSending) return;
+      if (!trimmed) return;
+      if (isSending) {
+        queuedVoicePromptRef.current = trimmed;
+        return;
+      }
       if (voiceEnabled) vortexCues.action();
       const preAnnouncement = describePendingAction(trimmed);
       if (preAnnouncement && voiceEnabled) {
@@ -629,6 +630,14 @@ export default function DesktopChatPage() {
     },
     [isSending, voiceEnabled, speakText, sendCurrentMessage, refreshNotes],
   );
+
+  useEffect(() => {
+    if (!isSending && !isSecurityLocked && queuedVoicePromptRef.current) {
+      const next = queuedVoicePromptRef.current;
+      queuedVoicePromptRef.current = "";
+      sendPrompt(next);
+    }
+  }, [isSending, isSecurityLocked, sendPrompt]);
 
   useAlwaysOnMic({
     enabled: alwaysOnMic && !isSecurityLocked && !voiceEnrollBusy,
@@ -1005,14 +1014,6 @@ export default function DesktopChatPage() {
               VORTEX
             </span>
           </div>
-
-          <span
-            style={{ "--bc": "#1d4a48", "--fill": "#071a1c" }}
-            className="px hidden items-center gap-2 px-3 py-1 text-[11px] uppercase tracking-[0.06em] text-[#b4d8d1] sm:inline-flex"
-          >
-            <span className="px-led on" />
-            {activeSession?.title}
-          </span>
         </div>
 
         {/* Live Biometric Status LED Strip */}
@@ -1145,15 +1146,11 @@ export default function DesktopChatPage() {
       <div className="relative z-10 flex min-h-0 flex-1 overflow-hidden">
         <WorkspaceSidebar
           open={sidebarOpen}
-          sessions={sessions}
-          activeSessionId={activeSessionId}
           searchQuery={globalSearchQuery}
           notes={notes}
+          messageCount={Math.max(0, activeMessages.filter((m) => m.role === "user").length)}
+          connectionLabel={connectionLabel}
           onSearchChange={setGlobalSearchQuery}
-          onCreateSession={createSession}
-          onSelectSession={selectSession}
-          onDeleteSession={deleteSession}
-          onClearRecentSessions={clearUnpinnedSessions}
           onAddNote={async (text) => {
             await addNote(text, "note");
             await refreshNotes();
@@ -1166,6 +1163,7 @@ export default function DesktopChatPage() {
             setCommandInput(text);
             composerRef.current?.focus();
           }}
+          onRunPrompt={sendPrompt}
         />
 
         {/* Center Command Canvas */}

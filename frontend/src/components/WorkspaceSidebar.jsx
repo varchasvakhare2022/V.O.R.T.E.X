@@ -1,36 +1,29 @@
-import { useEffect, useState } from "react";
-import { Bookmark, Plus, Search, Trash2 } from "lucide-react";
-import { formatRelativeTime } from "@/lib/utils";
+import { useState } from "react";
+import { Bookmark, Cpu, Eye, FolderOpen, Radio, Search, Sparkles, Terminal, Trash2, X } from "lucide-react";
+
+const ENVIRONMENT_DIRECTIVES = [
+  { label: "Open Chrome", prompt: "Open Chrome", icon: FolderOpen },
+  { label: "Inspect Screen", prompt: "What's on my screen right now?", icon: Eye },
+  { label: "Focus Mode", prompt: "Start focus mode", icon: Radio },
+  { label: "List Open Windows", prompt: "List open windows", icon: Terminal },
+];
 
 export default function WorkspaceSidebar({
   open,
-  sessions,
-  activeSessionId,
   searchQuery,
   notes,
+  messageCount = 0,
+  connectionLabel = "API online",
   onSearchChange,
-  onCreateSession,
-  onSelectSession,
-  onDeleteSession,
-  onClearRecentSessions,
   onAddNote,
   onDeleteNote,
   onUsePrompt,
+  onRunPrompt,
 }) {
   const [noteInput, setNoteInput] = useState("");
   const [savingNote, setSavingNote] = useState(false);
-  const [armClear, setArmClear] = useState(false);
-
-  useEffect(() => {
-    if (!armClear) return undefined;
-    const t = setTimeout(() => setArmClear(false), 4000);
-    return () => clearTimeout(t);
-  }, [armClear]);
 
   if (!open) return null;
-
-  const pinnedSessions = sessions.filter((s) => s.pinned);
-  const recentSessions = sessions.filter((s) => !s.pinned);
 
   const handleSaveNote = async (event) => {
     event.preventDefault();
@@ -45,112 +38,85 @@ export default function WorkspaceSidebar({
     }
   };
 
-  const renderSessionRow = (session) => {
-    const active = session.id === activeSessionId;
-    return (
-      <div
-        key={session.id}
-        style={
-          active
-            ? { "--bc": "#78ffe2", "--fill": "#0a2a28" }
-            : { "--bc": "transparent", "--fill": "transparent" }
-        }
-        className={`px group flex items-center gap-2 px-2.5 py-2 transition ${
-          active
-            ? "text-[#78ffe2]"
-            : "text-[#b4d8d1] hover:bg-[#78ffe2]/[0.05] hover:text-[#e8fffa]"
-        }`}
-      >
-        <button
-          type="button"
-          onClick={() => onSelectSession(session.id)}
-          className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
-        >
-          <span className={`px-led ${active ? "on" : ""}`} />
-          <div className="min-w-0 flex-1">
-            <div className={`truncate text-xs ${active ? "font-bold" : "font-medium"}`}>
-              {session.title}
-            </div>
-            <div className="truncate text-[10px] text-[#8ab8b0]">
-              {session.pinned ? "Core workspace" : formatRelativeTime(session.updatedAt)}
-            </div>
-          </div>
-        </button>
-
-        {!session.pinned ? (
-          <button
-            type="button"
-            onClick={() => onDeleteSession(session.id)}
-            title="Delete thread"
-            className="p-1 text-[#8ab8b0] opacity-0 transition hover:text-[#ffb4a8] group-hover:opacity-100"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-          </button>
-        ) : null}
-      </div>
-    );
-  };
-
   return (
     <aside className="flex h-full w-[272px] shrink-0 flex-col border-r border-dashed border-[#1d4a48] bg-[#051214]/95 p-3.5">
+      {/* Unified Transcript Search */}
       <div
         style={{ "--bc": "#1d4a48", "--fill": "#030d0f" }}
-        className="px mb-3 flex items-center gap-2 px-3 py-2"
+        className="px mb-3.5 flex items-center gap-2 px-3 py-2"
       >
-        <Search className="h-3.5 w-3.5 text-[#8ab8b0]" />
+        <Search className="h-3.5 w-3.5 shrink-0 text-[#8ab8b0]" />
         <input
           value={searchQuery}
           onChange={(event) => onSearchChange(event.target.value)}
-          placeholder="Search transcript..."
+          placeholder="Search conversation..."
           className="w-full bg-transparent text-xs text-[#e8fffa] outline-none placeholder:text-[#8ab8b0]"
         />
-      </div>
-
-      <button
-        type="button"
-        onClick={onCreateSession}
-        className="px px-btn px-btn-primary mb-4 inline-flex items-center justify-center gap-2 px-4 py-2 text-xs"
-      >
-        <Plus className="h-3.5 w-3.5" />
-        New Thread
-      </button>
-
-      <div className="min-h-0 flex-1 overflow-y-auto pr-1">
-        <div className="mb-1.5 px-1 text-[10px] font-bold uppercase tracking-[0.14em] text-[#8ab8b0]">
-          Workspaces
-        </div>
-        <div className="space-y-1">{pinnedSessions.map(renderSessionRow)}</div>
-
-        {recentSessions.length > 0 ? (
-          <div className="mt-4 border-t border-dashed border-[#1d4a48] pt-3">
-            <div className="mb-1.5 flex items-center justify-between px-1 text-[10px] font-bold uppercase tracking-[0.14em] text-[#8ab8b0]">
-              <span>Recent ({recentSessions.length})</span>
-              <button
-                type="button"
-                onClick={() => {
-                  if (armClear) {
-                    setArmClear(false);
-                    onClearRecentSessions();
-                  } else {
-                    setArmClear(true);
-                  }
-                }}
-                className={
-                  armClear
-                    ? "bg-[#ffb4a8] px-1.5 py-0.5 text-[10px] font-bold text-[#032722]"
-                    : "text-[10px] text-[#8ab8b0] hover:text-[#ffb4a8]"
-                }
-              >
-                {armClear ? "Confirm" : "Clear"}
-              </button>
-            </div>
-            <div className="space-y-1">{recentSessions.map(renderSessionRow)}</div>
-          </div>
+        {searchQuery ? (
+          <button
+            type="button"
+            onClick={() => onSearchChange("")}
+            className="text-[#8ab8b0] hover:text-[#78ffe2]"
+            title="Clear search"
+          >
+            <X className="h-3 w-3" />
+          </button>
         ) : null}
       </div>
 
-      {/* Persistent Memory Bank */}
-      <div className="mt-3 border-t border-dashed border-[#1d4a48] pt-3">
+      {/* Continuous Environment Panel (single persistent bot timeline — no threads) */}
+      <div className="px px-card-hot mb-3.5 p-3">
+        <div className="flex items-center justify-between border-b border-dashed border-[#12302e] pb-2">
+          <span className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-[0.14em] text-[#78ffe2]">
+            <Sparkles className="h-3 w-3" />
+            Shared Environment
+          </span>
+          <span className="px-led on" />
+        </div>
+        <div className="mt-2.5 space-y-1.5 text-[11px] text-[#b4d8d1]">
+          <div className="flex items-center justify-between">
+            <span className="text-[#8ab8b0]">Timeline</span>
+            <span className="text-[#e8fffa]">Continuous ({messageCount})</span>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1 text-[#8ab8b0]">
+              <Cpu className="h-3 w-3 text-[#78ffe2]" />
+              Brain
+            </span>
+            <span className="truncate text-right text-[#78ffe2]">{connectionLabel}</span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-[#8ab8b0]">Storage</span>
+            <span className="text-[#e8fffa]">Local SQLite + Memory</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Direct Desktop Environment Shortcuts */}
+      <div className="mb-3.5">
+        <div className="mb-1.5 px-1 text-[10px] font-bold uppercase tracking-[0.14em] text-[#8ab8b0]">
+          Quick Directives
+        </div>
+        <div className="grid grid-cols-2 gap-1.5">
+          {ENVIRONMENT_DIRECTIVES.map((item) => {
+            const Icon = item.icon;
+            return (
+              <button
+                key={item.label}
+                type="button"
+                onClick={() => (onRunPrompt ? onRunPrompt(item.prompt) : onUsePrompt(item.prompt))}
+                className="px px-btn flex items-center gap-1.5 px-2.5 py-2 text-left text-[10.5px] text-[#b4d8d1] hover:text-[#78ffe2]"
+              >
+                <Icon className="h-3 w-3 shrink-0 text-[#78ffe2]" />
+                <span className="truncate">{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Persistent Memory Bank — takes full remaining height cleanly */}
+      <div className="flex min-h-0 flex-1 flex-col border-t border-dashed border-[#1d4a48] pt-3">
         <div className="mb-2 flex items-center justify-between px-1 text-[10px] font-bold uppercase tracking-[0.14em] text-[#b4d8d1]">
           <span className="inline-flex items-center gap-1.5">
             <Bookmark className="h-3 w-3 text-[#78ffe2]" />
@@ -180,11 +146,11 @@ export default function WorkspaceSidebar({
           </button>
         </form>
 
-        <div className="max-h-36 space-y-0 overflow-y-auto pr-1">
+        <div className="min-h-0 flex-1 space-y-0 overflow-y-auto pr-1">
           {notes.length === 0 ? (
             <p className="px-1 py-1 text-[11px] text-[#8ab8b0]">No notes stored yet.</p>
           ) : (
-            notes.slice(0, 8).map((note) => (
+            notes.slice(0, 16).map((note) => (
               <div
                 key={note.id}
                 className="group flex items-start justify-between gap-2 border-b border-dashed border-[#12302e] py-1.5 text-[11.5px] text-[#b4d8d1] last:border-b-0"

@@ -61,7 +61,7 @@ APP_CATALOG: dict[str, dict] = {
         "allow_close": False,
     },
     "chrome": {
-        "aliases": ["chrome", "google chrome"],
+        "aliases": ["chrome", "google chrome", "shrome", "crome", "grome", "chrom", "google shrome"],
         "focus_titles": ["Chrome", "Google Chrome"],
         "launch": ["cmd.exe", "/c", "start", "", "chrome"],
         "process_names": ["chrome.exe"],
@@ -621,13 +621,17 @@ class DesktopAppControlTool(BaseTool):
             return self._run_catalog_action(action, app_key, raw_query=lowered)
 
         target_name = self._extract_target_name(query, action)
-        if not target_name:
+        if not target_name or target_name.strip().lower() in {"it", "it again", "that", "that again", "this", "them"}:
             return ToolResult(
                 name=self.name,
                 success=False,
-                summary="No app or target name was specified.",
-                error="Tell me which app, folder, or window you want to open or close.",
+                summary="Please specify the app name (for example, 'open Chrome' or 'close Chrome').",
+                error="No unambiguous app, folder, or window name was specified.",
             )
+
+        resolved_catalog = resolve_known_app_name(target_name)
+        if resolved_catalog is not None and resolved_catalog in APP_CATALOG:
+            return self._run_catalog_action(action, resolved_catalog, raw_query=lowered)
 
         if action == "open":
             return self._open_dynamic_target(target_name, raw_query=lowered)

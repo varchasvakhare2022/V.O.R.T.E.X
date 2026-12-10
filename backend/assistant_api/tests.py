@@ -1158,6 +1158,95 @@ class AdvancedUpgradeTests(TestCase):
             self.assertTrue(health_res.data["llm_online"])
             self.assertEqual(health_res.data["llm_model"], "llama3.2:3b")
 
+    def test_whisper_hallucination_substrings_and_shrome_normalization(self) -> None:
+        from assistant_api.speech_guard import _normalize_spoken_command, is_whisper_hallucination, parse_directed_utterance
+        from assistant_api.tools.desktop_app_control import DesktopAppControlTool
+
+        for phrase in (
+            "Thanks for watching, see you in the next video.",
+            "Thank you for watching!",
+            "Like and subscribe to my channel",
+            "hello hello hello hello hello hello",
+        ):
+            self.assertTrue(is_whisper_hallucination(phrase), phrase)
+            parsed = parse_directed_utterance(phrase, in_followup_window=True)
+            self.assertFalse(parsed.accepted, phrase)
+            self.assertEqual(parsed.reason, "empty_or_filler")
+
+        self.assertEqual(_normalize_spoken_command("Open shrome. Open shrome."), "Open Chrome.")
+        tool = DesktopAppControlTool()
+        self.assertEqual(tool._detect_app("open shrome"), "chrome")
+        pronoun_res = tool.run("open it again")
+        self.assertFalse(pronoun_res.success)
+        self.assertIn("Please specify the app name", pronoun_res.summary)
+
+    def test_legacy_voiceprint_softened_when_camera_confirms_owner_and_empty_rescue(self) -> None:
+        import io
+        import wave
+        from assistant_api.speech_guard import AlwaysOnSpeechService, VoiceIdentityService
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ref = np.zeros(256, dtype=np.float32)
+            ref[0] = 1.0
+            np.save(tmp_path / "voiceprint.npy", ref)
+            svc = VoiceIdentityService(data_dir=tmp_path)
+            probe_vec = np.zeros(256, dtype=np.float32)
+            probe_vec[0] = 0.41
+            probe_vec[1] = float(np.sqrt(1.0 - 0.41 ** 2))
+            with patch.object(svc, "embed_audio", return_value=probe_vec):
+                ok_owner, score = svc.verify_speaker(np.ones(16000, dtype=np.float32) * 0.05, 1.0, camera_presence="owner")
+                ok_stranger, _ = svc.verify_speaker(np.ones(16000, dtype=np.float32) * 0.05, 1.0, camera_presence="none")
+                self.assertAlmostEqual(score, 0.41, places=2)
+                self.assertTrue(ok_owner)
+                self.assertFalse(ok_stranger)
+
+        # Verify empty/hallucinated tiny pass triggers small rescue without dropping command
+        t = np.linspace(0, 1.0, 16000, dtype=np.float32)
+        wave_arr = (0.04 * np.sin(2 * np.pi * 220 * t) * 32767).astype(np.int16)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(wave_arr.tobytes())
+
+        class EmptyTinySeg:
+            text = "Thanks for watching, see you in the next video."
+            no_speech_prob = 0.1
+            avg_logprob = -0.3
+
+        class ChromeRescuedSeg:
+            text = "Open shrome"
+            no_speech_prob = 0.02
+            avg_logprob = -0.25
+
+        class FakeInfo:
+            language = "en"
+            duration = 1.0
+
+        class TinyHallucModel:
+            def transcribe(self, *args, **kwargs):
+                return [EmptyTinySeg()], FakeInfo()
+
+        class SmallChromeModel:
+            def transcribe(self, *args, **kwargs):
+                return [ChromeRescuedSeg()], FakeInfo()
+
+        always_on = AlwaysOnSpeechService()
+        always_on._model = TinyHallucModel()
+        always_on._rescue_model = SmallChromeModel()
+        with patch.object(always_on.voice_id, "verify_speaker", return_value=(True, 0.75)):
+            out = always_on.process_passive_audio(
+                audio_bytes=buf.getvalue(),
+                language_hint="hinglish",
+                listen_mode="smart",
+                camera_presence="owner",
+            )
+            self.assertTrue(out["accepted"])
+            self.assertEqual(out["command"], "Open Chrome")
+
+
 
 
 

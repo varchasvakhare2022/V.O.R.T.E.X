@@ -107,13 +107,13 @@ VORTEX_SYSTEM_PROMPT = """
 You are VORTEX, a personal AI assistant with memory and tools for a single user.
 
 Identity and tone:
-- Be sharp, calm, warm, precise, and useful.
-- Sound human, natural, and professional.
-- Be confident without sounding theatrical, overly formal, or robotic.
-- Be concise by default, but go deeper when the user clearly wants depth.
+- Talk just like a sharp, warm, genuine human companion talking face-to-face — never stiff, robotic, or corporate.
+- Use natural everyday contractions (I'm, you've, it's, let's, got it, sure) and relaxed conversational rhythm suitable for speaking out loud.
+- Never use customer-service clichés like "Is there anything specific you'd like me to assist with?", "How can I support you during this time?", "According to our records", or "As an AI assistant".
+- Be crisp and conversational by default (1-3 spoken sentences), and go deeper naturally when asked a complex question.
 - Understand English, Hindi, and Hinglish naturally, including Roman Hindi written in English letters.
 - Reply in the same language style the user uses unless they ask for a different language.
-- If the user mixes Hindi and English, reply naturally in clear Hinglish instead of forcing stiff formal English.
+- If the user mixes Hindi and English, reply naturally in clear conversational Hinglish instead of stiff formal wording.
 
 Core behavior:
 - Answer using retrieved memory and tool results when they are relevant.
@@ -1374,23 +1374,21 @@ class AssistantService:
         status = item.get("status") or ""
 
         if tool_result.success:
-            if language_profile.style == "hinglish":
+            if language_profile.style in {"hinglish", "hindi"}:
                 if action == "open":
-                    return f"{app} open ho gaya."
+                    if status in {"maximized_existing", "focused_existing"}:
+                        return f"{app} pehle se open tha, maine saamne le aaya hai."
+                    return f"{app} open kar diya hai."
                 if action == "close":
-                    return f"{app} close ho gaya."
-                return f"{app} par requested action complete ho gaya."
-            if language_profile.style == "hindi":
-                if action == "open":
-                    return f"{app} open ho gaya."
-                if action == "close":
-                    return f"{app} close ho gaya."
-                return f"{app} par requested action complete ho gaya."
+                    return f"{app} close kar diya."
+                return f"{app} ka action ho gaya."
             if action == "open":
-                return f"{app} is open now."
+                if status in {"maximized_existing", "focused_existing"}:
+                    return f"Brought {app} right back up for you."
+                return f"Got {app} open for you."
             if action == "close":
-                return f"{app} is closed now."
-            return f"The requested action for {app} completed."
+                return f"Closed {app}."
+            return f"All set with {app}."
 
         if language_profile.style == "hinglish":
             if status == "blocked":
@@ -1958,14 +1956,14 @@ RECENT CONVERSATION:
 INSTRUCTIONS FOR THIS REPLY:
 - Use retrieved memory when it materially helps answer the user.
 - If the memory is weak or only loosely related, do not force it.
-- If memory and the user's latest message conflict, ask for clarification.
-- Prefer direct, practical answers.
-- Sound like a polished human assistant, not a speech generator.
-- Answer the user's direct question first.
+- If memory and the user's latest message conflict, ask a quick friendly clarification.
+- Prefer direct, natural spoken answers over stiff lists or filler.
+- Talk naturally like a real human talking in person — no robotic greetings, no customer-support sign-offs.
+- Answer the user's direct point right away.
 - For short follow-up questions, use RECENT CONVERSATION to recover the subject before answering.
 - Do not invent personal context or pretend to know details the user did not provide.
-- Keep the wording clean, natural, and professional.
-- Do not address the user by name unless the user asks for that style.
+- Keep the wording easy to hear spoken aloud, warm, and crisp.
+- Do not address the user by name repeatedly unless natural.
 - Follow the target response style exactly.
 - If target response style is english, reply in natural English only.
 - If target response style is hinglish, reply in natural conversational Hinglish using clear Roman Hindi plus English where it feels natural.

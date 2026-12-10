@@ -164,9 +164,14 @@ HUMAN_ADDRESSED_RE = re.compile(
     re.IGNORECASE,
 )
 
+THIRD_PARTY_HUMAN_RE = re.compile(
+    r"\b(?:bro|man|dude|mate|bhai|yaar|dost|mom|mummy|maa|dad|papa|baba|sis|sister|brother|friend|friends|guys)\b",
+    re.IGNORECASE,
+)
+
 SOCIAL_CONVO_RE = re.compile(
-    r"\b(?:how are you|how r u|what are you doing|where are you|are you coming|are you free|are you there|"
-    r"can you hear me|call you later|call me back|on the phone|did you eat|did you watch|talk to you|"
+    r"\b(?:what are you doing(?:\s+tonight|\s+later)?|are you coming|are you free|"
+    r"call you later|call me back|on the phone|did you eat|did you watch|talk to you|"
     r"miss you|love you|happy birthday|see you soon|see you later|wait a minute|wait a second|one second|"
     r"give me a minute|kaisa hai|kya kar raha|kya kar rahe|baad mein baat|ghar kab|khana khaya)\b",
     re.IGNORECASE,
@@ -183,9 +188,10 @@ PHYSICAL_WORLD_NOUN_RE = re.compile(
 )
 
 POLITE_CMD_PREFIX_RE = re.compile(
-    r"^(?:please|pls|kindly|hey|can you please|can you|could you please|could you|would you please|would you|will you|"
+    r"^(?:ok|okay|alright|all right|sure|yeah|yes|well|so|please|pls|kindly|hey|hi|yo|"
+    r"can you please|can you|could you please|could you|would you please|would you|will you|"
     r"i want you to|i need you to|i would like you to|i'd like you to|i want to|i need to|i'd like to|"
-    r"help me(?:\s+to)?|go ahead and|just|now)\s+",
+    r"help me(?:\s+to)?|go ahead and|just|now)(?:[,.:;!?-]*\s+|\s+)",
     re.IGNORECASE,
 )
 
@@ -235,9 +241,12 @@ DIRECT_ACTION_VERB_RE = re.compile(
 
 DIRECT_INFO_QUERY_RE = re.compile(
     r"^(?:what(?:'s| is)\s+(?:the\s+)?(?:time|date|day|weather|battery|ram|memory|cpu|disk|storage|network|ip|wifi|volume|brightness|on\s+(?:my\s+)?screen)\b|"
+    r"(?:how\s+are\s+you|how(?:'s|\s+is)\s+it\s+going|what(?:'s|\s+is)\s+up|are\s+you\s+(?:there|awake|listening|alive|ready))\b|"
+    r"(?:tell\s+me\s+(?:a\s+joke|about\s+yourself|something|\S+)|can\s+we\s+talk|let(?:'s|\s+us)\s+talk|talk\s+to\s+me)\b|"
     r"(?:who|what)\s+are\s+you\b|"
     r"(?:do\s+you\s+have|are\s+you\s+using|does\s+(?:this|vortex)\s+have)\s+(?:an?\s+)?(?:llm|ai|brain|model|ollama|gpt)\b|"
-    r"(?:what(?:'s| is)\s+(?:your|the)\s+(?:llm|model|ai)|tell\s+me\s+(?:a\s+joke|about\s+yourself))\b|"
+    r"(?:what(?:'s|\s+is)\s+(?:your|the)\s+(?:llm|model|ai))\b|"
+    r"(?:why\s+(?:is|are|did|do|does|would|can't|aren't|isn't)\s+|how\s+(?:do|does|did|can|could|should|to)\s+|what\s+(?:do\s+you\s+think|should\s+i|does\s+.+\s+mean|causes)\b)|"
     r"what\s+time\s+is\s+it\b|"
     r"(?:battery|ram|memory|cpu|disk|system)\s+(?:status|health|telemetry|usage|level|percentage)\b|"
     r"(?:awaaz|volume)\s+(?:badhao|kam\s+karo|mute|band)\b|"
@@ -250,9 +259,9 @@ DIRECT_INFO_QUERY_RE = re.compile(
 
 def classify_direct_command(transcript: str) -> Optional[str]:
     """
-    Identify clean imperative laptop/assistant commands from continuous mic speech
-    while rejecting casual room conversation, phone calls, and human banter.
-    Returns cleaned command string if confident, else None.
+    Identify clean imperative laptop commands and direct human-to-bot questions/dialogue
+    while rejecting casual room conversation, phone calls, and third-party banter.
+    Returns cleaned command/utterance string if confident, else None.
     """
     cleaned = " ".join((transcript or "").strip().split())
     stripped = cleaned.strip(".,!?;:\"' ")
@@ -262,9 +271,9 @@ def classify_direct_command(transcript: str) -> Optional[str]:
     low = stripped.lower()
     if low in CONVERSATION_FILLERS or len(low) < 3:
         return None
-    if len(stripped.split()) > 16:
+    if len(stripped.split()) > 28:
         return None
-    if HUMAN_ADDRESSED_RE.match(low) or SOCIAL_CONVO_RE.search(low):
+    if HUMAN_ADDRESSED_RE.match(low) or THIRD_PARTY_HUMAN_RE.search(low) or SOCIAL_CONVO_RE.search(low):
         return None
     if PHYSICAL_WORLD_NOUN_RE.search(low) and "windows" not in low:
         return None
@@ -274,7 +283,10 @@ def classify_direct_command(transcript: str) -> Optional[str]:
         m = POLITE_CMD_PREFIX_RE.match(candidate)
         if not m:
             break
-        candidate = candidate[m.end() :].strip(" ,.:;!?-")
+        rest = candidate[m.end() :].strip(" ,.:;!?-")
+        if not rest:
+            break
+        candidate = rest
 
     # Normalize Whisper pause punctuation right after an action verb (e.g. "open, Brave Browser" -> "open Brave Browser")
     candidate = re.sub(
@@ -288,6 +300,8 @@ def classify_direct_command(transcript: str) -> Optional[str]:
         return None
     cand_low = candidate.lower()
     if cand_low in CONVERSATION_FILLERS:
+        return None
+    if THIRD_PARTY_HUMAN_RE.search(cand_low) or SOCIAL_CONVO_RE.search(cand_low):
         return None
     if FIRST_OR_THIRD_PERSON_NARRATIVE_RE.match(cand_low):
         return None
@@ -1064,7 +1078,7 @@ class AlwaysOnSpeechService:
         return time.time() < self._followup_until
 
     def extend_followup(self, seconds: float | None = None) -> float:
-        dur = float(seconds or getattr(settings, "VORTEX_WAKE_FOLLOWUP_SECONDS", 18.0))
+        dur = float(seconds or getattr(settings, "VORTEX_WAKE_FOLLOWUP_SECONDS", 22.0))
         self._followup_until = time.time() + dur
         return dur
 

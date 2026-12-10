@@ -511,11 +511,13 @@ def resolve_known_app_name(target: str) -> str | None:
     if not norm:
         return None
 
-    # 1. Exact/normalized catalog match
+    # 1. Exact/normalized catalog match (plus generic 'browser' -> chrome)
     for app_key, cfg in APP_CATALOG.items():
         for alias in cfg.get("aliases", []):
             if alias.lower() == low or _normalize_app_token(alias) == norm:
                 return app_key
+    if low in {"browser", "web browser", "internet browser"}:
+        return "chrome"
 
     # 2. Running windows
     if find_matching_window(target_name=cleaned):
@@ -973,10 +975,13 @@ class DesktopAppControlTool(BaseTool):
         if earliest_match:
             candidate = earliest_match.group("target").strip(" ,.!?\"'")
             candidate = re.sub(r",?\s*(?:which|that)\s+is\s+(?:already\s+)?(?:open|running|minimized)\b.*$", "", candidate, flags=re.IGNORECASE)
-            candidate = re.sub(r"\b(?:please|now|for me|app|application|browser|window)\b", "", candidate, flags=re.IGNORECASE)
-            candidate = re.sub(r"\s+", " ", candidate).strip(" ,.!?\"'")
-            if candidate:
-                return candidate
+            candidate = re.sub(r"\s+(?:\d+\s+times|once|twice)\b.*$", "", candidate, flags=re.IGNORECASE)
+            stripped_browser = re.sub(r"\b(?:please|now|for me|app|application|browser|window)\b", "", candidate, flags=re.IGNORECASE)
+            stripped_browser = re.sub(r"\s+", " ", stripped_browser).strip(" ,.!?\"'")
+            if stripped_browser:
+                return stripped_browser
+            if re.search(r"\b(?:web\s+)?browser\b", candidate, flags=re.IGNORECASE):
+                return "chrome"
         return ""
 
     def _detect_action(self, lowered: str) -> str | None:
@@ -993,7 +998,8 @@ class DesktopAppControlTool(BaseTool):
 
     def _detect_app(self, lowered: str) -> str | None:
         # Match longest alias first so "youtube music" matches before "youtube"
-        cleaned = re.sub(r",?\s*(?:which|that)\s+is\s+(?:already\s+)?(?:open|running|minimized)\b", "", lowered)
+        cleaned = re.sub(r",?\s*(?:which|that)\s+is\s+(?:already\s+)?(?:open|running|minimized)\b", "", (lowered or "").lower())
+        cleaned = re.sub(r"\s+(?:\d+\s+times|once|twice)\b.*$", "", cleaned, flags=re.IGNORECASE)
         norm_q = _normalize_app_token(cleaned)
         candidates: list[tuple[int, str, str]] = []
         for app_key, config in APP_CATALOG.items():
@@ -1005,4 +1011,6 @@ class DesktopAppControlTool(BaseTool):
             na = _normalize_app_token(alias)
             if len(na) >= 6 and na in norm_q:
                 return app_key
+        if re.search(r"\b(?:web\s+)?browser\b", cleaned):
+            return "chrome"
         return None

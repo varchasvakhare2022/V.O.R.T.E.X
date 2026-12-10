@@ -130,61 +130,11 @@ function describePendingAction(rawText) {
   if (/\b(lock laptop|lock screen|lock pc|lock computer|lock vortex)\b/.test(lowered)) {
     return "Locking the laptop now.";
   }
-  const openMatch = lowered.match(/\b(?:open|launch|start)\s+([a-z0-9 ]{2,28})/);
-  if (openMatch && !lowered.includes("how to")) {
-    return `Opening ${openMatch[1].trim()}.`;
-  }
-  const closeMatch = lowered.match(/\b(?:close|quit|kill|exit)\s+([a-z0-9 ]{2,28})/);
-  if (closeMatch) {
-    return `Closing ${closeMatch[1].trim()}.`;
-  }
-  if (/\b(?:double[\s-]?click|right[\s-]?click|left[\s-]?click|click)\b/.test(lowered)) {
-    return "Clicking on screen.";
-  }
-  if (/\bscroll\s+(?:down|up|left|right)\b/.test(lowered)) {
-    return "Scrolling.";
-  }
-  if (/\b(?:type|write)\s+/.test(lowered)) {
-    return "Typing that now.";
-  }
-  if (/\b(?:press|hit|tap)\s+[a-z0-9+\- ]+/.test(lowered) || /\b(?:new tab|close tab|switch window|alt tab|undo|redo|save file|select all)\b/.test(lowered)) {
-    return "Executing shortcut.";
-  }
-  if (/\b(?:minimize|maximize|snap left|snap right|show desktop)\b/.test(lowered)) {
-    return "Updating window layout.";
-  }
-  if (lowered.includes("mute") || lowered.includes("unmute")) {
-    return "Toggling system audio mute.";
-  }
-  if (lowered.includes("volume") && (lowered.includes("up") || lowered.includes("increase") || lowered.includes("louder"))) {
-    return "Increasing system volume.";
-  }
-  if (lowered.includes("volume") && (lowered.includes("down") || lowered.includes("decrease") || lowered.includes("lower"))) {
-    return "Decreasing system volume.";
-  }
-  if (lowered.includes("brightness")) {
-    return "Adjusting screen brightness.";
-  }
-  if (lowered.includes("play music") || lowered.includes("pause music") || lowered.includes("play media") || lowered.includes("pause media")) {
-    return "Toggling media playback.";
-  }
-  if (lowered.includes("next track") || lowered.includes("next song")) {
-    return "Skipping to the next track.";
-  }
-  if (lowered.includes("battery") || lowered.includes("ram") || lowered.includes("system health") || lowered.includes("disk")) {
-    return "Checking live system telemetry.";
-  }
-  if (lowered.includes("screen") || lowered.includes("screenshot") || lowered.includes("active window")) {
-    return "Observing your current screen.";
-  }
   if (lowered.includes("deep research") || lowered.includes("search ")) {
-    return "Searching for live information.";
-  }
-  if (lowered.startsWith("remember ") || lowered.startsWith("note that")) {
-    return "Saving that to your memory.";
+    return "Searching that for you now.";
   }
   if (lowered.includes("inspect project") || lowered.startsWith("read ")) {
-    return "Reading workspace files.";
+    return "Checking those files now.";
   }
   return "";
 }
@@ -521,6 +471,9 @@ export default function DesktopChatPage() {
       const utterance = new SpeechSynthesisUtterance(text);
       const preferredVoice =
         voices.find((voice) => voice.voiceURI === selectedVoiceURI) ||
+        voices.find((voice) => /natural|neural|online/i.test(voice.name) && /en-in|india/i.test(`${voice.lang} ${voice.name}`)) ||
+        voices.find((voice) => /natural|neural|online/i.test(voice.name) && /en/i.test(voice.lang)) ||
+        voices.find((voice) => /mark|aria|jenny|neerja|prabhat/i.test(voice.name) && /en/i.test(voice.lang)) ||
         voices.find((voice) => /en-in|india/i.test(`${voice.lang} ${voice.name}`)) ||
         voices.find((voice) => /en/i.test(voice.lang)) ||
         null;

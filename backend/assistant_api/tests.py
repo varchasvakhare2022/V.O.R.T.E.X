@@ -142,7 +142,7 @@ class SecurityGuardianAndAPITests(TestCase):
             health = self.client.get("/api/health/")
             self.assertEqual(health.status_code, 200)
             self.assertEqual(health.json()["status"], "ok")
-            self.assertEqual(health.json()["api_version"], 5)
+            self.assertEqual(health.json()["api_version"], 6)
 
             status_res = self.client.get("/api/security/status/")
             self.assertEqual(status_res.status_code, 200)
@@ -1183,9 +1183,21 @@ class AdvancedUpgradeTests(TestCase):
         self.assertEqual(_normalize_spoken_command(polite_brave.command), "open Brave Browser")
         self.assertFalse(parse_directed_utterance("I told you to close it, you open it again.", in_followup_window=False).accepted)
 
+        ok_browser = parse_directed_utterance("Ok, open the browser 3 times", in_followup_window=False)
+        self.assertTrue(ok_browser.accepted)
+        self.assertEqual(ok_browser.command, "open the browser 3 times")
+
+        human_q = parse_directed_utterance("Ok, how are you?", in_followup_window=False)
+        self.assertTrue(human_q.accepted)
+        human_q2 = parse_directed_utterance("Tell me how quantum computers work", in_followup_window=False)
+        self.assertTrue(human_q2.accepted)
+
         tool = DesktopAppControlTool()
         self.assertEqual(tool._detect_app("open shrome"), "chrome")
         self.assertEqual(tool._detect_app("open Brave Bowser"), "brave")
+        self.assertEqual(tool._detect_app("open the browser 3 times"), "chrome")
+        self.assertEqual(tool._detect_app("open Edge browser"), "edge")
+        self.assertEqual(tool._extract_target_name("open the browser 3 times", "open"), "chrome")
         pronoun_res = tool.run("open it again")
         self.assertFalse(pronoun_res.success)
         self.assertIn("Please specify the app name", pronoun_res.summary)

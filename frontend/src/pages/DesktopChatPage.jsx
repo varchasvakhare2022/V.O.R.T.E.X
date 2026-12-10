@@ -402,31 +402,7 @@ export default function DesktopChatPage() {
     };
 
     pollSecurity();
-    useEffect(() => {
-    window.vortexDesktop?.syncOrbState?.({
-      locked: isSecurityLocked,
-      coreState,
-      audioLevel,
-      isSpeaking,
-      alwaysOnMic,
-      sentinelLabel: sentinelStatus.label,
-      presenceStatus: security?.presence_status || "unknown",
-      score: security?.score || 0,
-      toast: proactiveToast,
-    });
-  }, [
-    isSecurityLocked,
-    coreState,
-    audioLevel,
-    isSpeaking,
-    alwaysOnMic,
-    sentinelStatus.label,
-    security?.presence_status,
-    security?.score,
-    proactiveToast,
-  ]);
-
-  return () => {
+    return () => {
       active = false;
       if (timerId) clearTimeout(timerId);
       unsubscribe?.();
@@ -438,31 +414,7 @@ export default function DesktopChatPage() {
     refreshNotes();
     refreshTelemetry();
     const timer = setInterval(refreshTelemetry, 10000);
-    useEffect(() => {
-    window.vortexDesktop?.syncOrbState?.({
-      locked: isSecurityLocked,
-      coreState,
-      audioLevel,
-      isSpeaking,
-      alwaysOnMic,
-      sentinelLabel: sentinelStatus.label,
-      presenceStatus: security?.presence_status || "unknown",
-      score: security?.score || 0,
-      toast: proactiveToast,
-    });
-  }, [
-    isSecurityLocked,
-    coreState,
-    audioLevel,
-    isSpeaking,
-    alwaysOnMic,
-    sentinelStatus.label,
-    security?.presence_status,
-    security?.score,
-    proactiveToast,
-  ]);
-
-  return () => clearInterval(timer);
+    return () => clearInterval(timer);
   }, [isSecurityLocked, refreshNotes, refreshTelemetry]);
 
   const refreshAudioDevices = async () => {
@@ -503,61 +455,13 @@ export default function DesktopChatPage() {
     updateVoices();
     window.speechSynthesis.addEventListener?.("voiceschanged", updateVoices);
     refreshAudioDevices();
-    useEffect(() => {
-    window.vortexDesktop?.syncOrbState?.({
-      locked: isSecurityLocked,
-      coreState,
-      audioLevel,
-      isSpeaking,
-      alwaysOnMic,
-      sentinelLabel: sentinelStatus.label,
-      presenceStatus: security?.presence_status || "unknown",
-      score: security?.score || 0,
-      toast: proactiveToast,
-    });
-  }, [
-    isSecurityLocked,
-    coreState,
-    audioLevel,
-    isSpeaking,
-    alwaysOnMic,
-    sentinelStatus.label,
-    security?.presence_status,
-    security?.score,
-    proactiveToast,
-  ]);
-
-  return () => {
+    return () => {
       window.speechSynthesis?.removeEventListener?.("voiceschanged", updateVoices);
     };
   }, []);
 
   useEffect(() => {
-    useEffect(() => {
-    window.vortexDesktop?.syncOrbState?.({
-      locked: isSecurityLocked,
-      coreState,
-      audioLevel,
-      isSpeaking,
-      alwaysOnMic,
-      sentinelLabel: sentinelStatus.label,
-      presenceStatus: security?.presence_status || "unknown",
-      score: security?.score || 0,
-      toast: proactiveToast,
-    });
-  }, [
-    isSecurityLocked,
-    coreState,
-    audioLevel,
-    isSpeaking,
-    alwaysOnMic,
-    sentinelStatus.label,
-    security?.presence_status,
-    security?.score,
-    proactiveToast,
-  ]);
-
-  return () => {
+    return () => {
       if (ttsSafetyTimerRef.current) clearTimeout(ttsSafetyTimerRef.current);
       if (speechStartTimerRef.current) clearTimeout(speechStartTimerRef.current);
       if (typeof window !== "undefined") {
@@ -1314,31 +1218,7 @@ export default function DesktopChatPage() {
                   <div className="mt-6 grid gap-3 sm:grid-cols-2">
                     {CAPABILITY_CARDS.map((card) => {
                       const Icon = card.icon;
-                      useEffect(() => {
-    window.vortexDesktop?.syncOrbState?.({
-      locked: isSecurityLocked,
-      coreState,
-      audioLevel,
-      isSpeaking,
-      alwaysOnMic,
-      sentinelLabel: sentinelStatus.label,
-      presenceStatus: security?.presence_status || "unknown",
-      score: security?.score || 0,
-      toast: proactiveToast,
-    });
-  }, [
-    isSecurityLocked,
-    coreState,
-    audioLevel,
-    isSpeaking,
-    alwaysOnMic,
-    sentinelStatus.label,
-    security?.presence_status,
-    security?.score,
-    proactiveToast,
-  ]);
-
-  return (
+                      return (
                         <button
                           key={card.title}
                           type="button"

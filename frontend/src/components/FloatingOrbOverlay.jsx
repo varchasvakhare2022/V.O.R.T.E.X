@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUp, Maximize2, MessageSquarePlus, Mic, MicOff, VolumeX, X } from "lucide-react";
+import { AnimatePresence, motion } from "framer-motion";
+import { ArrowUp, Eye, Maximize2, MessageSquarePlus, Mic, MicOff, VolumeX, X } from "lucide-react";
 import CommandActivityBox from "@/components/CommandActivityBox";
 import LiveWaveformBars from "@/components/LiveWaveformBars";
 import VortexCoreCanvas from "@/components/VortexCoreCanvas";
 
 const ORB_RADIUS = 38;
 const MARGIN = 24;
+const EASE_OUT = [0.22, 1, 0.36, 1];
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -48,17 +50,26 @@ export default function FloatingOrbOverlay() {
     latestReplyId: null,
   });
 
-  const [pos, setPos] = useState(loadSavedOrbPos);
+  const initialPos = useMemo(() => loadSavedOrbPos(), []);
+  const [pos, setPos] = useState(initialPos);
+  const [dragging, setDragging] = useState(false);
   const [hovered, setHovered] = useState(false);
   const [askOpen, setAskOpen] = useState(false);
   const [askText, setAskText] = useState("");
   const [replyOpen, setReplyOpen] = useState(false);
   const [replyHovered, setReplyHovered] = useState(false);
 
+  const anchorRef = useRef(null);
+  const orbShellRef = useRef(null);
+  const replyScrollRef = useRef(null);
   const askInputRef = useRef(null);
   const dragRef = useRef(null);
   const lastReplyIdRef = useRef(null);
   const lastInteractiveRef = useRef(null);
+  const lastPointerRef = useRef({ x: -1, y: -1 });
+  const targetPosRef = useRef({ ...initialPos });
+  const renderPosRef = useRef({ ...initialPos });
+  const tiltRef = useRef(0);
   const askOpenRef = useRef(false);
   askOpenRef.current = askOpen;
 
@@ -69,6 +80,56 @@ export default function FloatingOrbOverlay() {
     window.vortexDesktop?.setOrbIgnoreMouse?.(ignore);
   }, []);
 
+  const refreshHitAtLastPointer = useCallback(() => {
+    if (dragRef.current?.moved || askOpenRef.current) {
+      setPassThrough(true);
+      return;
+    }
+    const { x, y } = lastPointerRef.current;
+    if (x < 0 || y < 0) return;
+    const hitEl = document.elementFromPoint(x, y)?.closest?.('[data-vortex-hit="true"]');
+    setPassThrough(Boolean(hitEl));
+  }, [setPassThrough]);
+
+  // 60fps damped spring position + velocity micro-tilt (zero React re-renders during drag!)
+  useEffect(() => {
+    let rafId = 0;
+    let last = performance.now();
+
+    const step = (now) => {
+      const dt = Math.min(0.05, Math.max(0.001, (now - last) / 1000));
+      last = now;
+      const damp = 1 - Math.exp(-22 * dt);
+
+      const tx = targetPosRef.current.x;
+      const ty = targetPosRef.current.y;
+      const prevX = renderPosRef.current.x;
+      const prevY = renderPosRef.current.y;
+
+      renderPosRef.current.x += (tx - prevX) * damp;
+      renderPosRef.current.y += (ty - prevY) * damp;
+
+      const vx = (renderPosRef.current.x - prevX) / dt;
+      const targetTilt = clamp(vx * 0.015, -11, 11);
+      tiltRef.current += (targetTilt - tiltRef.current) * (1 - Math.exp(-16 * dt));
+
+      if (anchorRef.current) {
+        const rx = Math.round(renderPosRef.current.x - ORB_RADIUS);
+        const ry = Math.round(renderPosRef.current.y - ORB_RADIUS);
+        anchorRef.current.style.transform = `translate3d(${rx}px, ${ry}px, 0)`;
+      }
+      if (orbShellRef.current) {
+        const sc = dragRef.current?.moved ? 1.07 : 1;
+        orbShellRef.current.style.transform = `rotate(${tiltRef.current.toFixed(2)}deg) scale(${sc})`;
+      }
+
+      rafId = requestAnimationFrame(step);
+    };
+
+    rafId = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(rafId);
+  }, []);
+
   useEffect(() => {
     const prevHtmlBg = document.documentElement.style.background;
     const prevBodyBg = document.body.style.background;
@@ -77,13 +138,16 @@ export default function FloatingOrbOverlay() {
     setPassThrough(false);
 
     const onResize = () => {
-      setPos((p) => ({
-        x: clamp(p.x, MARGIN + ORB_RADIUS, Math.max(MARGIN + ORB_RADIUS, window.innerWidth - ORB_RADIUS - MARGIN)),
-        y: clamp(p.y, MARGIN + ORB_RADIUS, Math.max(MARGIN + ORB_RADIUS, window.innerHeight - ORB_RADIUS - MARGIN)),
-      }));
+      const clamped = {
+        x: clamp(targetPosRef.current.x, MARGIN + ORB_RADIUS, Math.max(MARGIN + ORB_RADIUS, window.innerWidth - ORB_RADIUS - MARGIN)),
+        y: clamp(targetPosRef.current.y, MARGIN + ORB_RADIUS, Math.max(MARGIN + ORB_RADIUS, window.innerHeight - ORB_RADIUS - MARGIN)),
+      };
+      targetPosRef.current = clamped;
+      setPos(clamped);
     };
 
     const onPointerMove = (e) => {
+      lastPointerRef.current = { x: e.clientX, y: e.clientY };
       if (dragRef.current?.moved || askOpenRef.current) {
         setPassThrough(true);
         return;
@@ -140,6 +204,13 @@ export default function FloatingOrbOverlay() {
     }
   }, [orbState.streamingText, orbState.latestReplyId, orbState.latestReplyText]);
 
+  // Keep streaming reply smoothly scrolled to newest line
+  useEffect(() => {
+    if (replyOpen && replyScrollRef.current && (orbState.streamingText || orbState.latestReplyText)) {
+      replyScrollRef.current.scrollTop = replyScrollRef.current.scrollHeight;
+    }
+  }, [replyOpen, orbState.streamingText, orbState.latestReplyText]);
+
   // Auto-dismiss reply card after dwell when idle & not hovered
   useEffect(() => {
     if (!replyOpen || orbState.streamingText || orbState.isSpeaking || replyHovered) return undefined;
@@ -147,7 +218,7 @@ export default function FloatingOrbOverlay() {
     return () => clearTimeout(timer);
   }, [replyOpen, orbState.streamingText, orbState.isSpeaking, replyHovered]);
 
-  // Dragging logic for the floating JARVIS sphere
+  // Smooth spring drag handling
   useEffect(() => {
     const onMove = (e) => {
       const d = dragRef.current;
@@ -156,6 +227,7 @@ export default function FloatingOrbOverlay() {
       const dy = e.clientY - d.startY;
       if (!d.moved && Math.hypot(dx, dy) > 5) {
         d.moved = true;
+        setDragging(true);
       }
       if (d.moved) {
         setPassThrough(true);
@@ -171,7 +243,7 @@ export default function FloatingOrbOverlay() {
         );
         const nextPos = { x: nx, y: ny };
         d.lastPos = nextPos;
-        setPos(nextPos);
+        targetPosRef.current = nextPos;
       }
     };
 
@@ -179,7 +251,9 @@ export default function FloatingOrbOverlay() {
       const d = dragRef.current;
       if (!d) return;
       dragRef.current = null;
+      setDragging(false);
       if (d.moved) {
+        setPos(d.lastPos);
         try {
           window.localStorage.setItem("vortex-orb-pos", JSON.stringify(d.lastPos));
         } catch {
@@ -189,6 +263,7 @@ export default function FloatingOrbOverlay() {
         setAskOpen((prev) => {
           const next = !prev;
           if (next) {
+            setPassThrough(true);
             window.vortexDesktop?.focusOrbWindow?.();
             setTimeout(() => askInputRef.current?.focus(), 40);
           }
@@ -226,7 +301,7 @@ export default function FloatingOrbOverlay() {
   }, [pos.y]);
 
   const nearRightEdge = typeof window !== "undefined" && pos.x > window.innerWidth - 170;
-  const nearBottomEdge = typeof window !== "undefined" && pos.y > window.innerHeight - 148;
+  const nearBottomEdge = typeof window !== "undefined" && pos.y > window.innerHeight - 156;
 
   const coreState = orbState.coreState || "standby";
   const coreForm = orbState.coreForm || "sphere";
@@ -250,17 +325,29 @@ export default function FloatingOrbOverlay() {
           ? "Thinking..."
           : orbState.sentinelLabel || "Always listening");
 
+  useEffect(() => {
+    refreshHitAtLastPointer();
+  }, [hovered, askOpen, showReplyCard, showActivityBox, showThoughtCapsule, showTag, refreshHitAtLastPointer]);
+
   return (
     <div className="pointer-events-none fixed inset-0 overflow-hidden bg-transparent select-none">
-      {/* Floating JARVIS Anchor Container */}
+      {/* Floating JARVIS Anchor Container animated via 60fps damped spring translate3d */}
       <div
+        ref={anchorRef}
         style={{
-          left: Math.round(pos.x - ORB_RADIUS),
-          top: Math.round(pos.y - ORB_RADIUS),
+          left: 0,
+          top: 0,
+          transform: `translate3d(${Math.round(initialPos.x - ORB_RADIUS)}px, ${Math.round(initialPos.y - ORB_RADIUS)}px, 0)`,
+          willChange: "transform",
         }}
         className="fixed z-30"
-        onMouseEnter={() => setHovered(true)}
-        onMouseLeave={() => setHovered(false)}
+        onMouseEnter={() => {
+          setHovered(true);
+          setPassThrough(true);
+        }}
+        onMouseLeave={() => {
+          setHovered(false);
+        }}
       >
         {/* Dynamic Spawned Cards / Boxes beside the floating orb (placed cleanly toward roomier half) */}
         <div
@@ -271,162 +358,202 @@ export default function FloatingOrbOverlay() {
           }
           className="pointer-events-none absolute z-20 flex flex-col gap-2"
         >
-          {/* 1. Stepped Thought / Listening Capsule with pixel thought trail */}
-          {showThoughtCapsule ? (
-            <div data-vortex-hit="true" className="pointer-events-auto relative flex items-center gap-2">
-              <div
-                style={{ "--bc": "#78ffe2", "--fill": "rgba(5, 18, 20, 0.96)" }}
-                className="px vortex-box-grow px-3.5 py-2 shadow-[0_12px_30px_rgba(0,0,0,0.55)]"
+          {/* 1. Stepped Thought / Listening Capsule with staggered pixel thought trail */}
+          <AnimatePresence>
+            {showThoughtCapsule ? (
+              <motion.div
+                key="thought-capsule"
+                data-vortex-hit="true"
+                initial={{ opacity: 0, scale: 0.88, x: openLeft ? 10 : -10 }}
+                animate={{ opacity: 1, scale: 1, x: 0 }}
+                exit={{ opacity: 0, scale: 0.9, x: openLeft ? 8 : -8 }}
+                transition={{ duration: 0.22, ease: EASE_OUT }}
+                className="pointer-events-auto relative flex items-center gap-2"
               >
-                <div className="flex items-center gap-2.5 whitespace-nowrap text-xs text-[#e8fffa]">
-                  {coreState === "thinking" ? (
-                    <>
-                      <span className="inline-flex items-center gap-1.5">
-                        {[0, 1, 2].map((i) => (
-                          <span
-                            key={i}
-                            style={{ animationDelay: `${i * 0.16}s` }}
-                            className="vortex-thought-dot inline-block h-[5px] w-[5px] bg-[#78ffe2]"
-                          />
-                        ))}
-                      </span>
-                      <span className="text-[11px] uppercase tracking-[0.08em] text-[#78ffe2]">
-                        Thinking...
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <span className="px-led on" />
-                      <LiveWaveformBars
-                        level={orbState.audioLevel || 0}
-                        active
-                        bars={8}
-                      />
-                      <span className="text-[11px] text-[#78ffe2]">Listening...</span>
-                    </>
-                  )}
+                <div
+                  style={{ "--bc": "#78ffe2", "--fill": "rgba(5, 18, 20, 0.96)" }}
+                  className="px px-3.5 py-2 shadow-[0_12px_30px_rgba(0,0,0,0.55)]"
+                >
+                  <div className="flex items-center gap-2.5 whitespace-nowrap text-xs text-[#e8fffa]">
+                    {coreState === "thinking" ? (
+                      <>
+                        <span className="inline-flex items-center gap-1.5">
+                          {[0, 1, 2].map((i) => (
+                            <span
+                              key={i}
+                              style={{ animationDelay: `${i * 0.16}s` }}
+                              className="vortex-thought-dot inline-block h-[5px] w-[5px] bg-[#78ffe2]"
+                            />
+                          ))}
+                        </span>
+                        <span className="text-[11px] uppercase tracking-[0.08em] text-[#78ffe2]">
+                          Thinking...
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="px-led on" />
+                        <LiveWaveformBars
+                          level={orbState.audioLevel || 0}
+                          active
+                          bars={8}
+                        />
+                        <span className="text-[11px] text-[#78ffe2]">Listening...</span>
+                      </>
+                    )}
+                  </div>
                 </div>
-              </div>
-              {/* Stepped square connector pips toward the floating sphere (Roamies agent.js cloud trail) */}
-              <div className={`flex flex-col gap-1 ${openLeft ? "" : "order-first"}`} aria-hidden="true">
-                <span className="h-[6px] w-[6px] border border-[#78ffe2]/80 bg-[#051214]" />
-                <span className="ml-1.5 h-[4px] w-[4px] border border-[#78ffe2]/60 bg-[#051214]" />
-              </div>
-            </div>
-          ) : null}
+                <div className={`flex flex-col gap-1 ${openLeft ? "" : "order-first"}`} aria-hidden="true">
+                  <motion.span
+                    animate={{ scale: [0.85, 1.15, 0.85], opacity: [0.6, 1, 0.6] }}
+                    transition={{ duration: 1.4, repeat: Infinity }}
+                    className="h-[6px] w-[6px] border border-[#78ffe2]/80 bg-[#051214]"
+                  />
+                  <motion.span
+                    animate={{ scale: [0.85, 1.15, 0.85], opacity: [0.45, 0.9, 0.45] }}
+                    transition={{ duration: 1.4, delay: 0.25, repeat: Infinity }}
+                    className="ml-1.5 h-[4px] w-[4px] border border-[#78ffe2]/60 bg-[#051214]"
+                  />
+                </div>
+              </motion.div>
+            ) : null}
+          </AnimatePresence>
 
           {/* 2. Searching / Tool Execution Step Box */}
-          {showActivityBox ? (
-            <div data-vortex-hit="true" className="pointer-events-auto">
-              <CommandActivityBox
-                activity={activity}
-                compact
-                onDismiss={() => window.vortexDesktop?.sendOrbCommand?.({ type: "dismiss_activity" })}
-              />
-            </div>
-          ) : null}
+          <AnimatePresence mode="popLayout">
+            {showActivityBox ? (
+              <div key="activity-box" data-vortex-hit="true" className="pointer-events-auto">
+                <CommandActivityBox
+                  activity={activity}
+                  compact
+                  onDismiss={() => window.vortexDesktop?.sendOrbCommand?.({ type: "dismiss_activity" })}
+                />
+              </div>
+            ) : null}
+          </AnimatePresence>
 
           {/* 3. Streaming / Answer Research Card Box */}
-          {showReplyCard ? (
-            <section
-              data-vortex-hit="true"
-              onMouseEnter={() => setReplyHovered(true)}
-              onMouseLeave={() => setReplyHovered(false)}
-              style={{ "--bc": "#4fbfa9", "--fill": "rgba(5, 18, 20, 0.97)" }}
-              className="px vortex-box-grow pointer-events-auto relative w-[360px] max-w-[90vw] p-[2px] text-[#e8fffa] shadow-[0_14px_38px_rgba(0,0,0,0.6)]"
-            >
-              <span className="pointer-events-none absolute left-5 top-[1px] z-20 h-[1.5px] w-24 bg-white/55" />
-              <div className="bg-[rgba(5,18,20,0.97)]">
-                <div className="flex items-center justify-between gap-2 border-b border-dashed border-[#12302e] bg-[#78ffe2]/[0.05] px-3 py-2">
-                  <div className="flex items-center gap-2">
-                    <span className={`px-led ${isStreaming ? "busy" : "on"}`} />
-                    <span className="text-[10.5px] font-bold uppercase tracking-[0.1em] text-[#78ffe2]">
-                      {isStreaming ? "VORTEX // STREAMING" : "VORTEX // RESPONSE"}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1">
-                    {orbState.isSpeaking ? (
+          <AnimatePresence>
+            {showReplyCard ? (
+              <motion.section
+                key="reply-card"
+                layout="position"
+                data-vortex-hit="true"
+                initial={{ opacity: 0, scale: 0.92, y: openUp ? 8 : -8 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.94, y: openUp ? 6 : -6 }}
+                transition={{ duration: 0.24, ease: EASE_OUT }}
+                onMouseEnter={() => {
+                  setReplyHovered(true);
+                  setPassThrough(true);
+                }}
+                onMouseLeave={() => setReplyHovered(false)}
+                style={{ "--bc": "#4fbfa9", "--fill": "rgba(5, 18, 20, 0.97)" }}
+                className="px pointer-events-auto relative w-[360px] max-w-[90vw] p-[2px] text-[#e8fffa] shadow-[0_14px_38px_rgba(0,0,0,0.6)]"
+              >
+                <span className="pointer-events-none absolute left-5 top-[1px] z-20 h-[1.5px] w-24 bg-white/55" />
+                <div className="bg-[rgba(5,18,20,0.97)]">
+                  <div className="flex items-center justify-between gap-2 border-b border-dashed border-[#12302e] bg-[#78ffe2]/[0.05] px-3 py-2">
+                    <div className="flex items-center gap-2">
+                      <span className={`px-led ${isStreaming ? "busy" : "on"}`} />
+                      <span className="text-[10.5px] font-bold uppercase tracking-[0.1em] text-[#78ffe2]">
+                        {isStreaming ? "VORTEX // STREAMING" : "VORTEX // RESPONSE"}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      {orbState.isSpeaking ? (
+                        <button
+                          type="button"
+                          onClick={() => window.vortexDesktop?.sendOrbCommand?.("stop_speaking")}
+                          title="Stop speaking"
+                          className="px px-btn px-btn-danger p-1"
+                        >
+                          <VolumeX className="h-3 w-3" />
+                        </button>
+                      ) : null}
                       <button
                         type="button"
-                        onClick={() => window.vortexDesktop?.sendOrbCommand?.("stop_speaking")}
-                        title="Stop speaking"
-                        className="px px-btn px-btn-danger p-1"
+                        onClick={() => window.vortexDesktop?.focusMainWindow?.()}
+                        title="Open full window"
+                        className="px px-btn p-1 text-[#78ffe2]"
                       >
-                        <VolumeX className="h-3 w-3" />
+                        <Maximize2 className="h-3 w-3" />
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => setReplyOpen(false)}
+                        title="Close card"
+                        className="inline-flex h-5 w-5 items-center justify-center text-[#8ab8b0] hover:bg-[#0d2a2a] hover:text-[#e8fffa]"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                  <div
+                    ref={replyScrollRef}
+                    className="max-h-56 overflow-y-auto px-3.5 py-2.5 text-[12px] leading-6 text-[#dcfff6]"
+                  >
+                    <span className="whitespace-pre-wrap">{shownReplyText}</span>
+                    {isStreaming ? (
+                      <span
+                        aria-hidden="true"
+                        className="ml-1 inline-block h-3.5 w-[7px] animate-pulse bg-[#78ffe2] align-middle"
+                      />
                     ) : null}
-                    <button
-                      type="button"
-                      onClick={() => window.vortexDesktop?.focusMainWindow?.()}
-                      title="Open full window"
-                      className="px px-btn p-1 text-[#78ffe2]"
-                    >
-                      <Maximize2 className="h-3 w-3" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setReplyOpen(false)}
-                      title="Close card"
-                      className="inline-flex h-5 w-5 items-center justify-center text-[#8ab8b0] hover:bg-[#0d2a2a] hover:text-[#e8fffa]"
-                    >
-                      <X className="h-3 w-3" />
-                    </button>
                   </div>
                 </div>
-                <div className="max-h-56 overflow-y-auto px-3.5 py-2.5 text-[12px] leading-6 text-[#dcfff6]">
-                  <span className="whitespace-pre-wrap">{shownReplyText}</span>
-                  {isStreaming ? (
-                    <span
-                      aria-hidden="true"
-                      className="ml-1 inline-block h-3.5 w-[7px] animate-pulse bg-[#78ffe2] align-middle"
-                    />
-                  ) : null}
-                </div>
-              </div>
-            </section>
-          ) : null}
+              </motion.section>
+            ) : null}
+          </AnimatePresence>
 
           {/* 4. Beside-Sphere Inline Quick Ask-Bar (Ctrl+Shift+Space or tap sphere) */}
-          {askOpen ? (
-            <form
-              data-vortex-hit="true"
-              onSubmit={handleSubmitAsk}
-              style={{ "--bc": "#78ffe2", "--fill": "rgba(5, 18, 20, 0.98)" }}
-              className="px vortex-box-grow pointer-events-auto flex w-[320px] items-center gap-2 p-2 shadow-[0_12px_34px_rgba(0,0,0,0.65)]"
-            >
-              <span className="h-[6px] w-[6px] shrink-0 bg-[#78ffe2] shadow-[0_0_6px_#78ffe2]" />
-              <input
-                ref={askInputRef}
-                type="text"
-                value={askText}
-                onChange={(e) => setAskText(e.target.value)}
-                placeholder="Ask or command VORTEX..."
-                className="min-w-0 flex-1 bg-transparent text-xs text-[#e8fffa] caret-[#78ffe2] outline-none placeholder:text-[#8ab8b0]"
-              />
-              <button
-                type="submit"
-                disabled={!askText.trim()}
-                className="px px-btn px-btn-primary inline-flex h-7 w-7 items-center justify-center p-0"
-                title="Send command"
+          <AnimatePresence>
+            {askOpen ? (
+              <motion.form
+                key="ask-bar"
+                data-vortex-hit="true"
+                initial={{ opacity: 0, scale: 0.92, x: openLeft ? 10 : -10 }}
+                animate={{ opacity: 1, scale: 1, x: 0 }}
+                exit={{ opacity: 0, scale: 0.94, x: openLeft ? 8 : -8 }}
+                transition={{ duration: 0.2, ease: EASE_OUT }}
+                onSubmit={handleSubmitAsk}
+                style={{ "--bc": "#78ffe2", "--fill": "rgba(5, 18, 20, 0.98)" }}
+                className="px pointer-events-auto flex w-[320px] items-center gap-2 p-2 shadow-[0_12px_34px_rgba(0,0,0,0.65)]"
               >
-                <ArrowUp className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setAskOpen(false);
-                  setPassThrough(false);
-                }}
-                className="inline-flex h-6 w-6 items-center justify-center text-[#8ab8b0] hover:text-[#ffb4a8]"
-                title="Close"
-              >
-                <X className="h-3 w-3" />
-              </button>
-            </form>
-          ) : null}
+                <span className="h-[6px] w-[6px] shrink-0 bg-[#78ffe2] shadow-[0_0_6px_#78ffe2]" />
+                <input
+                  ref={askInputRef}
+                  type="text"
+                  value={askText}
+                  onChange={(e) => setAskText(e.target.value)}
+                  placeholder="Ask or command VORTEX..."
+                  className="min-w-0 flex-1 bg-transparent text-xs text-[#e8fffa] caret-[#78ffe2] outline-none placeholder:text-[#8ab8b0]"
+                />
+                <button
+                  type="submit"
+                  disabled={!askText.trim()}
+                  className="px px-btn px-btn-primary inline-flex h-7 w-7 items-center justify-center p-0"
+                  title="Send command"
+                >
+                  <ArrowUp className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAskOpen(false);
+                    setPassThrough(false);
+                  }}
+                  className="inline-flex h-6 w-6 items-center justify-center text-[#8ab8b0] hover:text-[#ffb4a8]"
+                  title="Close"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </motion.form>
+            ) : null}
+          </AnimatePresence>
         </div>
 
-        {/* The Floating Morphing JARVIS Object itself (zero container box at rest!) */}
+        {/* The Floating Morphing JARVIS Object itself */}
         <div
           data-vortex-hit="true"
           onPointerDown={(e) => {
@@ -434,120 +561,161 @@ export default function FloatingOrbOverlay() {
             dragRef.current = {
               startX: e.clientX,
               startY: e.clientY,
-              origX: pos.x,
-              origY: pos.y,
-              lastPos: pos,
+              origX: targetPosRef.current.x,
+              origY: targetPosRef.current.y,
+              lastPos: targetPosRef.current,
               moved: false,
             };
           }}
           className="pointer-events-auto relative flex cursor-grab flex-col items-center active:cursor-grabbing"
           title="Click to ask VORTEX · Drag to move"
         >
-          {/* Task Tag flips neatly above/inward when orb rests near the bottom or right screen edge */}
-          {showTag && nearBottomEdge ? (
-            <div
-              style={{
-                "--bc": coreState === "warning" ? "#ffb4a8" : "#2f7c74",
-                "--fill": "rgba(5, 18, 20, 0.94)",
-              }}
-              className={`px mb-1.5 inline-flex max-w-[200px] items-center gap-1.5 px-2.5 py-1 text-[10px] uppercase tracking-[0.06em] text-[#dcfff6] shadow-md ${
-                nearRightEdge ? "self-end" : ""
-              }`}
-            >
-              <span
-                className={`px-led ${
-                  coreState === "warning"
-                    ? "danger"
-                    : coreState === "thinking" || coreState === "speaking"
-                      ? "busy"
-                      : "on"
+          {/* Task Tag flips neatly above when orb rests near bottom edge */}
+          <AnimatePresence>
+            {showTag && nearBottomEdge ? (
+              <motion.div
+                key="tag-top"
+                initial={{ opacity: 0, y: 4, scale: 0.94 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 4, scale: 0.94 }}
+                transition={{ duration: 0.18, ease: EASE_OUT }}
+                style={{
+                  "--bc": coreState === "warning" ? "#ffb4a8" : "#2f7c74",
+                  "--fill": "rgba(5, 18, 20, 0.94)",
+                }}
+                className={`px mb-1.5 inline-flex max-w-[200px] items-center gap-1.5 px-2.5 py-1 text-[10px] uppercase tracking-[0.06em] text-[#dcfff6] shadow-md ${
+                  nearRightEdge ? "self-end" : ""
                 }`}
-              />
-              <span className="truncate">{tagText}</span>
-            </div>
-          ) : null}
+              >
+                <span
+                  className={`px-led ${
+                    coreState === "warning"
+                      ? "danger"
+                      : coreState === "thinking" || coreState === "speaking"
+                        ? "busy"
+                        : "on"
+                  }`}
+                />
+                <span className="truncate">{tagText}</span>
+              </motion.div>
+            ) : null}
+          </AnimatePresence>
 
-          {/* Soft radial dark backing so LED matrix always stays legible over bright desktop apps */}
-          <div className="relative flex items-center justify-center rounded-full bg-[radial-gradient(closest-side,rgba(5,18,20,0.78),rgba(5,18,20,0.38)_72%,transparent)] p-1">
-            <VortexCoreCanvas
-              state={coreState}
-              form={coreForm}
-              glyph={coreGlyph}
-              audioLevel={orbState.audioLevel || 0}
-              size={68}
-            />
+          {/* Floating levitation + velocity tilt + glow backing */}
+          <div className={dragging ? "" : "vortex-orb-float"}>
+            <div
+              ref={orbShellRef}
+              className="relative flex items-center justify-center rounded-full bg-[radial-gradient(closest-side,rgba(5,18,20,0.8),rgba(5,18,20,0.4)_72%,transparent)] p-1 will-change-transform"
+            >
+              <VortexCoreCanvas
+                state={coreState}
+                form={coreForm}
+                glyph={coreGlyph}
+                audioLevel={orbState.audioLevel || 0}
+                size={68}
+              />
+            </div>
           </div>
 
-          {/* Dashed circular HUD floor shadow underneath the floating sphere */}
-          <div className="-mt-1 h-2.5 w-14 rounded-[50%] border border-dashed border-[#78ffe2]/35 bg-[radial-gradient(closest-side,rgba(120,255,226,0.16),transparent)]" />
+          {/* Dashed circular HUD floor shadow */}
+          <motion.div
+            animate={dragging ? { scale: 0.85, opacity: 0.4 } : { scale: [0.96, 1.04, 0.96], opacity: [0.65, 0.95, 0.65] }}
+            transition={dragging ? { duration: 0.15 } : { duration: 3.6, repeat: Infinity, ease: "easeInOut" }}
+            className="-mt-1 h-2.5 w-14 rounded-[50%] border border-dashed border-[#78ffe2]/35 bg-[radial-gradient(closest-side,rgba(120,255,226,0.16),transparent)]"
+          />
 
           {/* Hover micro action strip */}
-          {hovered || askOpen ? (
-            <div className={`mt-1.5 flex items-center gap-1 ${nearRightEdge ? "self-end" : ""}`}>
-              <button
-                type="button"
-                onClick={() => {
-                  setAskOpen((v) => !v);
-                  window.vortexDesktop?.focusOrbWindow?.();
-                  setTimeout(() => askInputRef.current?.focus(), 40);
-                }}
-                title="Type to ask (Ctrl+Shift+Space)"
-                className={`px px-btn p-1 ${askOpen ? "px-btn-primary" : "text-[#78ffe2]"}`}
+          <AnimatePresence>
+            {hovered || askOpen ? (
+              <motion.div
+                key="hover-actions"
+                initial={{ opacity: 0, y: -4, scale: 0.9 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: -4, scale: 0.92 }}
+                transition={{ duration: 0.16, ease: EASE_OUT }}
+                className={`mt-1.5 flex items-center gap-1 ${nearRightEdge ? "self-end" : ""}`}
               >
-                <MessageSquarePlus className="h-3 w-3" />
-              </button>
-              <button
-                type="button"
-                onClick={() => window.vortexDesktop?.sendOrbCommand?.("toggle_mic")}
-                title={orbState.alwaysOnMic ? "Mute mic" : "Unmute mic"}
-                className={`px px-btn p-1 ${orbState.alwaysOnMic ? "px-btn-active" : "text-[#8ab8b0]"}`}
-              >
-                {orbState.alwaysOnMic ? <Mic className="h-3 w-3" /> : <MicOff className="h-3 w-3" />}
-              </button>
-              {orbState.isSpeaking ? (
                 <button
                   type="button"
-                  onClick={() => window.vortexDesktop?.sendOrbCommand?.("stop_speaking")}
-                  title="Stop speaking"
-                  className="px px-btn px-btn-danger p-1"
+                  onClick={() => {
+                    setAskOpen((v) => !v);
+                    setPassThrough(true);
+                    window.vortexDesktop?.focusOrbWindow?.();
+                    setTimeout(() => askInputRef.current?.focus(), 40);
+                  }}
+                  title="Type to ask (Ctrl+Shift+Space)"
+                  className={`px px-btn p-1 ${askOpen ? "px-btn-primary" : "text-[#78ffe2]"}`}
                 >
-                  <VolumeX className="h-3 w-3" />
+                  <MessageSquarePlus className="h-3 w-3" />
                 </button>
-              ) : null}
-              <button
-                type="button"
-                onClick={() => window.vortexDesktop?.focusMainWindow?.()}
-                title="Open VORTEX Workspace"
-                className="px px-btn px-btn-primary p-1"
-              >
-                <Maximize2 className="h-3 w-3" />
-              </button>
-            </div>
-          ) : null}
+                <button
+                  type="button"
+                  onClick={() => window.vortexDesktop?.sendOrbCommand?.("toggle_mic")}
+                  title={orbState.alwaysOnMic ? "Mute mic" : "Unmute mic"}
+                  className={`px px-btn p-1 ${orbState.alwaysOnMic ? "px-btn-active" : "text-[#8ab8b0]"}`}
+                >
+                  {orbState.alwaysOnMic ? <Mic className="h-3 w-3" /> : <MicOff className="h-3 w-3" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.vortexDesktop?.sendOrbCommand?.("whats_on_screen")}
+                  title="Inspect what's on screen"
+                  className="px px-btn p-1 text-[#78ffe2]"
+                >
+                  <Eye className="h-3 w-3" />
+                </button>
+                {orbState.isSpeaking ? (
+                  <button
+                    type="button"
+                    onClick={() => window.vortexDesktop?.sendOrbCommand?.("stop_speaking")}
+                    title="Stop speaking"
+                    className="px px-btn px-btn-danger p-1"
+                  >
+                    <VolumeX className="h-3 w-3" />
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => window.vortexDesktop?.focusMainWindow?.()}
+                  title="Open VORTEX Workspace"
+                  className="px px-btn px-btn-primary p-1"
+                >
+                  <Maximize2 className="h-3 w-3" />
+                </button>
+              </motion.div>
+            ) : null}
+          </AnimatePresence>
 
-          {/* Compact Roamies Task Tag below orb when room is available */}
-          {showTag && !nearBottomEdge ? (
-            <div
-              style={{
-                "--bc": coreState === "warning" ? "#ffb4a8" : "#2f7c74",
-                "--fill": "rgba(5, 18, 20, 0.94)",
-              }}
-              className={`px mt-1.5 inline-flex max-w-[200px] items-center gap-1.5 px-2.5 py-1 text-[10px] uppercase tracking-[0.06em] text-[#dcfff6] shadow-md ${
-                nearRightEdge ? "self-end" : ""
-              }`}
-            >
-              <span
-                className={`px-led ${
-                  coreState === "warning"
-                    ? "danger"
-                    : coreState === "thinking" || coreState === "speaking"
-                      ? "busy"
-                      : "on"
+          {/* Compact Roamies Task Tag below orb */}
+          <AnimatePresence>
+            {showTag && !nearBottomEdge ? (
+              <motion.div
+                key="tag-bottom"
+                initial={{ opacity: 0, y: -4, scale: 0.94 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: -4, scale: 0.94 }}
+                transition={{ duration: 0.18, ease: EASE_OUT }}
+                style={{
+                  "--bc": coreState === "warning" ? "#ffb4a8" : "#2f7c74",
+                  "--fill": "rgba(5, 18, 20, 0.94)",
+                }}
+                className={`px mt-1.5 inline-flex max-w-[200px] items-center gap-1.5 px-2.5 py-1 text-[10px] uppercase tracking-[0.06em] text-[#dcfff6] shadow-md ${
+                  nearRightEdge ? "self-end" : ""
                 }`}
-              />
-              <span className="truncate">{tagText}</span>
-            </div>
-          ) : null}
+              >
+                <span
+                  className={`px-led ${
+                    coreState === "warning"
+                      ? "danger"
+                      : coreState === "thinking" || coreState === "speaking"
+                        ? "busy"
+                        : "on"
+                  }`}
+                />
+                <span className="truncate">{tagText}</span>
+              </motion.div>
+            ) : null}
+          </AnimatePresence>
         </div>
       </div>
     </div>

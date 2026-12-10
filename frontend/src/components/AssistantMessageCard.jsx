@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { motion } from "framer-motion";
 import { Check, Copy, ExternalLink, RotateCcw, ShieldAlert, Sparkles, Volume2, Wrench, X } from "lucide-react";
 import { formatRelativeTime } from "@/lib/utils";
 
@@ -65,7 +66,12 @@ export default function AssistantMessageCard({
   };
 
   return (
-    <article className={`dissolve-in group flex w-full ${isUser ? "justify-end" : "justify-start"}`}>
+    <motion.article
+      initial={{ opacity: 0, y: 8, scale: 0.985 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+      className={`group flex w-full ${isUser ? "justify-end" : "justify-start"}`}
+    >
       <div className={`flex max-w-[85%] flex-col ${isUser ? "items-end" : "items-start"}`}>
         <div
           style={
@@ -233,6 +239,6 @@ export default function AssistantMessageCard({
           </div>
         ) : null}
       </div>
-    </article>
+    </motion.article>
   );
 }

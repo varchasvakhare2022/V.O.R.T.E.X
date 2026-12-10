@@ -25,6 +25,18 @@
   font-display: swap;
 }
 
+@property --bc {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #1d4a48;
+}
+
+@property --fill {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #071a1c;
+}
+
 :root {
   --bg: #051214;
   --panel: #071a1c;
@@ -41,7 +53,7 @@
   --line-hot: #4fbfa9;
   --danger: #ffb4a8;
   --warn: #ffd480;
-  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
   --display: "Doto", ui-monospace, monospace;
   --mono: "Martian Mono", "Roamies Arabic", ui-monospace, "SF Mono", Menlo, monospace;
   --d1: conic-gradient(#000 0 25%, transparent 0);
@@ -81,7 +93,7 @@ body {
   font-family: var(--display);
 }
 
-/* Stepped pixel chamfer frame (equivalent to Roamies .px system) */
+/* Stepped pixel chamfer frame (smoothly interpolates --bc and --fill via @property like Roamies) */
 @layer components {
 .px {
   --s: 2px;
@@ -114,7 +126,7 @@ body {
   isolation: isolate;
   background: var(--bc);
   clip-path: var(--notch);
-  transition: background-color 0.15s var(--ease), color 0.15s var(--ease);
+  transition: --bc 0.2s var(--ease), --fill 0.2s var(--ease), color 0.18s var(--ease), transform 0.16s var(--ease);
 }
 
 .px::before {
@@ -124,7 +136,7 @@ body {
   z-index: -1;
   background: var(--fill);
   clip-path: var(--notch);
-  transition: background-color 0.15s var(--ease);
+  transition: --fill 0.2s var(--ease);
 }
 
 .px:focus-visible,
@@ -171,6 +183,7 @@ body {
 
 .px-btn:active:not(:disabled) {
   --fill: #0e3232;
+  transform: translateY(1px) scale(0.985);
 }
 
 .px-btn:disabled {
@@ -219,13 +232,14 @@ body {
   color: var(--accent-ink);
 }
 
-/* Glowing 8x8 square hardware LED */
+/* Glowing square hardware LED */
 .px-led {
   display: inline-block;
   flex: none;
   width: 7px;
   height: 7px;
   background: #1e3f3d;
+  transition: background-color 0.2s var(--ease), box-shadow 0.2s var(--ease);
 }
 
 .px-led.on {
@@ -235,7 +249,8 @@ body {
 
 .px-led.busy {
   background: var(--accent);
-  animation: led-blink 0.9s steps(2) infinite;
+  box-shadow: 0 0 8px rgba(120, 255, 226, 0.85);
+  animation: led-pulse 1.05s ease-in-out infinite;
 }
 
 .px-led.danger {
@@ -248,14 +263,21 @@ body {
   box-shadow: 0 0 6px rgba(255, 212, 128, 0.85);
 }
 
-@keyframes led-blink {
+@keyframes led-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+    box-shadow: 0 0 8px rgba(120, 255, 226, 0.9);
+  }
   50% {
-    background: #1e3f3d;
-    box-shadow: none;
+    opacity: 0.38;
+    transform: scale(0.84);
+    box-shadow: 0 0 2px rgba(120, 255, 226, 0.35);
   }
 }
 
-/* Stepped hardware toggle switch */
+/* Stepped hardware toggle switch with silky spring thumb */
 .px-switch {
   appearance: none;
   width: 44px;
@@ -275,7 +297,7 @@ body {
   width: 12px;
   height: 12px;
   background: var(--ink-3);
-  transition: transform 0.16s steps(4), background-color 0.16s var(--ease);
+  transition: transform 0.24s cubic-bezier(0.22, 1.28, 0.36, 1), background-color 0.2s var(--ease), box-shadow 0.2s var(--ease);
 }
 
 .px-switch[aria-checked="true"] {
@@ -294,12 +316,12 @@ body {
 @keyframes crt-on {
   0% {
     transform: translateY(-4px) scaleY(0.97);
-    filter: brightness(1.35);
-    opacity: 0.82;
+    filter: brightness(1.3);
+    opacity: 0.72;
   }
-  50% {
-    transform: scaleY(1.005);
-    filter: brightness(1.12);
+  55% {
+    transform: scaleY(1.006);
+    filter: brightness(1.08);
     opacity: 1;
   }
   100% {
@@ -337,11 +359,16 @@ body {
 
 .crt-on {
   transform-origin: 50% 0%;
-  animation: crt-on 220ms steps(8, end) both;
+  animation: crt-on 240ms var(--ease) both;
 }
 
 .dissolve-in {
   animation: dissolve-in 210ms step-end both;
+}
+
+.vortex-stagger {
+  animation: dissolve-in 210ms step-end both;
+  animation-delay: calc(var(--i, 0) * 28ms);
 }
 
 @keyframes vortexScanSweep {
@@ -363,6 +390,22 @@ body {
   animation: vortexScanSweep 3.2s linear infinite;
 }
 
+/* Gentle levitation on floating orb shadow & shell */
+@keyframes vortexOrbFloat {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-3.5px);
+  }
+}
+
+.vortex-orb-float {
+  animation: vortexOrbFloat 3.6s ease-in-out infinite;
+  will-change: transform;
+}
+
 /* Thin square LED scrollbars clear of text */
 ::-webkit-scrollbar {
   width: 8px;
@@ -381,6 +424,7 @@ body {
   border: 2px solid transparent;
   border-radius: 0;
   min-height: 28px;
+  transition: background-color 0.2s ease;
 }
 
 ::-webkit-scrollbar-thumb:hover {
@@ -412,6 +456,12 @@ input[type="range"].px-slider::-webkit-slider-thumb {
   border: 1px solid var(--accent-ink);
   box-shadow: 0 0 8px rgba(120, 255, 226, 0.65);
   cursor: pointer;
+  transition: transform 0.14s var(--ease), box-shadow 0.14s var(--ease);
+}
+
+input[type="range"].px-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.1);
+  box-shadow: 0 0 12px rgba(120, 255, 226, 0.9);
 }
 
 .drag-region {
@@ -426,15 +476,15 @@ input[type="range"].px-slider::-webkit-slider-thumb {
   margin: 0;
 }
 
-/* Roamies box creation, phosphor edge scan, pulsing task rings & step strike */
+/* Roamies box creation, phosphor edge scan, pulsing task rings & thought trail */
 @keyframes vortexBoxGrow {
   0% {
-    opacity: 0.7;
-    transform: translate(-6px, -4px) scale(0.86);
+    opacity: 0;
+    transform: translate(-6px, -4px) scale(0.9);
   }
   65% {
     opacity: 1;
-    transform: translate(0, 0) scale(1.015);
+    transform: translate(0, 0) scale(1.012);
   }
   100% {
     opacity: 1;
@@ -444,50 +494,73 @@ input[type="range"].px-slider::-webkit-slider-thumb {
 
 .vortex-box-grow {
   transform-origin: top left;
-  animation: vortexBoxGrow 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: vortexBoxGrow 240ms var(--ease) both;
+  will-change: transform, opacity;
 }
 
 @keyframes vortexEdgeScan {
   0% {
-    transform: translateX(-20%);
+    transform: translateX(-25%);
   }
   100% {
-    transform: translateX(420%);
+    transform: translateX(460%);
   }
 }
 
 .vortex-edge-scan {
-  animation: vortexEdgeScan 1.35s linear infinite;
+  animation: vortexEdgeScan 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform;
 }
 
 @keyframes vortexPulseRing {
   0% {
     transform: scale(0.75);
-    opacity: 0.9;
+    opacity: 0.92;
   }
   100% {
-    transform: scale(1.9);
+    transform: scale(1.95);
     opacity: 0;
   }
 }
 
 .vortex-pulse-ring {
-  animation: vortexPulseRing 1.3s ease-out infinite;
+  animation: vortexPulseRing 1.3s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  will-change: transform, opacity;
 }
 
 @keyframes vortexThoughtDot {
   0%,
   100% {
-    opacity: 0.35;
-    transform: translateY(0);
+    opacity: 0.3;
+    transform: translateY(0) scale(0.9);
   }
   40% {
     opacity: 1;
-    transform: translateY(-2px);
-    box-shadow: 0 0 8px rgba(120, 255, 226, 0.9);
+    transform: translateY(-2.5px) scale(1.1);
+    box-shadow: 0 0 8px rgba(120, 255, 226, 0.95);
   }
 }
 
 .vortex-thought-dot {
-  animation: vortexThoughtDot 0.9s steps(3) infinite;
+  animation: vortexThoughtDot 0.95s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .crt-on,
+  .dissolve-in,
+  .vortex-stagger,
+  .vortex-box-grow,
+  .vortex-edge-scan,
+  .vortex-pulse-ring,
+  .vortex-thought-dot,
+  .vortex-orb-float,
+  .px-led.busy {
+    animation: none !important;
+  }
+  .px,
+  .px::before,
+  .px-switch::after {
+    transition: none !important;
+  }
 }

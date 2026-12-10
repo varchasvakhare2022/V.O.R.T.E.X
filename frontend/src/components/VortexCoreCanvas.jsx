@@ -2,6 +2,10 @@ import { useEffect, useRef } from "react";
 
 const TAU = Math.PI * 2;
 
+const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+const smooth = (x) => (x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x));
+const damp = (a, b, lambda, dt) => a + (b - a) * (1 - Math.exp(-lambda * dt));
+
 // Bayer 4x4 threshold matrix normalized 0..1 (matches Roamies 10-dither.js / jarvis.js)
 const BAYER_4 = Float32Array.from(
   [
@@ -27,7 +31,7 @@ function buildSpherePoints(count) {
 }
 
 const SPHERE_LARGE = buildSpherePoints(520);
-const SPHERE_SMALL = buildSpherePoints(240);
+const SPHERE_SMALL = buildSpherePoints(250);
 
 // 5-level phosphor LED palettes modeled directly after Roamies' LED matrix look
 const LED_PALETTES = {
@@ -56,17 +60,13 @@ const RADAR_PINGS = [
   [5.4, 0.76],
 ];
 
-function clamp(v, lo, hi) {
-  return v < lo ? lo : v > hi ? hi : v;
-}
-
 /**
- * Morphing 3D LED-matrix JARVIS object.
- * Supports seamless animated transformations between:
- *  - form="sphere": 3D golden-spiral Bayer-dithered globe with voice ripples
- *  - form="reticle": Roamies HUD 4-arc targeting reticle + corner brackets
- *  - form="search": Rotating LED radar scanner sweep + phosphor target pings
- * Plus optional corner HUD readout glyph (`bolt`, `check`, `excl`, `clock`, `heart`, `flame`).
+ * Morphing 3D LED-matrix JARVIS object with Roamies-grade physics:
+ *  - Damped Spring squash-and-stretch + shockwave ring on state/form/glyph changes
+ *  - Smooth cursor gaze tracking (3D sphere & glowing heart subtly track pointer)
+ *  - Smooth sinusoidal eyelid blink
+ *  - Animated forms: sphere | reticle | search | bars
+ *  - Animated projector HUD readout glyph (`bolt`, `check`, `excl`, `clock`, `heart`, `flame`)
  */
 export default function VortexCoreCanvas({
   state = "standby",
@@ -74,6 +74,7 @@ export default function VortexCoreCanvas({
   glyph = null,
   audioLevel = 0,
   size = 132,
+  interactive = true,
   className = "",
 }) {
   const canvasRef = useRef(null);
@@ -83,22 +84,66 @@ export default function VortexCoreCanvas({
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return undefined;
-    const ctx = canvas.getContext("2d");
+    const ctx = canvas.getContext("2d", { alpha: true });
     if (!ctx) return undefined;
 
     let rafId = 0;
     let spin = 0;
     let t = 0;
     let smoothLevel = 0;
-    let morphReticle = 0;
-    let morphSearch = 0;
+    let morphReticle = form === "reticle" ? 1 : 0;
+    let morphSearch = form === "search" ? 1 : 0;
+    let morphBars = form === "bars" ? 1 : 0;
     let lastTime = performance.now();
 
-    const gridPx = size >= 110 ? 3.4 : size >= 48 ? 2.4 : 1.9;
+    // Roamies damped Spring state for squash/pop + shockwave
+    let sqPos = 0;
+    let sqVel = 0;
+    let pulseProgress = 1;
+    let prevState = state;
+    let prevForm = form;
+    let prevGlyph = glyph;
+    let glyphAge = glyph ? 0.25 : 0;
+
+    // Cursor gaze tracking [-1..1]
+    const pointerTarget = [0, 0];
+    const look = [0, 0];
+
+    // Smooth sinusoidal blink controller
+    let nextBlinkAt = 3.2;
+    let blinkTimer = -1;
+
+    const triggerImpulse = (strength = 1.15, withRing = true) => {
+      sqVel += strength * 7.5;
+      if (withRing) pulseProgress = 0;
+    };
+
+    const onPointerMove = (e) => {
+      if (!interactive) return;
+      const rect = canvas.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const centerX = rect.left + rect.width * 0.5;
+      const centerY = rect.top + rect.height * 0.5;
+      const span = Math.max(240, window.innerWidth * 0.42);
+      pointerTarget[0] = clamp((e.clientX - centerX) / span, -1, 1);
+      pointerTarget[1] = clamp((e.clientY - centerY) / span, -1, 1);
+    };
+
+    const onPointerDown = () => {
+      if (interactive) triggerImpulse(1.3, true);
+    };
+
+    if (interactive && typeof window !== "undefined") {
+      window.addEventListener("pointermove", onPointerMove, { passive: true });
+      canvas.addEventListener("pointerdown", onPointerDown, { passive: true });
+    }
+
+    const gridPx = size >= 110 ? 3.3 : size >= 48 ? 2.4 : 1.9;
     const dotPx = Math.max(1.3, gridPx - 0.85);
     const cols = Math.max(16, Math.floor(size / gridPx));
     const rows = cols;
-    const buffer = new Uint8Array(cols * rows);
+    const totalCells = cols * rows;
+    const buffer = new Uint8Array(totalCells);
     const dots = size < 68 ? SPHERE_SMALL : SPHERE_LARGE;
 
     const put = (gx, gy, level) => {
@@ -110,30 +155,35 @@ export default function VortexCoreCanvas({
       if (level > buffer[idx]) buffer[idx] = level;
     };
 
-    const drawSphere = (cx, cy, rad, activeState, intensity) => {
-      if (intensity <= 0.05) return;
-      const yaw = spin;
-      const pitch = -0.38 + (activeState === "thinking" ? Math.sin(t * 2.2) * 0.14 : 0);
+    const drawSphere = (cx, cy, rad, activeState, intensity, openEye) => {
+      if (intensity <= 0.04) return;
+      const yaw = spin + look[0] * 0.52;
+      const pitch =
+        -0.38 +
+        look[1] * 0.28 +
+        (activeState === "thinking" ? Math.sin(t * 2.2) * 0.14 : 0);
       const cyw = Math.cos(yaw);
       const syw = Math.sin(yaw);
       const cp = Math.cos(pitch);
       const sp = Math.sin(pitch);
 
+      const sx = 1 + sqPos * 0.085;
+      const sy = 1 - sqPos * 0.065;
       const shake =
         activeState === "warning" && t % 0.9 < 0.28 ? Math.sin(t * 48) * 0.55 : 0;
       const breath = 1 + 0.018 * Math.sin(t * 1.6);
       const wavy =
         activeState === "speaking" || activeState === "listening"
-          ? 0.35 + smoothLevel * 0.75
+          ? 0.35 + smoothLevel * 0.78
           : activeState === "thinking"
-            ? 0.35
+            ? 0.38
             : 0.12;
       const scaleOut = rad * breath * (0.45 + 0.55 * intensity);
 
       for (let i = 0; i < dots.length; i += 1) {
         const p = dots[i];
         const band =
-          Math.sin(p[1] * 7 - t * (activeState === "speaking" ? 9 : 3.2)) * 0.5 +
+          Math.sin(p[1] * 7 - t * (activeState === "speaking" ? 9.5 : 3.2)) * 0.5 +
           Math.sin(Math.atan2(p[2], p[0]) * 5 + t * 4) * 0.5;
         const r = scaleOut * (1 + wavy * 0.16 * band);
 
@@ -142,8 +192,8 @@ export default function VortexCoreCanvas({
         const y = p[1] * cp - z * sp;
         z = p[1] * sp + z * cp;
 
-        const px = cx + x * r + shake;
-        const py = cy + y * r;
+        const px = cx + x * r * sx + shake;
+        const py = cy + y * r * sy;
 
         if (z < -0.15) {
           if (intensity > 0.45 && bayerThreshold(Math.floor(px), Math.floor(py)) < 0.48) {
@@ -157,25 +207,26 @@ export default function VortexCoreCanvas({
         put(px, py, clamp(Math.round(lv), 1, 4));
       }
 
-      // Core heart
+      // Gaze-tracking luminous core heart + smooth blink
       const hr = Math.max(1, Math.round(rad * (0.17 + smoothLevel * 0.09) * (0.6 + 0.4 * intensity)));
-      const blinkClosed = activeState === "standby" && intensity > 0.8 && t % 5.2 > 5.06;
-      const hh = blinkClosed ? 0 : hr;
+      const hx = Math.round(cx + look[0] * rad * 0.2 + shake);
+      const hy = Math.round(cy + look[1] * rad * 0.16);
+      const hh = Math.max(0, Math.round(hr * openEye));
       for (let y = -hr - 1; y <= hr + 1; y += 1) {
         for (let x = -hr - 1; x <= hr + 1; x += 1) {
           const d = Math.hypot(x / (hr + 0.5), y / (hh + 0.5 || 0.5));
           if (d > 1.35) continue;
           const lv = d < 0.55 ? 5 : d < 1 ? 4 : 2;
-          put(cx + x + shake, cy + y, Math.max(1, Math.round(lv * intensity)));
+          put(hx + x, hy + y, Math.max(1, Math.round(lv * intensity)));
         }
       }
       if (hh === 0) {
-        for (let x = -hr; x <= hr; x += 1) put(cx + x + shake, cy, 5);
+        for (let x = -hr; x <= hr; x += 1) put(hx + x, hy, 5);
       }
 
-      if (activeState === "thinking" && intensity > 0.5) {
-        for (let i = 0; i < 11; i += 1) {
-          const a = t * 3.5 - i * 0.08;
+      if (activeState === "thinking" && intensity > 0.45) {
+        for (let i = 0; i < 12; i += 1) {
+          const a = t * 3.6 - i * 0.085;
           put(
             cx + Math.cos(a) * (rad + 2.2),
             cy + Math.sin(a) * (rad + 2.2) * 0.96,
@@ -185,10 +236,10 @@ export default function VortexCoreCanvas({
       }
     };
 
-    const drawReticle = (cx, cy, rad, intensity) => {
+    const drawReticle = (cx, cy, rad, intensity, openEye) => {
       if (intensity <= 0.04) return;
       const rRing = rad * (0.76 + smoothLevel * 0.14) * (0.75 + 0.25 * intensity);
-      const rot = t * 2.1;
+      const rot = t * 2.2;
 
       // 4 segmented HUD arcs (matching Roamies jarvis.js cursor())
       for (let i = 0; i < 64; i += 1) {
@@ -207,14 +258,22 @@ export default function VortexCoreCanvas({
         }
       }
 
-      // Precision core cross + orbiting tracer dot
-      put(cx, cy, 5);
-      put(cx + 1, cy, 4);
-      put(cx - 1, cy, 4);
-      put(cx, cy + 1, 4);
-      put(cx, cy - 1, 4);
-      if (intensity > 0.65) {
-        const chaseA = t * 5.2;
+      // Precision gaze-tilted crosshair + orbiting tracer dot
+      const gx = cx + look[0] * 1.4;
+      const gy = cy + look[1] * 1.2;
+      if (openEye < 0.3) {
+        put(gx - 1, gy, 4);
+        put(gx, gy, 5);
+        put(gx + 1, gy, 4);
+      } else {
+        put(gx, gy, 5);
+        put(gx + 1, gy, 4);
+        put(gx - 1, gy, 4);
+        put(gx, gy + 1, 4);
+        put(gx, gy - 1, 4);
+      }
+      if (intensity > 0.6) {
+        const chaseA = t * 5.4;
         put(cx + Math.cos(chaseA) * rRing, cy + Math.sin(chaseA) * rRing, 5);
       }
     };
@@ -225,7 +284,6 @@ export default function VortexCoreCanvas({
       const rInner = rOuter * 0.5;
       const stepsOuter = Math.max(28, Math.round(rOuter * 5));
 
-      // Concentric dashed radar rings
       for (let i = 0; i < stepsOuter; i += 1) {
         if (i % 3 === 0) continue;
         const a = (i / stepsOuter) * TAU;
@@ -235,13 +293,11 @@ export default function VortexCoreCanvas({
         }
       }
 
-      // Faint reticle axes
       for (let d = -Math.round(rOuter); d <= Math.round(rOuter); d += 2) {
         put(cx + d, cy, 1);
         put(cx, cy + d, 1);
       }
 
-      // Rotating radar sweep wedge + trailing phosphor fade
       const sweep = t * 3.8;
       for (let trail = 0; trail < 14; trail += 1) {
         const a = sweep - trail * 0.085;
@@ -253,18 +309,19 @@ export default function VortexCoreCanvas({
         }
       }
 
-      // Illuminating target blips as the radar beam passes them
       for (let pIdx = 0; pIdx < RADAR_PINGS.length; pIdx += 1) {
         const [ang, rp] = RADAR_PINGS[pIdx];
         const delta = ((sweep - ang) % TAU + TAU) % TAU;
-        if (delta < 2.1) {
-          const lv = delta < 0.7 ? 5 : delta < 1.3 ? 4 : 2;
+        if (delta < 2.2) {
+          const lv = delta < 0.65 ? 5 : delta < 1.35 ? 4 : 2;
           const bx = cx + Math.cos(ang) * rOuter * rp;
           const by = cy + Math.sin(ang) * rOuter * rp;
           put(bx, by, lv);
           if (lv >= 4) {
             put(bx + 1, by, 3);
+            put(bx - 1, by, 3);
             put(bx, by + 1, 3);
+            put(bx, by - 1, 3);
           }
         }
       }
@@ -272,22 +329,72 @@ export default function VortexCoreCanvas({
       put(cx, cy, 5);
     };
 
-    const drawReadoutBadge = (glyphKey) => {
+    const drawEqualizerBars = (cx, cy, rad, intensity) => {
+      if (intensity <= 0.04) return;
+      const bands = 7;
+      const span = rad * 1.45;
+      const step = span / (bands - 1);
+      const baseH = rad * 0.9 * intensity;
+      for (let b = 0; b < bands; b += 1) {
+        const bx = cx - span * 0.5 + b * step;
+        const centerShape = 1 - Math.abs(b - (bands - 1) / 2) / 4.2;
+        const amp = clamp(
+          0.32 +
+            (0.45 + smoothLevel * 0.55) *
+              Math.abs(Math.sin(t * 7.2 - b * 0.65)) *
+              centerShape,
+          0.2,
+          1,
+        );
+        const h = Math.max(2, Math.round(baseH * amp));
+        for (let dy = -h; dy <= h; dy += 1) {
+          const norm = Math.abs(dy) / Math.max(1, h);
+          const lv = norm > 0.78 ? 5 : norm > 0.4 ? 4 : 3;
+          put(bx, cy + dy, lv);
+        }
+      }
+    };
+
+    const drawShockwave = (cx, cy, rad) => {
+      if (pulseProgress >= 1) return;
+      const easeOut = 1 - Math.pow(1 - pulseProgress, 3);
+      const rRing = rad * (0.45 + easeOut * 0.72);
+      const steps = Math.max(24, Math.round(rRing * 4));
+      const lv = pulseProgress < 0.35 ? 5 : pulseProgress < 0.7 ? 3 : 2;
+      for (let i = 0; i < steps; i += 2) {
+        const a = (i / steps) * TAU;
+        put(cx + Math.cos(a) * rRing, cy + Math.sin(a) * rRing, lv);
+      }
+    };
+
+    const drawReadoutBadge = (glyphKey, age) => {
       const bitmap = READOUT_GLYPHS[glyphKey];
       if (!bitmap || cols < 18) return;
       const gh = bitmap.length;
       const gw = bitmap[0].length;
+      // Animated bracket fly-out like Roamies jarvis.readout()
+      const open = smooth(age / 0.22);
       const x0 = cols - gw - 2;
       const y0 = 1;
-      // Micro corner brackets + bright symbol
-      put(x0 - 1, y0, 3);
-      put(x0 + gw, y0, 3);
-      put(x0 - 1, y0 + gh - 1, 3);
-      put(x0 + gw, y0 + gh - 1, 3);
-      for (let r = 0; r < gh; r += 1) {
-        for (let c = 0; c < gw; c += 1) {
-          if (bitmap[r][c] === "#") {
-            put(x0 + c, y0 + r, 5);
+      const arm = Math.max(1, Math.round(2 * open));
+      for (let i = 0; i <= arm; i += 1) {
+        put(x0 - 1 + i, y0, 3);
+        put(x0 + gw - i, y0, 3);
+        put(x0 - 1 + i, y0 + gh - 1, 3);
+        put(x0 + gw - i, y0 + gh - 1, 3);
+      }
+      // Projector scan line dropping across the badge during initial reveal
+      if (age < 0.36) {
+        const sy = Math.round(y0 + (gh - 1) * (age / 0.36));
+        for (let c = 0; c < gw; c += 1) put(x0 + c, sy, 2);
+      }
+      if (age > 0.08) {
+        for (let r = 0; r < gh; r += 1) {
+          for (let c = 0; c < gw; c += 1) {
+            if (bitmap[r][c] === "#") {
+              if (age < 0.28 && ((c * 5 + r * 3 + Math.floor(age * 45)) % 4) === 0) continue;
+              put(x0 + c, y0 + r, 5);
+            }
           }
         }
       }
@@ -306,13 +413,58 @@ export default function VortexCoreCanvas({
       }
 
       const { state: activeState, form: activeForm, glyph: activeGlyph, audioLevel: rawLevel } = propsRef.current;
+
+      if (activeState !== prevState) {
+        prevState = activeState;
+        triggerImpulse(activeState === "speaking" || activeState === "thinking" ? 1.2 : 0.85, true);
+      }
+      if (activeForm !== prevForm) {
+        prevForm = activeForm;
+        triggerImpulse(1.35, true);
+      }
+      if (activeGlyph !== prevGlyph) {
+        prevGlyph = activeGlyph;
+        glyphAge = 0;
+        if (activeGlyph) triggerImpulse(0.95, false);
+      }
+      if (activeGlyph) {
+        glyphAge += dt;
+      }
+
+      // Smooth damped Spring update
+      const force = -190 * sqPos - 14 * sqVel;
+      sqVel += force * dt;
+      sqPos += sqVel * dt;
+      if (pulseProgress < 1) {
+        pulseProgress = Math.min(1, pulseProgress + dt * 2.1);
+      }
+
+      // Exponentially smoothed cursor gaze
+      look[0] = damp(look[0], pointerTarget[0], 10, dt);
+      look[1] = damp(look[1], pointerTarget[1], 10, dt);
+
+      // Smooth eyelid blink cycle
+      let openEye = 1;
+      if (blinkTimer < 0 && t >= nextBlinkAt) {
+        blinkTimer = 0;
+      }
+      if (blinkTimer >= 0) {
+        blinkTimer += dt;
+        const p = blinkTimer / 0.18;
+        if (p >= 1) {
+          blinkTimer = -1;
+          nextBlinkAt = t + 3.4 + (t % 2.1);
+        } else {
+          openEye = Math.abs(Math.cos(p * Math.PI));
+        }
+      }
+
       const palette = LED_PALETTES[activeState] || LED_PALETTES.standby;
 
-      const targetReticle = activeForm === "reticle" ? 1 : 0;
-      const targetSearch = activeForm === "search" ? 1 : 0;
-      const blendRate = Math.min(1, dt * 11);
-      morphReticle += (targetReticle - morphReticle) * blendRate;
-      morphSearch += (targetSearch - morphSearch) * blendRate;
+      // Exponentially smoothed morph weights (frame-rate independent)
+      morphReticle = damp(morphReticle, activeForm === "reticle" ? 1 : 0, 12, dt);
+      morphSearch = damp(morphSearch, activeForm === "search" ? 1 : 0, 12, dt);
+      morphBars = damp(morphBars, activeForm === "bars" ? 1 : 0, 12, dt);
 
       const speechWave =
         activeState === "speaking"
@@ -321,7 +473,7 @@ export default function VortexCoreCanvas({
             ? 0.25 + 0.2 * Math.abs(Math.sin(t * 4.5))
             : 0;
       const targetLevel = clamp(Math.max(rawLevel || 0, speechWave), 0, 1);
-      smoothLevel += (targetLevel - smoothLevel) * Math.min(1, dt * 14);
+      smoothLevel = damp(smoothLevel, targetLevel, 16, dt);
 
       const spinRate =
         activeState === "thinking"
@@ -329,7 +481,7 @@ export default function VortexCoreCanvas({
           : activeState === "warning"
             ? 1.15
             : activeState === "speaking"
-              ? 0.65
+              ? 0.68
               : 0.34;
       spin += spinRate * dt;
 
@@ -339,37 +491,45 @@ export default function VortexCoreCanvas({
       const cy = (rows - 1) / 2;
       const rad = cols * 0.38;
 
-      const altWeight = Math.max(morphReticle, morphSearch);
-      const sphereWeight = clamp(1 - altWeight * 0.86, 0.14, 1);
+      const altWeight = clamp(Math.max(morphReticle, morphSearch, morphBars), 0, 1);
+      const sphereWeight = clamp(1 - altWeight * 0.9, 0.1, 1);
 
-      drawSphere(cx, cy, rad, activeState, sphereWeight);
-      drawReticle(cx, cy, rad, morphReticle);
+      drawSphere(cx, cy, rad, activeState, sphereWeight, openEye);
+      drawReticle(cx, cy, rad, morphReticle, openEye);
       drawSearchRadar(cx, cy, rad, morphSearch);
+      drawEqualizerBars(cx, cy, rad, morphBars);
+      drawShockwave(cx, cy, rad);
       if (activeGlyph) {
-        drawReadoutBadge(activeGlyph);
+        drawReadoutBadge(activeGlyph, glyphAge);
       }
 
       ctx.save();
       ctx.scale(dpr, dpr);
       ctx.clearRect(0, 0, size, size);
 
+      // Single fast ambient radial phosphor aura behind LED matrix (replaces expensive 500x shadowBlur calls!)
+      const centerPx = size * 0.5;
+      const glowRadius = size * (0.44 + smoothLevel * 0.1);
+      const aura = ctx.createRadialGradient(centerPx, centerPx, size * 0.05, centerPx, centerPx, glowRadius);
+      aura.addColorStop(0, `${palette[3]}30`);
+      aura.addColorStop(0.55, `${palette[2]}14`);
+      aura.addColorStop(1, "transparent");
+      ctx.fillStyle = aura;
+      ctx.fillRect(0, 0, size, size);
+
       const offsetX = (size - cols * gridPx) / 2;
       const offsetY = (size - rows * gridPx) / 2;
 
-      for (let row = 0; row < rows; row += 1) {
-        const yPos = offsetY + row * gridPx;
-        for (let col = 0; col < cols; col += 1) {
-          const lv = buffer[row * cols + col];
-          if (!lv) continue;
-          ctx.fillStyle = palette[lv - 1];
-          const xPos = offsetX + col * gridPx;
-          if (lv >= 4) {
-            ctx.shadowColor = palette[3];
-            ctx.shadowBlur = lv === 5 ? 6 : 3;
-          } else {
-            ctx.shadowBlur = 0;
+      // Batch by level (only 5 fillStyle switches instead of 500 shadowBlur switches = locked 60fps)
+      for (let lv = 1; lv <= 5; lv += 1) {
+        ctx.fillStyle = palette[lv - 1];
+        for (let row = 0; row < rows; row += 1) {
+          const yPos = offsetY + row * gridPx;
+          const rowBase = row * cols;
+          for (let col = 0; col < cols; col += 1) {
+            if (buffer[rowBase + col] !== lv) continue;
+            ctx.fillRect(offsetX + col * gridPx, yPos, dotPx, dotPx);
           }
-          ctx.fillRect(xPos, yPos, dotPx, dotPx);
         }
       }
 
@@ -378,14 +538,22 @@ export default function VortexCoreCanvas({
     };
 
     rafId = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(rafId);
-  }, [size]);
+    return () => {
+      cancelAnimationFrame(rafId);
+      if (interactive && typeof window !== "undefined") {
+        window.removeEventListener("pointermove", onPointerMove);
+        canvas.removeEventListener("pointerdown", onPointerDown);
+      }
+    };
+  }, [size, interactive]);
 
   return (
     <canvas
       ref={canvasRef}
+      width={size}
+      height={size}
       style={{ width: size, height: size }}
-      className={`pointer-events-none select-none ${className}`}
+      className={`block shrink-0 ${className}`}
       aria-hidden="true"
     />
   );

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AnimatePresence, motion } from "framer-motion";
 import {
   ArrowUp,
   Cpu,
@@ -1199,25 +1200,32 @@ export default function DesktopChatPage() {
           ) : null}
 
           <div className="space-y-2 px-6 pt-3">
-            {proactiveToast ? (
-              <div
-                style={{ "--bc": "#78ffe2", "--fill": "rgba(7, 26, 28, 0.96)" }}
-                className="px dissolve-in flex items-center justify-between gap-3 px-4 py-2 text-xs text-[#e8fffa]"
-              >
-                <div className="flex min-w-0 items-center gap-2.5">
-                  <span className="px-led on shrink-0" />
-                  <span className="font-bold text-[#78ffe2]">{proactiveToast.title || "VORTEX"}:</span>
-                  <span className="truncate text-[#b4d8d1]">{proactiveToast.message}</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setProactiveToast(null)}
-                  className="px px-btn shrink-0 px-2.5 py-0.5 text-[10px]"
+            <AnimatePresence>
+              {proactiveToast ? (
+                <motion.div
+                  key={proactiveToast.id || proactiveToast.message}
+                  initial={{ opacity: 0, y: -8, scale: 0.97 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: -6, scale: 0.97 }}
+                  transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+                  style={{ "--bc": "#78ffe2", "--fill": "rgba(7, 26, 28, 0.96)" }}
+                  className="px flex items-center justify-between gap-3 px-4 py-2 text-xs text-[#e8fffa]"
                 >
-                  Dismiss
-                </button>
-              </div>
-            ) : null}
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <span className="px-led on shrink-0" />
+                    <span className="font-bold text-[#78ffe2]">{proactiveToast.title || "VORTEX"}:</span>
+                    <span className="truncate text-[#b4d8d1]">{proactiveToast.message}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setProactiveToast(null)}
+                    className="px px-btn shrink-0 px-2.5 py-0.5 text-[10px]"
+                  >
+                    Dismiss
+                  </button>
+                </motion.div>
+              ) : null}
+            </AnimatePresence>
             <InlineNotice
               message={error}
               onDismiss={clearError}
@@ -1270,14 +1278,15 @@ export default function DesktopChatPage() {
                   </div>
 
                   <div className="mt-4 grid gap-2.5 border-t border-dashed border-[#1d4a48] pt-4 sm:grid-cols-2">
-                    {CAPABILITY_CARDS.map((card) => {
+                    {CAPABILITY_CARDS.map((card, cardIdx) => {
                       const Icon = card.icon;
                       return (
                         <button
                           key={card.title}
                           type="button"
+                          style={{ "--i": cardIdx }}
                           onClick={() => sendPrompt(card.prompt)}
-                          className="px px-card group p-3.5 text-left transition hover:-translate-y-0.5"
+                          className="px px-card vortex-stagger group p-3.5 text-left transition hover:-translate-y-0.5"
                         >
                           <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-[0.06em] text-[#78ffe2] group-hover:text-[#a8ffed]">
                             <Icon className="h-3.5 w-3.5" />
@@ -1309,18 +1318,21 @@ export default function DesktopChatPage() {
                 ))
               )}
 
-              {liveActivity ? (
-                <CommandActivityBox activity={liveActivity} onDismiss={dismissActivity} />
-              ) : showThinking ? (
-                <CommandActivityBox
-                  activity={{
-                    phase: "thinking",
-                    form: "sphere",
-                    label: "Thinking...",
-                    detail: "Analyzing your request",
-                  }}
-                />
-              ) : null}
+              <AnimatePresence mode="popLayout">
+                {liveActivity ? (
+                  <CommandActivityBox key="live-act" activity={liveActivity} onDismiss={dismissActivity} />
+                ) : showThinking ? (
+                  <CommandActivityBox
+                    key="thinking-act"
+                    activity={{
+                      phase: "thinking",
+                      form: "sphere",
+                      label: "Thinking...",
+                      detail: "Analyzing your request",
+                    }}
+                  />
+                ) : null}
+              </AnimatePresence>
             </div>
           </div>
 

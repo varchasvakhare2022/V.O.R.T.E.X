@@ -75,16 +75,29 @@ function inferInitialActivity(content) {
   const q = String(content || "").trim();
   const low = q.toLowerCase();
   const isSearch = /\b(search|google|look up|find online|news|price|weather|wikipedia|latest|who is|what is|explain)\b/.test(low);
-  const isAction = /\b(open|launch|close|click|press|type|scroll|volume|brightness|battery|ram|window|screenshot|screen)\b/.test(low);
+  const isTelemetryOrAudio = /\b(volume|mute|unmute|brightness|music|song|track|battery|ram|cpu|disk)\b/.test(low);
+  const isAction = /\b(open|launch|close|click|press|type|scroll|window|screenshot|screen)\b/.test(low);
+  const form = isSearch ? "search" : isTelemetryOrAudio ? "bars" : isAction ? "reticle" : "sphere";
+  const kind = isSearch ? "web" : isTelemetryOrAudio || isAction ? "app" : "thought";
+  const label = isSearch
+    ? "Searching the web"
+    : isTelemetryOrAudio
+      ? "Modulating system & hardware"
+      : isAction
+        ? "Driving desktop pipeline"
+        : "Thinking...";
   return {
     active: true,
-    phase: isSearch ? "tool_start" : "thinking",
-    form: isSearch ? "search" : isAction ? "reticle" : "sphere",
-    kind: isSearch ? "web" : isAction ? "app" : "thought",
+    phase: isSearch || isTelemetryOrAudio || isAction ? "tool_start" : "thinking",
+    form,
+    kind,
     glyph: isSearch ? "bolt" : null,
-    label: isSearch ? "Searching the web" : isAction ? "Driving desktop pipeline" : "Thinking...",
+    label,
     detail: q.slice(0, 120),
-    steps: isSearch || isAction ? [{ index: 0, label: isSearch ? "Searching the web" : "Driving command", detail: q.slice(0, 90), state: "now" }] : [],
+    steps:
+      isSearch || isTelemetryOrAudio || isAction
+        ? [{ index: 0, label, detail: q.slice(0, 90), state: "now" }]
+        : [],
     sources: [],
     startedAt: Date.now(),
     doneAt: null,

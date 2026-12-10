@@ -1,8 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import json
 from pathlib import Path
-from typing import Iterable
+import re
+import threading
+import time
+from typing import Iterable, Iterator
 
 import requests
 from django.conf import settings
@@ -10,6 +14,7 @@ from django.conf import settings
 from vortex.core.memory import MemoryManager
 from vortex.core.personality import PersonalityProfile
 
+from .proactive import get_proactive_engine, parse_reminder_request
 from .rag import EmbeddingService, RetrievalService, RetrievedMemory
 from .tools import ToolRegistry, ToolResult
 from .tools.desktop_app_control import APP_CATALOG
@@ -148,6 +153,7 @@ class AssistantReply:
     source: str
     retrieved_memories: list[RetrievedMemory]
     tool_results: list[ToolResult]
+    confirmation_pending: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -167,6 +173,11 @@ class BaseLLMProvider:
 
     def generate(self, system_prompt: str, prompt: str) -> str:
         raise NotImplementedError
+
+    def generate_stream(self, system_prompt: str, prompt: str) -> Iterator[str]:
+        text = self.generate(system_prompt, prompt)
+        if text:
+            yield text
 
 
 class OllamaProvider(BaseLLMProvider):
@@ -195,6 +206,37 @@ class OllamaProvider(BaseLLMProvider):
         )
         response.raise_for_status()
         return (response.json().get("response") or "").strip()
+
+    def generate_stream(self, system_prompt: str, prompt: str) -> Iterator[str]:
+        with requests.post(
+            f"{self.base_url}/api/generate",
+            json={
+                "model": self.model,
+                "system": system_prompt,
+                "prompt": prompt,
+                "stream": True,
+                "keep_alive": "15m",
+                "options": {
+                    "temperature": 0.2,
+                    "num_ctx": 2048,
+                },
+            },
+            stream=True,
+            timeout=self.timeout,
+        ) as response:
+            response.raise_for_status()
+            for raw_line in response.iter_lines(decode_unicode=True):
+                if not raw_line:
+                    continue
+                try:
+                    chunk = json.loads(raw_line)
+                except ValueError:
+                    continue
+                token = chunk.get("response") or ""
+                if token:
+                    yield token
+                if chunk.get("done"):
+                    break
 
 
 class OpenAIProvider(BaseLLMProvider):
@@ -239,11 +281,12 @@ ACTION_DIRECT_TOOLS = {
     "browser_automation",
     "screen_observer",
     "meeting_agent",
+    "workflow_engine",
 }
 
 
 class AssistantService:
-    """Central assistant brain with retrieval-augmented memory and external tools."""
+    """Central assistant brain with retrieval-augmented memory, tools, reminders, and streaming."""
 
     def __init__(self) -> None:
         self.personality = PersonalityProfile(owner_name=settings.VORTEX_OWNER_NAME)
@@ -253,8 +296,10 @@ class AssistantService:
         self.tool_registry = ToolRegistry()
         self.provider = self._build_provider()
         self.system_prompt = VORTEX_SYSTEM_PROMPT
+        self._pending_lock = threading.Lock()
+        self._pending_actions: dict[str, dict] = {}
 
-    def build_reply(
+    def _prepare_reply_context(
         self,
         *,
         user_text: str,
@@ -265,19 +310,24 @@ class AssistantService:
         memory_enabled: bool = True,
         memory_scope: str = "session",
         exclude_message_ids: Iterable[int] | None = None,
-    ) -> AssistantReply:
+    ) -> tuple[AssistantReply | None, dict]:
+        get_proactive_engine().note_user_activity()
         normalized = user_text.strip()
         lowered = normalized.lower()
         language_profile = self._resolve_response_language(normalized, lowered)
         intent_profile = self._infer_prompt_intent(normalized, lowered)
 
+        conf_reply = self._handle_confirmation_reply(lowered, user_id=user_id, language_profile=language_profile)
+        if conf_reply is not None:
+            return conf_reply, {}
+
         memory_command_response = self._handle_memory_commands(normalized, lowered)
         if memory_command_response is not None:
-            return memory_command_response
+            return memory_command_response, {}
 
         datetime_reply = self._handle_datetime_queries(lowered, language_profile)
         if datetime_reply is not None:
-            return datetime_reply
+            return datetime_reply, {}
 
         preselected_tools = self.tool_registry.choose_tools(normalized)
         is_direct_action = any(name in ACTION_DIRECT_TOOLS for name in preselected_tools)
@@ -299,10 +349,26 @@ class AssistantService:
             except Exception:
                 retrieved_memories = []
 
+        llm_planner_fn = self.provider.generate if self.provider is not None else None
         tool_results = self.tool_registry.execute(
             query=normalized,
             retrieved_memories=retrieved_memories if retrieved_memories else None,
+            llm_generate_fn=llm_planner_fn,
         )
+
+        # Register pending confirmation action if any policy-gated tool paused for approval
+        pending_conf = self._capture_pending_confirmation(user_id=user_id, tool_results=tool_results)
+        if pending_conf is not None:
+            return (
+                AssistantReply(
+                    content=f"Confirmation required before running '{pending_conf['query']}'. Say 'confirm' or click Approve, or say 'cancel' to abort.",
+                    source="policy_confirmation",
+                    retrieved_memories=retrieved_memories,
+                    tool_results=tool_results,
+                    confirmation_pending=pending_conf,
+                ),
+                {},
+            )
 
         direct_tool_reply = self._compose_direct_tool_reply(
             normalized,
@@ -310,19 +376,25 @@ class AssistantService:
             language_profile,
         )
         if direct_tool_reply:
-            return AssistantReply(
-                content=direct_tool_reply,
-                source="tool_direct",
-                retrieved_memories=retrieved_memories,
-                tool_results=tool_results,
+            return (
+                AssistantReply(
+                    content=direct_tool_reply,
+                    source="tool_direct",
+                    retrieved_memories=retrieved_memories,
+                    tool_results=tool_results,
+                ),
+                {},
             )
 
         if intent_profile.name == "action_request" and not tool_results:
-            return AssistantReply(
-                content=self._compose_unimplemented_action_reply(normalized, language_profile),
-                source="action_guardrail",
-                retrieved_memories=retrieved_memories,
-                tool_results=tool_results,
+            return (
+                AssistantReply(
+                    content=self._compose_unimplemented_action_reply(normalized, language_profile),
+                    source="action_guardrail",
+                    retrieved_memories=retrieved_memories,
+                    tool_results=tool_results,
+                ),
+                {},
             )
 
         prompt = self._build_prompt(
@@ -336,6 +408,42 @@ class AssistantService:
             retrieved_memories=retrieved_memories,
             tool_results=tool_results,
         )
+        return None, {
+            "normalized": normalized,
+            "retrieved_memories": retrieved_memories,
+            "tool_results": tool_results,
+            "prompt": prompt,
+        }
+
+    def build_reply(
+        self,
+        *,
+        user_text: str,
+        history: Iterable[dict[str, str]],
+        user_id: str,
+        conversation_id: int | None,
+        mode: str = "general",
+        memory_enabled: bool = True,
+        memory_scope: str = "session",
+        exclude_message_ids: Iterable[int] | None = None,
+    ) -> AssistantReply:
+        ready, ctx = self._prepare_reply_context(
+            user_text=user_text,
+            history=history,
+            user_id=user_id,
+            conversation_id=conversation_id,
+            mode=mode,
+            memory_enabled=memory_enabled,
+            memory_scope=memory_scope,
+            exclude_message_ids=exclude_message_ids,
+        )
+        if ready is not None:
+            return ready
+
+        normalized = ctx["normalized"]
+        retrieved_memories = ctx["retrieved_memories"]
+        tool_results = ctx["tool_results"]
+        prompt = ctx["prompt"]
 
         if self.provider is not None:
             try:
@@ -365,6 +473,149 @@ class AssistantService:
             retrieved_memories=retrieved_memories,
             tool_results=tool_results,
         )
+
+    def stream_reply(
+        self,
+        *,
+        user_text: str,
+        history: Iterable[dict[str, str]],
+        user_id: str,
+        conversation_id: int | None,
+        mode: str = "general",
+        memory_enabled: bool = True,
+        memory_scope: str = "session",
+        exclude_message_ids: Iterable[int] | None = None,
+    ) -> Iterator[dict]:
+        """Yield incremental {'type':'delta','text':...} events followed by {'type':'done','reply':AssistantReply}."""
+        ready, ctx = self._prepare_reply_context(
+            user_text=user_text,
+            history=history,
+            user_id=user_id,
+            conversation_id=conversation_id,
+            mode=mode,
+            memory_enabled=memory_enabled,
+            memory_scope=memory_scope,
+            exclude_message_ids=exclude_message_ids,
+        )
+        if ready is not None:
+            if ready.content:
+                yield {"type": "delta", "text": ready.content}
+            yield {"type": "done", "reply": ready}
+            return
+
+        normalized = ctx["normalized"]
+        retrieved_memories = ctx["retrieved_memories"]
+        tool_results = ctx["tool_results"]
+        prompt = ctx["prompt"]
+
+        if self.provider is not None:
+            chunks: list[str] = []
+            try:
+                for token in self.provider.generate_stream(self.system_prompt, prompt):
+                    chunks.append(token)
+                    yield {"type": "delta", "text": token}
+                full_text = "".join(chunks).strip()
+                if full_text:
+                    final_text = self._postprocess_model_reply(full_text, normalized, tool_results)
+                    yield {
+                        "type": "done",
+                        "reply": AssistantReply(
+                            content=final_text,
+                            source=self.provider.name,
+                            retrieved_memories=retrieved_memories,
+                            tool_results=tool_results,
+                        ),
+                    }
+                    return
+            except Exception:
+                if chunks:
+                    partial = self._postprocess_model_reply("".join(chunks), normalized, tool_results)
+                    yield {
+                        "type": "done",
+                        "reply": AssistantReply(
+                            content=partial,
+                            source=self.provider.name,
+                            retrieved_memories=retrieved_memories,
+                            tool_results=tool_results,
+                        ),
+                    }
+                    return
+
+        fallback = self._compose_offline_tool_fallback(tool_results) or self.personality.chat_reply(normalized)
+        source = "tool_fallback" if self._compose_offline_tool_fallback(tool_results) else "personality_fallback"
+        if fallback:
+            yield {"type": "delta", "text": fallback}
+        yield {
+            "type": "done",
+            "reply": AssistantReply(
+                content=fallback,
+                source=source,
+                retrieved_memories=retrieved_memories,
+                tool_results=tool_results,
+            ),
+        }
+
+    def _capture_pending_confirmation(self, *, user_id: str, tool_results: list[ToolResult]) -> dict | None:
+        for res in tool_results:
+            item = res.data[0] if res.data and isinstance(res.data[0], dict) else {}
+            if item.get("needs_confirmation"):
+                entry = {
+                    "tool_name": item.get("tool_name") or res.name,
+                    "query": item.get("query") or "",
+                    "reasons": item.get("reasons") or [],
+                    "created_at": time.time(),
+                }
+                if entry["query"]:
+                    with self._pending_lock:
+                        self._pending_actions[user_id] = entry
+                    return entry
+        return None
+
+    def _handle_confirmation_reply(
+        self,
+        lowered: str,
+        *,
+        user_id: str,
+        language_profile: ResponseLanguageProfile,
+    ) -> AssistantReply | None:
+        clean = lowered.strip(" .,!?;:\"'")
+        with self._pending_lock:
+            pending = self._pending_actions.get(user_id)
+            if pending and (time.time() - float(pending.get("created_at", 0))) > 120.0:
+                self._pending_actions.pop(user_id, None)
+                pending = None
+
+        if pending is None:
+            return None
+
+        approve_tokens = {"confirm", "yes", "yes confirm", "yes proceed", "approve", "go ahead", "do it", "proceed", "haan", "haan karo"}
+        cancel_tokens = {"cancel", "no", "abort", "stop", "never mind", "nevermind", "mat karo", "nahi"}
+
+        if clean in cancel_tokens:
+            with self._pending_lock:
+                self._pending_actions.pop(user_id, None)
+            return AssistantReply(
+                content="Cancelled the pending action.",
+                source="policy_cancelled",
+                retrieved_memories=[],
+                tool_results=[],
+            )
+
+        if clean in approve_tokens:
+            with self._pending_lock:
+                entry = self._pending_actions.pop(user_id, None)
+            if entry is None:
+                return None
+            result = self.tool_registry.execute_confirmed(tool_name=entry["tool_name"], query=entry["query"])
+            reply_text = self._format_single_direct_tool(entry["query"], result, language_profile) or result.summary
+            return AssistantReply(
+                content=reply_text,
+                source="tool_confirmed",
+                retrieved_memories=[],
+                tool_results=[result],
+            )
+
+        return None
 
     def _should_use_retrieval_for_intent(self, intent_profile: PromptIntentProfile) -> bool:
         return intent_profile.name not in {
@@ -479,6 +730,49 @@ class AssistantService:
         return PromptIntentProfile(name="general")
 
     def _handle_memory_commands(self, normalized: str, lowered: str) -> AssistantReply | None:
+        if any(
+            phrase in lowered
+            for phrase in ("list reminder", "show reminder", "upcoming reminder", "my reminders", "what reminders")
+        ):
+            reminders = get_proactive_engine().list_reminders(include_fired=False)
+            if not reminders:
+                return AssistantReply(
+                    content="You have no active upcoming reminders.",
+                    source="proactive_reminder_list",
+                    retrieved_memories=[],
+                    tool_results=[],
+                )
+            lines = [f"#{r.id} at {r.due_label} — {r.text}" for r in reminders]
+            return AssistantReply(
+                content="Upcoming reminders:\n" + "\n".join(lines),
+                source="proactive_reminder_list",
+                retrieved_memories=[],
+                tool_results=[],
+            )
+
+        cancel_rem = re.match(r"^(?:cancel|delete|remove)\s+reminder\s+#?(\d+)\b", lowered)
+        if cancel_rem:
+            rid = int(cancel_rem.group(1))
+            removed = get_proactive_engine().delete_reminder(rid)
+            return AssistantReply(
+                content=f"Cancelled reminder #{rid}." if removed else f"Could not find reminder #{rid}.",
+                source="proactive_reminder_delete",
+                retrieved_memories=[],
+                tool_results=[],
+            )
+
+        parsed_rem = parse_reminder_request(normalized)
+        if parsed_rem is not None:
+            subject, trigger_at, due_label = parsed_rem
+            rem = get_proactive_engine().add_reminder(subject, trigger_at, due_label)
+            self.memory.add(f"{subject} (reminder at {due_label})", category="reminder")
+            return AssistantReply(
+                content=f"Got it — I'll remind you at {due_label} (#{rem.id}): {subject}.",
+                source="proactive_reminder_store",
+                retrieved_memories=[],
+                tool_results=[],
+            )
+
         remember_prefixes = (
             "remember that",
             "remember ",
@@ -784,16 +1078,17 @@ class AssistantService:
             step_lines: list[str] = []
             seen: set[str] = set()
             for t in actionable_results:
-                part = (self._format_single_direct_tool(t, language_profile) or t.summary or "").strip()
+                part = (self._format_single_direct_tool(user_text, t, language_profile) or t.summary or "").strip()
                 if part and part not in seen:
                     seen.add(part)
                     step_lines.append(part)
             return " ".join(step_lines)
 
-        return self._format_single_direct_tool(actionable_results[0], language_profile)
+        return self._format_single_direct_tool(user_text, actionable_results[0], language_profile)
 
     def _format_single_direct_tool(
         self,
+        user_text: str,
         primary: ToolResult,
         language_profile: ResponseLanguageProfile,
     ) -> str | None:
@@ -801,6 +1096,8 @@ class AssistantService:
             return primary.summary if primary.success else f"I couldn't complete that system action. {primary.error or primary.summary}"
         if primary.name == "system_health":
             return self._compose_system_health_reply(primary)
+        if primary.name == "workflow_engine":
+            return primary.summary if primary.success else (primary.error or primary.summary)
         if primary.name == "desktop_app_control":
             return self._compose_desktop_app_tool_reply(primary, language_profile)
         if primary.name == "desktop_input_control":
@@ -808,7 +1105,7 @@ class AssistantService:
         if primary.name == "window_manager":
             return self._compose_window_manager_tool_reply(primary, language_profile)
         if primary.name == "screen_observer":
-            return self._compose_screen_observer_tool_reply(primary, language_profile)
+            return self._compose_screen_observer_tool_reply(user_text, primary, language_profile)
         if primary.name == "browser_automation":
             return self._compose_browser_tool_reply(primary, language_profile)
         if primary.name == "meeting_agent":
@@ -1022,26 +1319,47 @@ class AssistantService:
 
     def _compose_screen_observer_tool_reply(
         self,
+        user_text: str,
         tool_result: ToolResult,
         language_profile: ResponseLanguageProfile,
-    ) -> str:
+    ) -> str | None:
         item = tool_result.data[0] if tool_result.data else {}
         title = item.get("active_window_title") or "unknown"
         width = item.get("screen_width")
         height = item.get("screen_height")
         screenshot_path = item.get("screenshot_path")
+        ocr_text = (item.get("ocr_text") or "").strip()
+        vision_analysis = (item.get("vision_analysis") or "").strip()
 
-        if language_profile.style == "hinglish":
+        if vision_analysis:
+            return vision_analysis
+
+        lowered = user_text.lower()
+        wants_screen_reading = any(
+            q in lowered
+            for q in ("what is on", "what's on", "whats on", "read ", "error", "explain", "summarize", "describe", "check screen")
+        )
+        if wants_screen_reading and (ocr_text or item.get("visible_controls")):
+            if self.provider is not None:
+                # Let the LLM synthesize the active window, UI controls, and Windows OCR screen text
+                return None
+            preview = ocr_text[:700]
+            return f"Active window `{title}` ({width}x{height}). Screen OCR text:\n{preview}" if preview else f"Active window `{title}` ({width}x{height})."
+
+        if language_profile.style in {"hinglish", "hindi"}:
+            base = f"Screen {width}x{height} hai, aur active window `{title}` hai."
             if screenshot_path:
-                return f"Screen {width}x{height} hai, abhi active window `{title}` hai, aur maine current screen capture `{screenshot_path}` par save ki hai."
-            return f"Screen {width}x{height} hai, aur abhi active window `{title}` hai."
-        if language_profile.style == "hindi":
-            if screenshot_path:
-                return f"Screen {width}x{height} hai, abhi active window `{title}` hai, aur maine current screen capture `{screenshot_path}` par save ki hai."
-            return f"Screen {width}x{height} hai, aur abhi active window `{title}` hai."
+                base += f" Screenshot `{screenshot_path}` par save kiya."
+            if ocr_text:
+                base += f"\n\nOCR snippet: {ocr_text[:280]}"
+            return base
+
+        base = f"Your screen is {width}x{height} with active window `{title}`."
         if screenshot_path:
-            return f"Your screen is {width}x{height}, the active window is `{title}`, and I saved a current screen capture at `{screenshot_path}`."
-        return f"Your screen is {width}x{height}, and the active window is `{title}`."
+            base += f" Saved capture at `{screenshot_path}`."
+        if ocr_text:
+            base += f"\n\nDetected on screen: {ocr_text[:280]}"
+        return base
 
     def _compose_browser_tool_reply(
         self,
@@ -1657,10 +1975,22 @@ USER:
                 details.append(f"allowed_apps={', '.join(item['allowed_apps'])}")
             return [", ".join(details)]
 
+        if tool_name == "screen_observer":
+            title = item.get("active_window_title") or "unknown"
+            controls = item.get("visible_controls") or []
+            ocr_text = (item.get("ocr_text") or "").strip()
+            parts = [f"- active_window={title}"]
+            if controls:
+                parts.append(f"- visible_controls={', '.join(str(c) for c in controls[:18])}")
+            if ocr_text:
+                parts.append(f"- screen_ocr_text:\n{ocr_text[:2400]}")
+            return parts
+
         title = item.get("title") or item.get("kind") or "Item"
         snippet = item.get("snippet") or item.get("content") or ""
         url = item.get("url") or ""
-        line = f"- {title}: {snippet[:400]}"
+        limit = 2600 if tool_name in {"document_reader", "code_repo_reader", "url_reader"} else 400
+        line = f"- {title}: {snippet[:limit]}"
         if url:
             line += f" | {url}"
         return [line]

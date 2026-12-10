@@ -37,7 +37,7 @@ class PolicyDecision:
 class Phase1Policy:
     """Applies simple safety rules for desktop-agent actions."""
 
-    def evaluate(self, *, query: str, tool_name: str) -> PolicyDecision:
+    def evaluate(self, *, query: str, tool_name: str, confirmed: bool = False) -> PolicyDecision:
         lowered = query.lower()
 
         blocked_reasons = [
@@ -59,7 +59,7 @@ class Phase1Policy:
             for pattern in HIGH_RISK_AUTOMATION_PATTERNS
             if pattern in lowered
         ]
-        if confirmation_reasons:
+        if confirmation_reasons and not confirmed:
             return PolicyDecision(
                 allowed=True,
                 requires_confirmation=True,

@@ -10,6 +10,7 @@ const OLLAMA_ORIGIN = "http://127.0.0.1:11434";
 const REQUIRED_API_VERSION = 3;
 
 let mainWindow = null;
+let orbWindow = null;
 let tray = null;
 let backendProcess = null;
 let backendStartedByElectron = false;
@@ -17,7 +18,17 @@ let ollamaProcess = null;
 let ollamaStartedByElectron = false;
 let isQuitting = false;
 let isLocked = true;
+let orbEnabled = true;
+let orbPinnedAlways = false;
 let latestSecurityStatus = null;
+let latestOrbState = {
+  coreState: "standby",
+  audioLevel: 0,
+  isSpeaking: false,
+  alwaysOnMic: true,
+  sentinelLabel: "Always listening",
+  toast: null,
+};
 let pollTimer = null;
 let blurRefocusTimer = null;
 const coverWindows = new Map();
@@ -405,7 +416,97 @@ function applyWindowLockMode(locked, force = false) {
   }
 
   syncCoverWindows(isLocked);
+  syncOrbVisibility();
   updateTrayMenu();
+}
+
+function focusMainWindowHelper() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+  syncOrbVisibility();
+}
+
+function syncOrbVisibility() {
+  if (!orbWindow || orbWindow.isDestroyed()) return;
+  if (isLocked || !orbEnabled) {
+    if (orbWindow.isVisible()) orbWindow.hide();
+    return;
+  }
+  const mainHiddenOrUnfocused =
+    !mainWindow ||
+    mainWindow.isDestroyed() ||
+    !mainWindow.isVisible() ||
+    mainWindow.isMinimized() ||
+    !mainWindow.isFocused();
+  const shouldShow = Boolean(orbPinnedAlways || mainHiddenOrUnfocused);
+  if (shouldShow) {
+    orbWindow.setAlwaysOnTop(true, "floating");
+    if (!orbWindow.isVisible()) {
+      orbWindow.showInactive();
+    }
+    orbWindow.webContents.send("vortex:orb-state-push", latestOrbState);
+  } else if (orbWindow.isVisible()) {
+    orbWindow.hide();
+  }
+}
+
+function createOrbWindow() {
+  if (orbWindow && !orbWindow.isDestroyed()) return orbWindow;
+  const workArea = screen.getPrimaryDisplay().workArea;
+  const width = 296;
+  const height = 112;
+  const x = Math.max(workArea.x + 12, workArea.x + workArea.width - width - 18);
+  const y = Math.max(workArea.y + 12, workArea.y + workArea.height - height - 18);
+
+  orbWindow = new BrowserWindow({
+    x,
+    y,
+    width,
+    height,
+    frame: false,
+    transparent: true,
+    backgroundColor: "#00000000",
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    hasShadow: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    show: false,
+    type: "toolbar",
+    webPreferences: {
+      preload: path.join(__dirname, "preload.cjs"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+  orbWindow.setAlwaysOnTop(true, "floating");
+  orbWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+
+  if (isDev) {
+    const devOrbUrl = new URL("#/orb", process.env.VITE_DEV_SERVER_URL).toString();
+    orbWindow.loadURL(devOrbUrl);
+  } else {
+    orbWindow.loadFile(path.join(__dirname, "..", "dist", "index.html"), { hash: "orb" });
+  }
+
+  orbWindow.webContents.on("did-finish-load", () => {
+    if (orbWindow && !orbWindow.isDestroyed()) {
+      orbWindow.webContents.send("vortex:orb-state-push", latestOrbState);
+      syncOrbVisibility();
+    }
+  });
+
+  orbWindow.on("close", (event) => {
+    if (isQuitting) return;
+    event.preventDefault();
+    orbWindow.hide();
+  });
+
+  return orbWindow;
 }
 
 function updateTrayMenu() {
@@ -420,11 +521,29 @@ function updateTrayMenu() {
     {
       label: "Open VORTEX Window",
       click: () => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          if (mainWindow.isMinimized()) mainWindow.restore();
-          mainWindow.show();
-          mainWindow.focus();
-        }
+        focusMainWindowHelper();
+      },
+    },
+    {
+      label: "Floating Desktop Orb",
+      type: "checkbox",
+      checked: orbEnabled,
+      enabled: !isLocked,
+      click: (item) => {
+        orbEnabled = item.checked;
+        syncOrbVisibility();
+        updateTrayMenu();
+      },
+    },
+    {
+      label: "Pin Orb Always Visible",
+      type: "checkbox",
+      checked: orbPinnedAlways,
+      enabled: !isLocked && orbEnabled,
+      click: (item) => {
+        orbPinnedAlways = item.checked;
+        syncOrbVisibility();
+        updateTrayMenu();
       },
     },
     {
@@ -535,6 +654,7 @@ function createWindow(initialLocked = true) {
   });
 
   mainWindow.on("blur", () => {
+    syncOrbVisibility();
     if (!isLocked || isQuitting || !mainWindow || mainWindow.isDestroyed()) return;
     if (blurRefocusTimer) clearTimeout(blurRefocusTimer);
     blurRefocusTimer = setTimeout(() => {
@@ -547,12 +667,19 @@ function createWindow(initialLocked = true) {
     }, 120);
   });
 
+  mainWindow.on("focus", () => syncOrbVisibility());
+  mainWindow.on("show", () => syncOrbVisibility());
+  mainWindow.on("hide", () => syncOrbVisibility());
+  mainWindow.on("minimize", () => syncOrbVisibility());
+  mainWindow.on("restore", () => syncOrbVisibility());
+
   mainWindow.on("close", (event) => {
     if (isQuitting) return;
     event.preventDefault();
     if (!isLocked && mainWindow && !mainWindow.isDestroyed()) {
       // Minimize to tray instead of killing the 24/7 camera guardian
       mainWindow.hide();
+      syncOrbVisibility();
     }
   });
 
@@ -674,10 +801,43 @@ app.whenReady().then(async () => {
     app.quit();
     return true;
   });
+  ipcMain.on("vortex:orb-state", (_event, payload) => {
+    latestOrbState = { ...latestOrbState, ...(payload || {}) };
+    if (orbWindow && !orbWindow.isDestroyed()) {
+      orbWindow.webContents.send("vortex:orb-state-push", latestOrbState);
+    }
+  });
+  ipcMain.handle("vortex:orb-command", (_event, action) => {
+    if (action === "focus_main") {
+      focusMainWindowHelper();
+      return true;
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("vortex:orb-command-push", action);
+    }
+    return true;
+  });
+  ipcMain.handle("vortex:focus-main", () => {
+    focusMainWindowHelper();
+    return true;
+  });
+  ipcMain.handle("vortex:toggle-orb", (_event, visible) => {
+    if (typeof visible === "boolean") {
+      orbPinnedAlways = visible;
+      if (visible) orbEnabled = true;
+    } else {
+      orbPinnedAlways = !orbPinnedAlways;
+      if (orbPinnedAlways) orbEnabled = true;
+    }
+    syncOrbVisibility();
+    updateTrayMenu();
+    return { orbEnabled, orbPinnedAlways };
+  });
 
   isLocked = getInitialStartupLockHint();
   createTray();
   createWindow(isLocked);
+  createOrbWindow();
   applyWindowLockMode(isLocked, true);
 
   void ensureOllamaRunning();
@@ -716,6 +876,10 @@ app.on("before-quit", () => {
   isQuitting = true;
   if (pollTimer) clearInterval(pollTimer);
   if (blurRefocusTimer) clearTimeout(blurRefocusTimer);
+  if (orbWindow && !orbWindow.isDestroyed()) {
+    orbWindow.destroy();
+    orbWindow = null;
+  }
   syncCoverWindows(false);
   stopOwnedBackend();
   stopOwnedOllama();

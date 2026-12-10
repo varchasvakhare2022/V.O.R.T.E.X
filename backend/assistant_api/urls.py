@@ -4,6 +4,7 @@ from django.urls import path
 
 from .views import (
     AlwaysOnListenView,
+    ChatStreamView,
     ChatView,
     ConversationDetailView,
     ConversationListCreateView,
@@ -11,6 +12,8 @@ from .views import (
     HealthView,
     MemoryNotesView,
     MemorySearchView,
+    ProactiveEventsView,
+    RemindersView,
     SecurityEnrollBeginView,
     SecurityEnrollCompleteView,
     SecurityEnrollSampleView,
@@ -48,6 +51,10 @@ urlpatterns = [
         name="conversation-messages",
     ),
     path("chat/", ChatView.as_view(), name="chat"),
+    path("chat/stream/", ChatStreamView.as_view(), name="chat-stream"),
+    path("proactive/events/", ProactiveEventsView.as_view(), name="proactive-events"),
+    path("proactive/reminders/", RemindersView.as_view(), name="proactive-reminders"),
+    path("proactive/reminders/<str:reminder_id>/", RemindersView.as_view(), name="proactive-reminder-detail"),
     path("memory/search/", MemorySearchView.as_view(), name="memory-search"),
     path("memory/notes/", MemoryNotesView.as_view(), name="memory-notes"),
     path("speech/transcribe/", SpeechTranscriptionView.as_view(), name="speech-transcribe"),

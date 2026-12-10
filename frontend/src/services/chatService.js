@@ -36,6 +36,8 @@ function normalizeMessage(item, roleOverride, extras = {}) {
     source: extras.source || item?.metadata?.reply_source || "",
     toolResults: extras.toolResults || [],
     retrievedMemories: extras.retrievedMemories || [],
+    confirmationPending: extras.confirmationPending ?? item?.metadata?.confirmation_pending ?? null,
+    streaming: Boolean(extras.streaming),
   };
 }
 
@@ -67,6 +69,32 @@ export async function fetchMessages(conversationId) {
   return items.map((item) => normalizeMessage(item));
 }
 
+function formatChatPayload(data, fallbackTitle = "New conversation") {
+  const payload = data || {};
+  return {
+    conversation: normalizeConversation(
+      payload.conversation || { title: fallbackTitle },
+      fallbackTitle,
+    ),
+    userMessage: normalizeMessage(payload.user_message || { content: "" }, "user"),
+    assistantMessage: normalizeMessage(
+      payload.assistant_message ||
+        payload.reply ||
+        payload.message || {
+          content: "I received your message, but the backend did not return a formatted reply.",
+        },
+      "assistant",
+      {
+        source: payload.source || "",
+        toolResults: Array.isArray(payload.tool_results) ? payload.tool_results : [],
+        retrievedMemories: Array.isArray(payload.retrieved_memories) ? payload.retrieved_memories : [],
+        confirmationPending: payload.confirmation_pending || null,
+      },
+    ),
+    confirmationPending: payload.confirmation_pending || null,
+  };
+}
+
 export async function sendMessage({
   conversationId,
   content,
@@ -86,28 +114,95 @@ export async function sendMessage({
     message: content,
   });
 
-  const data = response.data || {};
+  return formatChatPayload(response.data, slugTitle(content));
+}
 
-  return {
-    conversation: normalizeConversation(
-      data.conversation || { id: conversationId, title: slugTitle(content) },
-      slugTitle(content),
-    ),
-    userMessage: normalizeMessage(data.user_message || { content }, "user"),
-    assistantMessage: normalizeMessage(
-      data.assistant_message ||
-        data.reply ||
-        data.message || {
-          content: "I received your message, but the backend did not return a formatted reply.",
-        },
-      "assistant",
-      {
-        source: data.source || "",
-        toolResults: Array.isArray(data.tool_results) ? data.tool_results : [],
-        retrievedMemories: Array.isArray(data.retrieved_memories) ? data.retrieved_memories : [],
-      },
-    ),
-  };
+export async function sendMessageStream({
+  conversationId,
+  content,
+  sessionId,
+  mode,
+  userId = "local-user",
+  memoryEnabled = true,
+  memoryScope = "session",
+  onStart,
+  onDelta,
+}) {
+  const baseUrl = String(http.defaults.baseURL || "http://127.0.0.1:8000/api").replace(/\/+$/, "");
+  const response = await fetch(`${baseUrl}/chat/stream/`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      conversation_id: conversationId,
+      user_id: userId,
+      session_id: sessionId,
+      mode,
+      memory_enabled: memoryEnabled,
+      memory_scope: memoryScope,
+      message: content,
+    }),
+  });
+
+  if (!response.ok) {
+    let detail = "Streaming request failed.";
+    try {
+      const errData = await response.json();
+      detail = errData?.detail || errData?.message || detail;
+    } catch {
+      // Ignore invalid JSON body
+    }
+    throw new Error(detail);
+  }
+
+  if (!response.body) {
+    return sendMessage({ conversationId, content, sessionId, mode, userId, memoryEnabled, memoryScope });
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let donePayload = null;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let nlIdx = buffer.indexOf("\n");
+    while (nlIdx !== -1) {
+      const line = buffer.slice(0, nlIdx).trim();
+      buffer = buffer.slice(nlIdx + 1);
+      if (line) {
+        const event = JSON.parse(line);
+        if (event.type === "start") {
+          onStart?.({
+            conversation: normalizeConversation(event.conversation || { id: conversationId }, slugTitle(content)),
+            userMessage: normalizeMessage(event.user_message || { content }, "user"),
+          });
+        } else if (event.type === "delta" && event.text) {
+          onDelta?.(event.text);
+        } else if (event.type === "done") {
+          donePayload = formatChatPayload(event.payload, slugTitle(content));
+        } else if (event.type === "error") {
+          throw new Error(event.detail || "Streaming error.");
+        }
+      }
+      nlIdx = buffer.indexOf("\n");
+    }
+  }
+
+  if (buffer.trim()) {
+    const event = JSON.parse(buffer.trim());
+    if (event.type === "done") {
+      donePayload = formatChatPayload(event.payload, slugTitle(content));
+    } else if (event.type === "error") {
+      throw new Error(event.detail || "Streaming error.");
+    }
+  }
+
+  if (!donePayload) {
+    throw new Error("Stream ended before completion.");
+  }
+  return donePayload;
 }
 
 export async function transcribeAudio(audioBlob, language = "hinglish") {
@@ -200,5 +295,25 @@ export async function updateVoiceGuardSettings({ guardEnabled, threshold }) {
   if (guardEnabled !== undefined) payload.guard_enabled = guardEnabled;
   if (threshold !== undefined) payload.threshold = threshold;
   const response = await http.post("/speech/voice/settings/", payload);
+  return response.data || {};
+}
+
+export async function fetchProactiveEvents(since = 0) {
+  const response = await http.get(`/proactive/events/?since=${encodeURIComponent(since)}`);
+  return response.data || { events: [], last_id: since };
+}
+
+export async function fetchReminders(includeFired = false) {
+  const response = await http.get(`/proactive/reminders/?include_fired=${includeFired ? "true" : "false"}`);
+  return response.data?.reminders || [];
+}
+
+export async function createReminder(payload) {
+  const response = await http.post("/proactive/reminders/", payload);
+  return response.data || {};
+}
+
+export async function deleteReminder(reminderId) {
+  const response = await http.delete(`/proactive/reminders/${encodeURIComponent(reminderId)}/`);
   return response.data || {};
 }

@@ -1,0 +1,19 @@
+{
+  "name": "break_mode",
+  "description": "Pause media, log a break note, and step away smoothly.",
+  "steps": [
+    {
+      "type": "system",
+      "command": "pause media"
+    },
+    {
+      "type": "note",
+      "text": "Took a short break.",
+      "category": "workflow"
+    },
+    {
+      "type": "say",
+      "text": "Break mode ready. Enjoy your rest."
+    }
+  ]
+}

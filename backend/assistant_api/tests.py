@@ -1,15 +1,23 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
+import shutil
 import tempfile
+import time
 from unittest.mock import patch
+import zipfile
+import zlib
 
 import cv2
 import numpy as np
 from django.test import TestCase, override_settings
+from PIL import Image, ImageDraw, ImageFont
 from rest_framework.test import APIClient
 
+from assistant_api.proactive import ProactiveEngine, parse_reminder_request
 from assistant_api.security import SecurityGuardianService
+from assistant_api.services import AssistantService
 from assistant_api.speech import SpeechTranscriptionService
 from assistant_api.speech_guard import (
     AlwaysOnSpeechService,
@@ -19,10 +27,14 @@ from assistant_api.speech_guard import (
     parse_directed_utterance,
 )
 from assistant_api.tools.code_repo_reader import CodeRepoReaderTool
+from assistant_api.tools.desktop_input_control import DesktopInputControlTool
 from assistant_api.tools.document_reader import DocumentReaderTool
 from assistant_api.tools.registry import ToolRegistry
+from assistant_api.tools.screen_observer import ScreenObserverTool, run_windows_ocr
 from assistant_api.tools.system_health import SystemHealthTool
 from assistant_api.tools.wikipedia import WikipediaTool
+from assistant_api.tools.workflow_tool import WorkflowTool
+from vortex.core.task_planner import TaskPlanner
 from vortex.core.face_engine import (
     DetectedFace,
     FaceMatchResult,
@@ -691,6 +703,247 @@ class LivenessAndAntiSpoofTests(TestCase):
             left_patch = decoded[175:215, 35:70, 1].mean()
             self.assertGreater(float(right_patch), 200.0)
             self.assertLess(float(left_patch), 20.0)
+
+
+class AdvancedUpgradeTests(TestCase):
+    @staticmethod
+    def _build_text_image(text: str = "VORTEX SAVE 2026") -> Image.Image:
+        img = Image.new("RGB", (420, 120), color=(255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        try:
+            font = ImageFont.truetype("arial.ttf", 34)
+        except Exception:
+            font = ImageFont.load_default()
+        draw.text((24, 38), text, fill=(10, 10, 10), font=font)
+        return img
+
+    def test_windows_ocr_screen_observer_and_ocr_click_fallback(self) -> None:
+        img = self._build_text_image("VORTEX SAVE 2026")
+        with tempfile.TemporaryDirectory() as tmp:
+            png_path = Path(tmp) / "ocr_probe.png"
+            img.save(png_path)
+            ocr = run_windows_ocr(png_path, include_words=True)
+            self.assertIn("SAVE", ocr.get("ocr_text", "").upper())
+            self.assertTrue(len(ocr.get("words", [])) >= 1)
+
+            with (
+                patch("PIL.ImageGrab.grab", return_value=img),
+                patch("assistant_api.tools.screen_observer.run_windows_ocr", return_value=ocr),
+            ):
+                center = DesktopInputControlTool()._find_ocr_target_center("Save")
+                self.assertIsNotNone(center)
+                assert center is not None
+                self.assertEqual(center[2].upper(), "SAVE")
+                self.assertTrue(0 <= center[0] <= 420 and 0 <= center[1] <= 120)
+
+            with (
+                patch.object(ScreenObserverTool, "_capture_screenshot", return_value=str(png_path)),
+                patch("assistant_api.tools.screen_observer.get_foreground_uia_controls", return_value=["Button: Save"]),
+                patch("assistant_api.tools.screen_observer.analyze_image_with_ollama_vision", return_value="Save button visible."),
+            ):
+                result = ScreenObserverTool().run("what's on my screen right now")
+                self.assertTrue(result.success)
+                payload = result.data[0]
+                self.assertIn("SAVE", payload["ocr_text"].upper())
+                self.assertEqual(payload["visible_controls"], ["Button: Save"])
+                self.assertEqual(payload["vision_analysis"], "Save button visible.")
+
+    def test_document_reader_docx_pdf_and_sensitive_block(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            docx_path = root / "notes.docx"
+            with zipfile.ZipFile(docx_path, "w") as zf:
+                zf.writestr(
+                    "word/document.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<w:document xmlns:w="http://schemas.openxmlformats.org/word/2006/main">'
+                    "<w:body><w:p><w:r><w:t>Hello Vortex DOCX</w:t></w:r></w:p></w:body></w:document>",
+                )
+
+            pdf_path = root / "brief.pdf"
+            compressed = zlib.compress(b"BT (Hello Vortex PDF) Tj ET")
+            pdf_bytes = (
+                b"%PDF-1.4\n1 0 obj<< /Length "
+                + str(len(compressed)).encode("ascii")
+                + b" /Filter /FlateDecode >>\nstream\n"
+                + compressed
+                + b"\nendstream\nendobj\n%%EOF"
+            )
+            pdf_path.write_bytes(pdf_bytes)
+
+            secret_path = root / "security_config.json"
+            secret_path.write_text('{"pin_hash":"secret"}', encoding="utf-8")
+
+            reader = DocumentReaderTool()
+            with patch("assistant_api.tools.document_reader._approved_roots", return_value=[root.resolve()]):
+                res_docx = reader.run(f"read {docx_path}")
+                self.assertTrue(res_docx.success)
+                self.assertIn("Hello Vortex DOCX", res_docx.data[0]["content"])
+
+                res_pdf = reader.run(f"read {pdf_path}")
+                self.assertTrue(res_pdf.success)
+                self.assertIn("Hello Vortex PDF", res_pdf.data[0]["content"])
+
+                res_blocked = reader.run(f"read {secret_path}")
+                self.assertFalse(res_blocked.success)
+                self.assertIn("blocked", res_blocked.summary.lower())
+
+    @override_settings(VORTEX_SECURITY_ENABLED=False)
+    def test_proactive_reminders_battery_and_api(self) -> None:
+        parsed = parse_reminder_request("Remind me in 2 hours to submit report", now_ts=1000.0)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertIn("submit report", parsed[0].lower())
+        self.assertAlmostEqual(parsed[1], 8200.0, places=1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = ProactiveEngine(data_dir=Path(tmp))
+            now_base = 1000.0
+            with patch("time.time", return_value=now_base):
+                item = engine.add_reminder("Exam revision", now_base + 7200.0, "12:00 PM")
+
+            pre = engine.tick(now_ts=now_base + 7200.0 - 600.0)
+            self.assertTrue(any(ev.kind == "reminder_prewarn" for ev in pre))
+
+            with patch("time.time", return_value=now_base + 120.0):
+                briefing = engine.trigger_unlock_briefing(away_seconds=180.0, owner_name="Varchasva")
+                # Briefing uses wall trigger vs time.time() or upcoming within 6h
+                self.assertIsNotNone(briefing)
+
+            due = engine.tick(now_ts=now_base + 7205.0, battery_percent=12, ac_plugged=False)
+            kinds = {ev.kind for ev in due}
+            self.assertIn("reminder_due", kinds)
+            self.assertIn("battery_low", kinds)
+            self.assertTrue(engine.delete_reminder(item.id))
+
+        client = APIClient()
+        with tempfile.TemporaryDirectory() as tmp:
+            isolated = ProactiveEngine(data_dir=Path(tmp))
+            with patch("assistant_api.views.get_proactive_engine", return_value=isolated):
+                post_res = client.post(
+                    "/api/proactive/reminders/",
+                    data={"message": "Remind me in 25 minutes to take break"},
+                    format="json",
+                )
+                self.assertEqual(post_res.status_code, 201)
+                rem_id = post_res.data["reminder"]["id"]
+
+                list_res = client.get("/api/proactive/reminders/")
+                self.assertEqual(list_res.status_code, 200)
+                self.assertEqual(len(list_res.data["reminders"]), 1)
+
+                del_res = client.delete(f"/api/proactive/reminders/{rem_id}/")
+                self.assertEqual(del_res.status_code, 200)
+
+    def test_workflow_tool_and_task_planner(self) -> None:
+        list_res = WorkflowTool().run("list workflows")
+        self.assertTrue(list_res.success)
+        names = [w["name"] for w in list_res.data[0]["workflows"]]
+        self.assertIn("focus_mode", names)
+        self.assertIn("study_mode", names)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            src_workflows = Path(__file__).resolve().parents[2] / "data" / "workflows"
+            shutil.copytree(src_workflows, tmp_root / "data" / "workflows")
+            with (
+                override_settings(REPO_ROOT=tmp_root),
+                patch("assistant_api.tools.workflow_tool.DesktopAppControlTool.run") as mock_app,
+                patch("assistant_api.tools.workflow_tool.SystemControlTool.run") as mock_sys,
+                patch("assistant_api.tools.workflow_tool.SystemHealthTool.run") as mock_health,
+            ):
+                mock_app.return_value = WorkflowTool().run("list workflows")
+                mock_sys.return_value = WorkflowTool().run("list workflows")
+                mock_health.return_value = WorkflowTool().run("list workflows")
+                run_res = WorkflowTool().run("start focus mode")
+                self.assertTrue(run_res.success)
+                self.assertEqual(run_res.data[0]["workflow"], "focus_mode")
+
+        registry = ToolRegistry()
+        plan = TaskPlanner().plan(
+            "Open Notepad and then check RAM",
+            choose_tools_fn=registry.choose_tools,
+            policy_eval_fn=lambda q, t: registry.executor.policy.evaluate(query=q, tool_name=t).requires_confirmation,
+        )
+        self.assertEqual(len(plan.steps), 2)
+        self.assertEqual(plan.steps[0].tool_name, "desktop_app_control")
+        self.assertEqual(plan.steps[1].tool_name, "system_health")
+
+    def test_policy_confirmation_approve_and_cancel_flow(self) -> None:
+        service = AssistantService()
+        with patch.object(
+            service.tool_registry.desktop_input_control,
+            "run",
+            side_effect=lambda q: WorkflowTool().run("list workflows"),
+        ):
+            paused = service.build_reply(
+                user_text="click send message",
+                history=[],
+                user_id="test-owner",
+                conversation_id=None,
+                memory_enabled=False,
+            )
+            self.assertEqual(paused.source, "policy_confirmation")
+            self.assertIsNotNone(paused.confirmation_pending)
+
+            confirmed = service.build_reply(
+                user_text="confirm",
+                history=[],
+                user_id="test-owner",
+                conversation_id=None,
+                memory_enabled=False,
+            )
+            self.assertEqual(confirmed.source, "tool_confirmed")
+
+            paused2 = service.build_reply(
+                user_text="click send email",
+                history=[],
+                user_id="test-owner",
+                conversation_id=None,
+                memory_enabled=False,
+            )
+            self.assertEqual(paused2.source, "policy_confirmation")
+            cancelled = service.build_reply(
+                user_text="cancel",
+                history=[],
+                user_id="test-owner",
+                conversation_id=None,
+                memory_enabled=False,
+            )
+            self.assertEqual(cancelled.source, "policy_cancelled")
+
+    @override_settings(VORTEX_SECURITY_ENABLED=False)
+    def test_chat_stream_endpoint_emits_ndjson(self) -> None:
+        class _FakeProvider:
+            name = "ollama"
+
+            def generate(self, system_prompt: str, prompt: str) -> str:
+                return "Hello owner!"
+
+            def generate_stream(self, system_prompt: str, prompt: str):
+                yield "Hello "
+                yield "owner!"
+
+        fake_service = AssistantService()
+        fake_service.provider = _FakeProvider()
+
+        client = APIClient()
+        with patch("assistant_api.views.get_assistant_service", return_value=fake_service):
+            res = client.post(
+                "/api/chat/stream/",
+                data={"message": "Explain photosynthesis briefly", "memory_enabled": False},
+                format="json",
+            )
+            self.assertEqual(res.status_code, 200)
+            self.assertIn("application/x-ndjson", res["Content-Type"])
+            body = b"".join(res.streaming_content).decode("utf-8")
+            events = [json.loads(line) for line in body.splitlines() if line.strip()]
+            types = [ev["type"] for ev in events]
+            self.assertIn("start", types)
+            self.assertEqual([ev["text"] for ev in events if ev["type"] == "delta"], ["Hello ", "owner!"])
+            done_event = [ev for ev in events if ev["type"] == "done"][-1]
+            self.assertEqual(done_event["payload"]["assistant_message"]["content"], "Hello owner!")
+
 
 
 

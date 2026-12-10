@@ -1,0 +1,23 @@
+{
+  "name": "study_mode",
+  "description": "Open Notepad for study notes, silence media distractions, and start a focused study block.",
+  "steps": [
+    {
+      "type": "system",
+      "command": "pause media"
+    },
+    {
+      "type": "open_app",
+      "app": "notepad"
+    },
+    {
+      "type": "note",
+      "text": "Study mode activated by VORTEX.",
+      "category": "workflow"
+    },
+    {
+      "type": "say",
+      "text": "Study mode active. Distractions paused and Notepad ready."
+    }
+  ]
+}

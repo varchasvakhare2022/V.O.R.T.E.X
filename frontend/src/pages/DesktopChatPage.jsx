@@ -34,6 +34,7 @@ import {
   addNote,
   deleteNote,
   fetchNotes,
+  fetchProactiveEvents,
   fetchSystemTelemetry,
 } from "@/services/chatService";
 import { fetchSecurityStatus, lockLaptopNow } from "@/services/securityService";
@@ -67,13 +68,47 @@ const CAPABILITY_CARDS = [
 ];
 
 const QUICK_CHIPS = [
+  { label: "What's On Screen?", prompt: "What's on my screen right now?", runNow: true },
+  { label: "Focus Mode", prompt: "Start focus mode", runNow: true },
   { label: "Check Battery & RAM", prompt: "Check battery and RAM", runNow: true },
   { label: "List Windows", prompt: "List open windows", runNow: true },
   { label: "Open Settings", prompt: "Open settings", runNow: true },
-  { label: "Scroll Down", prompt: "Scroll down", runNow: true },
-  { label: "Open Chrome", prompt: "Open Chrome", runNow: true },
   { label: "Remember Note", prompt: "Remember that ", runNow: false },
 ];
+
+function cleanSpeechForTts(text) {
+  return String(text || "")
+    .replace(/https?:\/\/[^\s)]+/g, "the link")
+    .replace(/[`*_#]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractCompleteSpeechChunks(slice, flushAll = false) {
+  const source = String(slice || "");
+  if (!source.trim()) return { chunks: [], consumed: 0 };
+
+  const chunks = [];
+  let cursor = 0;
+  const splitter = /([.!?]+(?:\s+|$)|\n+)/g;
+  let match;
+  while ((match = splitter.exec(source)) !== null) {
+    const endIdx = match.index + match[0].length;
+    const candidate = source.slice(cursor, endIdx).trim();
+    if (candidate.length >= 12 || flushAll) {
+      chunks.push(candidate);
+      cursor = endIdx;
+    }
+  }
+  if (flushAll && cursor < source.length) {
+    const tail = source.slice(cursor).trim();
+    if (tail) {
+      chunks.push(tail);
+    }
+    cursor = source.length;
+  }
+  return { chunks, consumed: cursor };
+}
 
 function getTimeGreeting() {
   const hour = new Date().getHours();
@@ -157,6 +192,7 @@ export default function DesktopChatPage() {
   const [commandInput, setCommandInput] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [securityPanelOpen, setSecurityPanelOpen] = useState(false);
+  const [orbPinned, setOrbPinned] = useState(false);
   const [security, setSecurity] = useState(null);
   const [securityError, setSecurityError] = useState("");
   const [telemetry, setTelemetry] = useState({});
@@ -188,10 +224,16 @@ export default function DesktopChatPage() {
   const prevLockedRef = useRef(true);
   const lastSpokenMessageIdRef = useRef(null);
   const lastSecurityEventIdRef = useRef(0);
+  const lastProactiveIdRef = useRef(0);
+  const proactiveInitializedRef = useRef(false);
   const ttsCooldownUntilRef = useRef(0);
   const ttsSafetyTimerRef = useRef(null);
   const speechStartTimerRef = useRef(null);
   const speechSeqRef = useRef(0);
+  const speechQueueRef = useRef([]);
+  const isSpeakingRef = useRef(false);
+  const streamSpeechStateRef = useRef({ streamKey: null, offset: 0, cancelled: false });
+  const [proactiveToast, setProactiveToast] = useState(null);
   const closeVoiceSettings = useCallback(() => setSettingsOpen(false), []);
   const closeSecuritySettings = useCallback(() => setSecurityPanelOpen(false), []);
   const transcriptRef = useRef(null);
@@ -202,6 +244,7 @@ export default function DesktopChatPage() {
     activeSessionId,
     messagesBySession,
     latestLiveReply,
+    streamingReply,
     isHydrating,
     isLoadingMessages,
     isSending,
@@ -215,6 +258,7 @@ export default function DesktopChatPage() {
     deleteSession,
     clearUnpinnedSessions,
     sendCurrentMessage,
+    receiveProactiveEvent,
     retryMessage,
     clearError,
     setGlobalSearchQuery,
@@ -358,7 +402,31 @@ export default function DesktopChatPage() {
     };
 
     pollSecurity();
-    return () => {
+    useEffect(() => {
+    window.vortexDesktop?.syncOrbState?.({
+      locked: isSecurityLocked,
+      coreState,
+      audioLevel,
+      isSpeaking,
+      alwaysOnMic,
+      sentinelLabel: sentinelStatus.label,
+      presenceStatus: security?.presence_status || "unknown",
+      score: security?.score || 0,
+      toast: proactiveToast,
+    });
+  }, [
+    isSecurityLocked,
+    coreState,
+    audioLevel,
+    isSpeaking,
+    alwaysOnMic,
+    sentinelStatus.label,
+    security?.presence_status,
+    security?.score,
+    proactiveToast,
+  ]);
+
+  return () => {
       active = false;
       if (timerId) clearTimeout(timerId);
       unsubscribe?.();
@@ -370,7 +438,31 @@ export default function DesktopChatPage() {
     refreshNotes();
     refreshTelemetry();
     const timer = setInterval(refreshTelemetry, 10000);
-    return () => clearInterval(timer);
+    useEffect(() => {
+    window.vortexDesktop?.syncOrbState?.({
+      locked: isSecurityLocked,
+      coreState,
+      audioLevel,
+      isSpeaking,
+      alwaysOnMic,
+      sentinelLabel: sentinelStatus.label,
+      presenceStatus: security?.presence_status || "unknown",
+      score: security?.score || 0,
+      toast: proactiveToast,
+    });
+  }, [
+    isSecurityLocked,
+    coreState,
+    audioLevel,
+    isSpeaking,
+    alwaysOnMic,
+    sentinelStatus.label,
+    security?.presence_status,
+    security?.score,
+    proactiveToast,
+  ]);
+
+  return () => clearInterval(timer);
   }, [isSecurityLocked, refreshNotes, refreshTelemetry]);
 
   const refreshAudioDevices = async () => {
@@ -411,13 +503,61 @@ export default function DesktopChatPage() {
     updateVoices();
     window.speechSynthesis.addEventListener?.("voiceschanged", updateVoices);
     refreshAudioDevices();
-    return () => {
+    useEffect(() => {
+    window.vortexDesktop?.syncOrbState?.({
+      locked: isSecurityLocked,
+      coreState,
+      audioLevel,
+      isSpeaking,
+      alwaysOnMic,
+      sentinelLabel: sentinelStatus.label,
+      presenceStatus: security?.presence_status || "unknown",
+      score: security?.score || 0,
+      toast: proactiveToast,
+    });
+  }, [
+    isSecurityLocked,
+    coreState,
+    audioLevel,
+    isSpeaking,
+    alwaysOnMic,
+    sentinelStatus.label,
+    security?.presence_status,
+    security?.score,
+    proactiveToast,
+  ]);
+
+  return () => {
       window.speechSynthesis?.removeEventListener?.("voiceschanged", updateVoices);
     };
   }, []);
 
   useEffect(() => {
-    return () => {
+    useEffect(() => {
+    window.vortexDesktop?.syncOrbState?.({
+      locked: isSecurityLocked,
+      coreState,
+      audioLevel,
+      isSpeaking,
+      alwaysOnMic,
+      sentinelLabel: sentinelStatus.label,
+      presenceStatus: security?.presence_status || "unknown",
+      score: security?.score || 0,
+      toast: proactiveToast,
+    });
+  }, [
+    isSecurityLocked,
+    coreState,
+    audioLevel,
+    isSpeaking,
+    alwaysOnMic,
+    sentinelStatus.label,
+    security?.presence_status,
+    security?.score,
+    proactiveToast,
+  ]);
+
+  return () => {
       if (ttsSafetyTimerRef.current) clearTimeout(ttsSafetyTimerRef.current);
       if (speechStartTimerRef.current) clearTimeout(speechStartTimerRef.current);
       if (typeof window !== "undefined") {
@@ -426,19 +566,47 @@ export default function DesktopChatPage() {
     };
   }, []);
 
-  const speakText = useCallback(
-    (text, { interrupt = true } = {}) => {
-      if (!speechSupported || !text || typeof window === "undefined" || !window.speechSynthesis) return;
+  const clearSpeechTimers = useCallback(() => {
+    if (speechStartTimerRef.current) {
+      clearTimeout(speechStartTimerRef.current);
+      speechStartTimerRef.current = null;
+    }
+    if (ttsSafetyTimerRef.current) {
+      clearTimeout(ttsSafetyTimerRef.current);
+      ttsSafetyTimerRef.current = null;
+    }
+  }, []);
+
+  const stopAllSpeech = useCallback(
+    (statusLabel = "Voice ready") => {
+      speechSeqRef.current += 1;
+      speechQueueRef.current = [];
+      streamSpeechStateRef.current.cancelled = true;
+      clearSpeechTimers();
+      if (typeof window !== "undefined") {
+        window.speechSynthesis?.cancel();
+      }
+      ttsCooldownUntilRef.current = 0;
+      isSpeakingRef.current = false;
+      setIsSpeaking(false);
+      setVoiceStatus(statusLabel);
+    },
+    [clearSpeechTimers],
+  );
+
+  const startUtterance = useCallback(
+    (rawText) => {
+      const text = cleanSpeechForTts(rawText);
+      if (!speechSupported || !text || typeof window === "undefined" || !window.speechSynthesis) {
+        isSpeakingRef.current = false;
+        setIsSpeaking(false);
+        setVoiceStatus("Voice ready");
+        return;
+      }
+
       const synth = window.speechSynthesis;
       const seq = (speechSeqRef.current += 1);
-      if (speechStartTimerRef.current) {
-        clearTimeout(speechStartTimerRef.current);
-        speechStartTimerRef.current = null;
-      }
-      if (ttsSafetyTimerRef.current) {
-        clearTimeout(ttsSafetyTimerRef.current);
-        ttsSafetyTimerRef.current = null;
-      }
+      clearSpeechTimers();
 
       const utterance = new SpeechSynthesisUtterance(text);
       const preferredVoice =
@@ -455,67 +623,84 @@ export default function DesktopChatPage() {
       utterance.rate = speechRate;
       utterance.pitch = speechPitch;
 
-      const finishSpeechState = (statusLabel) => {
-        if (ttsSafetyTimerRef.current) {
-          clearTimeout(ttsSafetyTimerRef.current);
-          ttsSafetyTimerRef.current = null;
+      const finishOrAdvance = () => {
+        if (seq !== speechSeqRef.current) return;
+        clearSpeechTimers();
+        const nextQueued = speechQueueRef.current.shift();
+        if (nextQueued) {
+          startUtterance(nextQueued);
+          return;
         }
         ttsCooldownUntilRef.current = Date.now() + 450;
+        isSpeakingRef.current = false;
         setIsSpeaking(false);
-        setVoiceStatus(statusLabel);
+        setVoiceStatus("Voice ready");
       };
 
-      const maxExpectedMs = Math.min(10000, Math.max(2000, text.length * 80));
+      const maxExpectedMs = Math.min(11000, Math.max(2000, text.length * 80));
       utterance.onstart = () => {
         if (seq !== speechSeqRef.current) return;
         ttsCooldownUntilRef.current = Date.now() + maxExpectedMs;
+        isSpeakingRef.current = true;
         setIsSpeaking(true);
         setVoiceStatus("Speaking");
         ttsSafetyTimerRef.current = setTimeout(() => {
-          if (!synth.speaking) {
-            finishSpeechState("Voice ready");
-          } else {
-            ttsCooldownUntilRef.current = Date.now() + 450;
-            setIsSpeaking(false);
+          if (seq === speechSeqRef.current && !synth.speaking) {
+            finishOrAdvance();
           }
         }, maxExpectedMs);
       };
-      utterance.onend = () => {
-        if (seq !== speechSeqRef.current) return;
-        finishSpeechState("Voice ready");
-      };
-      utterance.onerror = () => {
-        if (seq !== speechSeqRef.current) return;
-        finishSpeechState("Voice ready");
-      };
+      utterance.onend = finishOrAdvance;
+      utterance.onerror = finishOrAdvance;
 
-      const doSpeak = () => {
-        if (seq !== speechSeqRef.current) return;
-        if (synth.paused) {
-          try {
-            synth.resume();
-          } catch {
-            // Ignore resume failures
-          }
+      if (synth.paused) {
+        try {
+          synth.resume();
+        } catch {
+          // Ignore resume failures
         }
-        ttsCooldownUntilRef.current = Date.now() + 1800;
-        synth.speak(utterance);
-        // Guard against Windows SAPI5 occasionally dropping utterance callbacks cleanly
-        ttsSafetyTimerRef.current = setTimeout(() => {
-          if (!synth.speaking && seq === speechSeqRef.current) {
-            finishSpeechState("Voice ready");
-          }
-        }, 2400);
-      };
-
-      if (interrupt && (synth.speaking || synth.pending)) {
-        synth.cancel();
-        speechStartTimerRef.current = setTimeout(doSpeak, 45);
-      } else {
-        doSpeak();
       }
+      isSpeakingRef.current = true;
+      setIsSpeaking(true);
+      setVoiceStatus("Speaking");
+      ttsCooldownUntilRef.current = Date.now() + 1800;
+      synth.speak(utterance);
+      ttsSafetyTimerRef.current = setTimeout(() => {
+        if (seq === speechSeqRef.current && !synth.speaking) {
+          finishOrAdvance();
+        }
+      }, 2400);
     },
-    [speechSupported, voices, selectedVoiceURI, speechLanguage, speechRate, speechPitch],
+    [clearSpeechTimers, speechSupported, voices, selectedVoiceURI, speechLanguage, speechRate, speechPitch],
+  );
+
+  const speakText = useCallback(
+    (text, { interrupt = true, queue = false } = {}) => {
+      const clean = cleanSpeechForTts(text);
+      if (!speechSupported || !clean || typeof window === "undefined" || !window.speechSynthesis) return;
+      const synth = window.speechSynthesis;
+
+      if (interrupt) {
+        speechSeqRef.current += 1;
+        speechQueueRef.current = [];
+        clearSpeechTimers();
+        if (synth.speaking || synth.pending) {
+          synth.cancel();
+          speechStartTimerRef.current = setTimeout(() => startUtterance(clean), 45);
+          return;
+        }
+        startUtterance(clean);
+        return;
+      }
+
+      if (queue && (isSpeakingRef.current || synth.speaking || synth.pending || speechStartTimerRef.current)) {
+        speechQueueRef.current.push(clean);
+        return;
+      }
+
+      startUtterance(clean);
+    },
+    [speechSupported, clearSpeechTimers, startUtterance],
   );
 
   const sendPrompt = useCallback(
@@ -543,6 +728,10 @@ export default function DesktopChatPage() {
     ttsCooldownUntilRef,
     onStatus: setSentinelStatus,
     onAudioLevel: setAudioLevel,
+    onBargeIn: () => {
+      stopAllSpeech("Interrupted");
+      if (voiceEnabled) vortexCues.wake();
+    },
     onWakeOnly: (res) => {
       setSentinelStatus({
         state: "followup",
@@ -586,12 +775,104 @@ export default function DesktopChatPage() {
   }, [voiceEnabled, security?.event?.id, security?.event?.kind, security?.event?.speech, speakText]);
 
   useEffect(() => {
+    if (isSecurityLocked || !voiceEnabled || !autoSpeakReplies || !streamingReply) return;
+    const cursor = streamSpeechStateRef.current;
+    if (cursor.streamKey !== streamingReply.streamKey) {
+      streamSpeechStateRef.current = { streamKey: streamingReply.streamKey, offset: 0, cancelled: false };
+    }
+    if (streamSpeechStateRef.current.cancelled) {
+      if (streamingReply.done && latestLiveReply?.id) {
+        lastSpokenMessageIdRef.current = latestLiveReply.id;
+      }
+      return;
+    }
+
+    const slice = String(streamingReply.text || "").slice(streamSpeechStateRef.current.offset);
+    const { chunks, consumed } = extractCompleteSpeechChunks(slice, Boolean(streamingReply.done));
+    if (consumed > 0) {
+      streamSpeechStateRef.current.offset += consumed;
+      for (const chunk of chunks) {
+        speakText(chunk, { interrupt: false, queue: true });
+      }
+    }
+    if (streamingReply.done && latestLiveReply?.id) {
+      lastSpokenMessageIdRef.current = latestLiveReply.id;
+    }
+  }, [isSecurityLocked, voiceEnabled, autoSpeakReplies, streamingReply, latestLiveReply?.id, speakText]);
+
+  useEffect(() => {
     if (isSecurityLocked) return;
     if (!voiceEnabled || !autoSpeakReplies || !latestLiveReply?.id || !latestLiveReply?.content) return;
+    if (latestLiveReply.streamedViaId) return;
     if (lastSpokenMessageIdRef.current === latestLiveReply.id) return;
     lastSpokenMessageIdRef.current = latestLiveReply.id;
-    speakText(latestLiveReply.content, { interrupt: false });
+    speakText(latestLiveReply.content, { interrupt: false, queue: true });
   }, [isSecurityLocked, voiceEnabled, autoSpeakReplies, latestLiveReply, speakText]);
+
+  useEffect(() => {
+    if (isSecurityLocked) return undefined;
+    let active = true;
+    let toastTimer = null;
+
+    const pollProactive = async () => {
+      try {
+        const res = await fetchProactiveEvents(lastProactiveIdRef.current);
+        if (!active) return;
+        const events = Array.isArray(res?.events) ? res.events : [];
+        if (typeof res?.last_id === "number" && res.last_id > lastProactiveIdRef.current) {
+          lastProactiveIdRef.current = res.last_id;
+        }
+        const nowEpoch = Date.now() / 1000;
+        for (const ev of events) {
+          const isRecent = nowEpoch - Number(ev.created_at || 0) < 60;
+          if (!proactiveInitializedRef.current && !isRecent) continue;
+          receiveProactiveEvent(ev);
+          setProactiveToast({ id: ev.id, title: ev.title, message: ev.message, kind: ev.kind });
+          if (toastTimer) clearTimeout(toastTimer);
+          toastTimer = setTimeout(() => setProactiveToast(null), 9000);
+          if (voiceEnabled && ev.speech) {
+            if (ev.kind === "battery_low") {
+              vortexCues.alert();
+            } else {
+              vortexCues.wake();
+            }
+            speakText(ev.speech, { interrupt: false, queue: true });
+          }
+        }
+        proactiveInitializedRef.current = true;
+      } catch {
+        // Ignore transient offline errors
+      }
+    };
+
+    pollProactive();
+    const timer = setInterval(pollProactive, 3500);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      if (toastTimer) clearTimeout(toastTimer);
+    };
+  }, [isSecurityLocked, voiceEnabled, speakText, receiveProactiveEvent]);
+
+  const stopAllSpeechRef = useRef(stopAllSpeech);
+  stopAllSpeechRef.current = stopAllSpeech;
+  const sendPromptRef = useRef(sendPrompt);
+  sendPromptRef.current = sendPrompt;
+
+  useEffect(() => {
+    const unsubscribe = window.vortexDesktop?.onOrbCommand?.((action) => {
+      if (action === "stop_speaking") {
+        stopAllSpeechRef.current?.("Voice ready");
+      } else if (action === "toggle_mic") {
+        setAlwaysOnMic((v) => !v);
+      } else if (action === "focus_mode") {
+        sendPromptRef.current?.("Start focus mode");
+      } else if (action === "whats_on_screen") {
+        sendPromptRef.current?.("What's on my screen right now?");
+      }
+    });
+    return () => unsubscribe?.();
+  }, []);
 
   const submit = async () => {
     const trimmed = commandInput.trim();
@@ -607,11 +888,9 @@ export default function DesktopChatPage() {
     }
     setVoiceEnabled((current) => {
       const next = !current;
-      if (!next && typeof window !== "undefined") {
-        window.speechSynthesis?.cancel();
-        setIsSpeaking(false);
-        setVoiceStatus("Voice muted");
-      } else if (next) {
+      if (!next) {
+        stopAllSpeech("Voice muted");
+      } else {
         setVoiceStatus("Voice ready");
       }
       return next;
@@ -679,6 +958,30 @@ export default function DesktopChatPage() {
       ? `Standing by · ${listenDesc}`
       : "Core online · Mic muted";
   }, [absenceWarning, security?.seconds_until_lock, security?.presence_status, security?.score, coreState, alwaysOnMic, listenMode]);
+
+  useEffect(() => {
+    window.vortexDesktop?.syncOrbState?.({
+      locked: isSecurityLocked,
+      coreState,
+      audioLevel,
+      isSpeaking,
+      alwaysOnMic,
+      sentinelLabel: sentinelStatus.label,
+      presenceStatus: security?.presence_status || "unknown",
+      score: security?.score || 0,
+      toast: proactiveToast,
+    });
+  }, [
+    isSecurityLocked,
+    coreState,
+    audioLevel,
+    isSpeaking,
+    alwaysOnMic,
+    sentinelStatus.label,
+    security?.presence_status,
+    security?.score,
+    proactiveToast,
+  ]);
 
   return (
     <div className="vortex-grid relative flex h-screen w-screen flex-col overflow-hidden bg-[#030712] text-slate-100">
@@ -832,6 +1135,27 @@ export default function DesktopChatPage() {
             <span className="hidden sm:inline">Security</span>
           </button>
 
+          {typeof window !== "undefined" && window.vortexDesktop?.toggleOrbWindow ? (
+            <button
+              type="button"
+              onClick={async () => {
+                const res = await window.vortexDesktop.toggleOrbWindow();
+                if (typeof res?.orbPinnedAlways === "boolean") {
+                  setOrbPinned(res.orbPinnedAlways);
+                }
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition ${
+                orbPinned
+                  ? "border-cyan-400/45 bg-cyan-400/20 text-cyan-100"
+                  : "border-white/10 bg-white/[0.03] text-slate-300 hover:border-cyan-400/35 hover:text-cyan-200"
+              }`}
+              title="Pin or unpin Floating Desktop Orb HUD (auto-shows when minimized/unfocused)"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-cyan-300" />
+              <span className="hidden xl:inline">{orbPinned ? "Orb Pinned" : "Orb"}</span>
+            </button>
+          ) : null}
+
           <button
             type="button"
             onClick={handleManualLock}
@@ -925,7 +1249,22 @@ export default function DesktopChatPage() {
             </div>
           ) : null}
 
-          <div className="px-6 pt-3">
+          <div className="px-6 pt-3 space-y-2">
+            {proactiveToast ? (
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-cyan-400/35 bg-cyan-500/10 px-4 py-2 text-xs text-cyan-100 shadow-[0_8px_28px_rgba(34,211,238,0.12)]">
+                <div className="min-w-0">
+                  <span className="font-semibold text-cyan-200">{proactiveToast.title || "VORTEX Proactive"}: </span>
+                  <span className="text-slate-200">{proactiveToast.message}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setProactiveToast(null)}
+                  className="shrink-0 rounded-md border border-white/10 px-2 py-0.5 text-[11px] text-slate-300 hover:text-white"
+                >
+                  Dismiss
+                </button>
+              </div>
+            ) : null}
             <InlineNotice
               message={error}
               onDismiss={clearError}
@@ -975,7 +1314,31 @@ export default function DesktopChatPage() {
                   <div className="mt-6 grid gap-3 sm:grid-cols-2">
                     {CAPABILITY_CARDS.map((card) => {
                       const Icon = card.icon;
-                      return (
+                      useEffect(() => {
+    window.vortexDesktop?.syncOrbState?.({
+      locked: isSecurityLocked,
+      coreState,
+      audioLevel,
+      isSpeaking,
+      alwaysOnMic,
+      sentinelLabel: sentinelStatus.label,
+      presenceStatus: security?.presence_status || "unknown",
+      score: security?.score || 0,
+      toast: proactiveToast,
+    });
+  }, [
+    isSecurityLocked,
+    coreState,
+    audioLevel,
+    isSpeaking,
+    alwaysOnMic,
+    sentinelStatus.label,
+    security?.presence_status,
+    security?.score,
+    proactiveToast,
+  ]);
+
+  return (
                         <button
                           key={card.title}
                           type="button"
@@ -1005,6 +1368,8 @@ export default function DesktopChatPage() {
                     message={message}
                     isLatest={idx === filteredMessages.length - 1 && message.role === "assistant"}
                     onSpeak={speechSupported ? speakText : null}
+                    onConfirmAction={() => sendPrompt("confirm")}
+                    onCancelAction={() => sendPrompt("cancel")}
                     onRetry={() => retryMessage(message.id)}
                   />
                 ))

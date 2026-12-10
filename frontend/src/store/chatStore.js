@@ -5,7 +5,7 @@ import {
   deleteRemoteConversation,
   fetchConversations,
   fetchMessages,
-  sendMessage,
+  sendMessageStream,
 } from "@/services/chatService";
 import { slugTitle } from "@/lib/utils";
 
@@ -109,6 +109,7 @@ export const useChatStore = create(
       },
       remoteConversations: [],
       latestLiveReply: null,
+      streamingReply: null,
       isHydrating: false,
       isLoadingMessages: false,
       isSending: false,
@@ -260,11 +261,15 @@ export const useChatStore = create(
           createdAt: new Date().toISOString(),
           status: "sending",
         };
+        const streamKey = randomId();
+        let accumulatedText = "";
+        let streamInserted = false;
 
         set((state) => ({
           isSending: true,
           typingSessionId: activeSessionId,
           error: null,
+          streamingReply: null,
           sessions: state.sessions.map((session) =>
             session.id === activeSessionId
               ? {
@@ -308,7 +313,7 @@ export const useChatStore = create(
             }));
           }
 
-          const result = await sendMessage({
+          const result = await sendMessageStream({
             conversationId,
             content,
             sessionId: activeSession.id,
@@ -316,22 +321,92 @@ export const useChatStore = create(
             userId: "local-user",
             memoryEnabled: true,
             memoryScope: "global",
+            onStart: (startData) => {
+              if (!startData?.userMessage) return;
+              set((state) => ({
+                messagesBySession: {
+                  ...state.messagesBySession,
+                  [activeSessionId]: (state.messagesBySession[activeSessionId] || []).map((message) =>
+                    message.id === optimisticUserMessage.id
+                      ? { ...startData.userMessage, status: "sent" }
+                      : message,
+                  ),
+                },
+              }));
+            },
+            onDelta: (chunk) => {
+              if (!chunk) return;
+              accumulatedText += chunk;
+              set((state) => {
+                const currentList = state.messagesBySession[activeSessionId] || [];
+                let nextList;
+                if (!streamInserted) {
+                  streamInserted = true;
+                  nextList = [
+                    ...currentList,
+                    {
+                      id: streamKey,
+                      role: "assistant",
+                      content: accumulatedText,
+                      createdAt: new Date().toISOString(),
+                      status: "sent",
+                      streaming: true,
+                      toolResults: [],
+                      retrievedMemories: [],
+                    },
+                  ];
+                } else {
+                  nextList = currentList.map((msg) =>
+                    msg.id === streamKey ? { ...msg, content: accumulatedText, streaming: true } : msg,
+                  );
+                }
+                return {
+                  typingSessionId: null,
+                  streamingReply: {
+                    streamKey,
+                    id: streamKey,
+                    text: accumulatedText,
+                    done: false,
+                  },
+                  messagesBySession: {
+                    ...state.messagesBySession,
+                    [activeSessionId]: nextList,
+                  },
+                };
+              });
+            },
           });
 
           set((state) => {
-            const updatedMessages = (state.messagesBySession[activeSessionId] || []).map((message) =>
-              message.id === optimisticUserMessage.id
-                ? { ...result.userMessage, status: "sent" }
-                : message,
-            );
+            const currentList = state.messagesBySession[activeSessionId] || [];
+            const finalAssistant = { ...result.assistantMessage, streaming: false };
+            const withUserReplaced = currentList.map((message) => {
+              if (message.id === optimisticUserMessage.id) {
+                return { ...result.userMessage, status: "sent" };
+              }
+              if (message.id === streamKey) {
+                return finalAssistant;
+              }
+              return message;
+            });
+            const finalMessages = streamInserted
+              ? withUserReplaced
+              : [...withUserReplaced, finalAssistant];
 
             return {
               isSending: false,
               typingSessionId: null,
               connectionLabel: "API online",
+              streamingReply: {
+                streamKey,
+                id: finalAssistant.id,
+                text: finalAssistant.content,
+                done: true,
+              },
               latestLiveReply: {
-                id: result.assistantMessage.id,
-                content: result.assistantMessage.content,
+                id: finalAssistant.id,
+                content: finalAssistant.content,
+                streamedViaId: streamInserted ? streamKey : null,
               },
               sessions: state.sessions.map((session) =>
                 session.id === activeSessionId
@@ -349,7 +424,7 @@ export const useChatStore = create(
               ],
               messagesBySession: {
                 ...state.messagesBySession,
-                [activeSessionId]: [...updatedMessages, result.assistantMessage],
+                [activeSessionId]: finalMessages,
               },
             };
           });
@@ -357,18 +432,54 @@ export const useChatStore = create(
           set((state) => ({
             isSending: false,
             typingSessionId: null,
+            streamingReply: null,
             error: error.message,
             connectionLabel: error.message?.includes("locked") ? "Locked" : "Offline mode",
             messagesBySession: {
               ...state.messagesBySession,
-              [activeSessionId]: (state.messagesBySession[activeSessionId] || []).map((message) =>
-                message.id === optimisticUserMessage.id
-                  ? { ...message, status: "failed" }
-                  : message,
-              ),
+              [activeSessionId]: (state.messagesBySession[activeSessionId] || [])
+                .filter((message) => message.id !== streamKey)
+                .map((message) =>
+                  message.id === optimisticUserMessage.id
+                    ? { ...message, status: "failed" }
+                    : message,
+                ),
             },
           }));
         }
+      },
+
+      receiveProactiveEvent: (event) => {
+        if (!event?.id || !event?.message) return;
+        const { activeSessionId } = get();
+        const messageId = `proactive-${event.id}`;
+        set((state) => {
+          const list = state.messagesBySession[activeSessionId] || [];
+          if (list.some((item) => item.id === messageId)) return state;
+          const cardText = event.title ? `${event.title}\n${event.message}` : event.message;
+          return {
+            messagesBySession: {
+              ...state.messagesBySession,
+              [activeSessionId]: [
+                ...list,
+                {
+                  id: messageId,
+                  role: "assistant",
+                  content: cardText,
+                  createdAt: new Date().toISOString(),
+                  status: "sent",
+                  source: "proactive",
+                  metadata: {
+                    proactive_kind: event.kind,
+                    proactive_id: event.id,
+                  },
+                  toolResults: [],
+                  retrievedMemories: [],
+                },
+              ],
+            },
+          };
+        });
       },
 
       retryMessage: async (messageId) => {
@@ -417,6 +528,7 @@ export const useChatStore = create(
         state.sessions = ensured;
         state.activeSessionId = "general";
         state.latestLiveReply = null;
+        state.streamingReply = null;
       },
     },
   ),

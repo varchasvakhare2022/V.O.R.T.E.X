@@ -438,12 +438,16 @@ class DesktopInputControlTool(BaseTool):
             )
 
         found = self._find_uia_element_center(target)
+        click_source = "uia"
+        if found is None:
+            found = self._find_ocr_target_center(target)
+            click_source = "ocr"
         if found is None:
             return ToolResult(
                 name=self.name,
                 success=False,
                 summary=f"Could not find UI control '{target}' on screen.",
-                error=f"No clickable UI element matching '{target}' was visible in the foreground window.",
+                error=f"No clickable UI element or visible label matching '{target}' was found on screen.",
             )
 
         cx, cy, el_name = found
@@ -454,7 +458,7 @@ class DesktopInputControlTool(BaseTool):
             name=self.name,
             success=True,
             summary=f"Clicked '{el_name}' at ({cx}, {cy}).",
-            data=[{"action": "click_element", "click_type": click_type, "target": el_name, "x": cx, "y": cy}],
+            data=[{"action": "click_element", "click_type": click_type, "target": el_name, "x": cx, "y": cy, "via": click_source}],
         )
 
     def _mouse_click_here(self, click_type: str) -> None:
@@ -542,6 +546,51 @@ if ($found) {{ $found | ConvertTo-Json -Compress }}
             return int(data["x"]), int(data["y"]), str(data["name"])
         except Exception:
             return None
+
+    def _find_ocr_target_center(self, target: str) -> tuple[int, int, str] | None:
+        from pathlib import Path
+        import tempfile
+        from PIL import ImageGrab
+        from .screen_observer import run_windows_ocr
+
+        tokens = [t.lower() for t in target.split() if t.strip()]
+        if not tokens:
+            return None
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                shot_path = Path(tmp) / "click_ocr.png"
+                ImageGrab.grab(all_screens=True).save(shot_path)
+                ocr = run_windows_ocr(shot_path, include_words=True)
+        except Exception:
+            return None
+
+        words = ocr.get("words") or []
+        if not words:
+            return None
+
+        # First look for contiguous phrase sequence match, then substring single-word match
+        n = len(tokens)
+        if n > 1:
+            for idx in range(len(words) - n + 1):
+                seq = words[idx : idx + n]
+                if all(tokens[k] in str(seq[k].get("text") or "").lower() for k in range(n)):
+                    xs = [int(w["x"]) for w in seq]
+                    x2s = [int(w["x"]) + int(w["w"]) for w in seq]
+                    ys = [int(w["y"]) for w in seq]
+                    y2s = [int(w["y"]) + int(w["h"]) for w in seq]
+                    cx = int((min(xs) + max(x2s)) / 2)
+                    cy = int((min(ys) + max(y2s)) / 2)
+                    label = " ".join(str(w.get("text") or "") for w in seq)
+                    return cx, cy, label
+
+        needle = " ".join(tokens)
+        for w in words:
+            text = str(w.get("text") or "")
+            if needle in text.lower() or tokens[0] == text.lower().strip(".,:!?"):
+                cx = int(w["x"]) + int(w["w"]) // 2
+                cy = int(w["y"]) + int(w["h"]) // 2
+                return cx, cy, text
+        return None
 
     def _handle_scroll(self, direction: str, steps: int) -> ToolResult:
         amount = max(1, min(20, steps)) * WHEEL_DELTA

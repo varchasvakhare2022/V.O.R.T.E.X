@@ -26,8 +26,8 @@ class AssistantExecutor:
     def __init__(self, policy: Phase1Policy | None = None) -> None:
         self.policy = policy or Phase1Policy()
 
-    def execute(self, request: ToolExecutionRequest, runner) -> ToolExecutionOutcome:
-        decision = self.policy.evaluate(query=request.query, tool_name=request.tool_name)
+    def execute(self, request: ToolExecutionRequest, runner, *, confirmed: bool = False) -> ToolExecutionOutcome:
+        decision = self.policy.evaluate(query=request.query, tool_name=request.tool_name, confirmed=confirmed)
         if not decision.allowed:
             result = ToolResult(
                 name=request.tool_name,
@@ -44,7 +44,7 @@ class AssistantExecutor:
                 success=False,
                 summary="Action requires confirmation before execution.",
                 error="Confirmation required.",
-                data=[{"needs_confirmation": True, "reasons": decision.reasons}],
+                data=[{"needs_confirmation": True, "tool_name": request.tool_name, "query": request.query, "reasons": decision.reasons}],
             )
             return ToolExecutionOutcome(request=request, decision=decision, result=result)
 

@@ -846,6 +846,7 @@ class SecurityGuardianService:
             cap.release()
 
     def _unlock_verified_owner(self, score: float, now: float, *, via_liveness: bool) -> None:
+        away_seconds = max(0.0, now - (self.last_owner_seen_at or self.locked_at or now))
         self.state = "UNLOCKED"
         self.lock_reason = ""
         self.last_message = (
@@ -876,6 +877,12 @@ class SecurityGuardianService:
             else f"Face verified. Welcome back, {owner_name}."
         )
         self._emit_event("unlocked_face", speech)
+        try:
+            from .proactive import get_proactive_engine
+
+            get_proactive_engine().trigger_unlock_briefing(away_seconds=away_seconds, owner_name=owner_name)
+        except Exception:
+            pass
 
     def _set_challenge_snapshot(self, step: ChallengeStepResult) -> None:
         self.last_challenge_status = {

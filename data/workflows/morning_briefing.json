@@ -1,0 +1,13 @@
+{
+  "name": "morning_briefing",
+  "description": "Run system vitals check and review your current setup.",
+  "steps": [
+    {
+      "type": "health"
+    },
+    {
+      "type": "say",
+      "text": "Morning briefing complete. All core VORTEX telemetry systems are online."
+    }
+  ]
+}

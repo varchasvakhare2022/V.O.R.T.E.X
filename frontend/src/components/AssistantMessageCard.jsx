@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { motion } from "framer-motion";
-import { Check, Copy, Cpu, ExternalLink, RotateCcw, Sparkles, Volume2, Wrench } from "lucide-react";
+import { Check, Copy, Cpu, ExternalLink, RotateCcw, ShieldAlert, Sparkles, Volume2, Wrench, X } from "lucide-react";
 import { formatRelativeTime } from "@/lib/utils";
 
 function renderFormattedText(content) {
@@ -24,12 +24,21 @@ function renderFormattedText(content) {
   });
 }
 
-export default function AssistantMessageCard({ message, onRetry, onSpeak, isLatest = false }) {
+export default function AssistantMessageCard({
+  message,
+  onRetry,
+  onSpeak,
+  onConfirmAction,
+  onCancelAction,
+  isLatest = false,
+}) {
   const isUser = message.role === "user";
   const [copied, setCopied] = useState(false);
 
   const toolsUsed = Array.isArray(message.toolResults) ? message.toolResults : [];
   const metadataTools = Array.isArray(message.metadata?.tools_used) ? message.metadata.tools_used : [];
+  const confirmationPending =
+    message.confirmationPending || message.metadata?.confirmation_pending || null;
   const memoriesCount =
     (Array.isArray(message.retrievedMemories) && message.retrievedMemories.length) ||
     (Array.isArray(message.metadata?.retrieved_message_ids) && message.metadata.retrieved_message_ids.length) ||
@@ -83,7 +92,43 @@ export default function AssistantMessageCard({ message, onRetry, onSpeak, isLate
 
           <div className="whitespace-pre-wrap text-[14.5px] leading-7">
             {renderFormattedText(message.content)}
+            {!isUser && message.streaming ? (
+              <span className="ml-1 inline-block h-4 w-2 animate-pulse rounded-sm bg-cyan-300/90 align-middle" />
+            ) : null}
           </div>
+
+          {!isUser && confirmationPending && isLatest && (onConfirmAction || onCancelAction) ? (
+            <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-amber-400/30 bg-amber-500/10 px-3.5 py-2.5">
+              <div className="flex flex-1 items-center gap-2 text-xs text-amber-100">
+                <ShieldAlert className="h-4 w-4 shrink-0 text-amber-300" />
+                <span>
+                  Confirmation required for{" "}
+                  <strong className="font-semibold text-white">
+                    {confirmationPending.tool_name || "system action"}
+                  </strong>
+                  . Say &ldquo;confirm&rdquo; or choose below:
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => onConfirmAction?.(confirmationPending)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/45 bg-emerald-500/20 px-3 py-1 text-xs font-medium text-emerald-100 transition hover:bg-emerald-500/35"
+                >
+                  <Check className="h-3.5 w-3.5" />
+                  Approve
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onCancelAction?.(confirmationPending)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-rose-400/40 bg-rose-500/15 px-3 py-1 text-xs font-medium text-rose-100 transition hover:bg-rose-500/30"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  Cancel
+                </button>
+              </div>
+            </div>
+          ) : null}
 
           {!isUser && (toolsUsed.length > 0 || metadataTools.length > 0 || memoriesCount > 0) ? (
             <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-white/8 pt-2.5">

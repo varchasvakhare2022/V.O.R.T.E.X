@@ -6,6 +6,9 @@ from typing import Iterable
 
 from django.conf import settings
 
+from vortex.core.task_planner import TaskPlanner
+
+from ..executor import AssistantExecutor, ToolExecutionRequest
 from ..rag import RetrievedMemory
 from .base import ToolResult
 from .browser_automation import BrowserAutomationTool, QUICK_SITE_MAP
@@ -24,6 +27,7 @@ from .url_reader import URLReaderTool
 from .web_search import WebSearchTool
 from .wikipedia import WikipediaTool
 from .window_manager import WindowManagerTool
+from .workflow_tool import WorkflowTool
 
 
 BLOCKED_TOOL_PATTERNS = (
@@ -49,11 +53,14 @@ ACTION_TOOLS = {
     "browser_automation",
     "screen_observer",
     "meeting_agent",
+    "workflow_engine",
 }
 
 
 class ToolRegistry:
     def __init__(self) -> None:
+        self.executor = AssistantExecutor()
+        self.planner = TaskPlanner()
         self.web_search = WebSearchTool()
         self.deep_search = DeepResearchTool()
         self.wikipedia = WikipediaTool()
@@ -69,6 +76,7 @@ class ToolRegistry:
         self.system_control = SystemControlTool()
         self.system_health = SystemHealthTool()
         self.meeting_agent = MeetingAgentTool()
+        self.workflow_engine = WorkflowTool()
 
     def should_block_tools(self, query: str) -> bool:
         lowered = query.lower()
@@ -238,6 +246,20 @@ class ToolRegistry:
             or any(tok in lowered for tok in ("refresh page", "reload page", "new tab", "close tab", "reopen tab"))
         )
 
+        wants_workflow = any(
+            token in lowered
+            for token in (
+                "focus mode",
+                "study mode",
+                "morning briefing",
+                "break mode",
+                "list workflow",
+                "show workflow",
+                "workflows",
+                "workflow",
+            )
+        )
+
         # Do not steal "type X in notepad", "list open windows", or "what windows are open" as app open/close
         wants_desktop_app_control = has_open_close_verb and (
             matches_catalog_app
@@ -252,6 +274,8 @@ class ToolRegistry:
             )
         )
 
+        if wants_workflow:
+            return ["workflow_engine"]
         if wants_system_control:
             return ["system_control"]
         if wants_system_health:
@@ -285,7 +309,28 @@ class ToolRegistry:
             selected.append("web_search")
         if "http://" in lowered or "https://" in lowered:
             selected.append("url_reader")
-        if any(token in lowered for token in ("read file", "open file", "summarize file", ".py", ".md", ".txt", ".json")):
+        if any(
+            token in lowered
+            for token in (
+                "read file",
+                "open file",
+                "summarize file",
+                "read document",
+                "summarize document",
+                "read pdf",
+                "summarize pdf",
+                "downloads",
+                "documents",
+                "desktop/",
+                "desktop\\",
+                ".py",
+                ".md",
+                ".txt",
+                ".json",
+                ".pdf",
+                ".docx",
+            )
+        ):
             selected.append("document_reader")
         if any(token in lowered for token in ("repo", "repository", "codebase", "project file", "search code")):
             selected.append("code_repo_reader")
@@ -320,11 +365,46 @@ class ToolRegistry:
             return cleaned
         return []
 
+    def _run_tool_guarded(self, tool_name: str, query: str, *, confirmed: bool = False) -> ToolResult:
+        tool = getattr(self, tool_name)
+        outcome = self.executor.execute(
+            ToolExecutionRequest(tool_name=tool_name, query=query),
+            tool.run,
+            confirmed=confirmed,
+        )
+        return outcome.result
+
+    def execute_confirmed(self, *, tool_name: str, query: str) -> ToolResult:
+        """Execute a previously confirmation-gated tool directly after explicit user confirmation."""
+        if not hasattr(self, tool_name):
+            return ToolResult(name=tool_name, success=False, summary="Unknown tool.", error=f"{tool_name} not found")
+        tool = getattr(self, tool_name)
+        return self.executor.execute(
+            ToolExecutionRequest(tool_name=tool_name, query=query),
+            lambda q: self._invoke_unconfirmed_inner(tool, q),
+            confirmed=True,
+        ).result
+
+    @staticmethod
+    def _invoke_unconfirmed_inner(tool, query: str) -> ToolResult:
+        # Allow tool internal policy checks to proceed once explicit user approval is recorded
+        if hasattr(tool, "policy"):
+            orig_eval = tool.policy.evaluate
+            tool.policy.evaluate = lambda *, query, tool_name, confirmed=False: orig_eval(
+                query=query, tool_name=tool_name, confirmed=True
+            )
+            try:
+                return tool.run(query)
+            finally:
+                tool.policy.evaluate = orig_eval
+        return tool.run(query)
+
     def execute(
         self,
         *,
         query: str,
         retrieved_memories: Iterable[RetrievedMemory] | None = None,
+        llm_generate_fn=None,
     ) -> list[ToolResult]:
         if not settings.VORTEX_TOOLS_ENABLED or self.should_block_tools(query):
             return []
@@ -338,17 +418,33 @@ class ToolRegistry:
                     continue
                 tool_name = chosen[0]
                 try:
-                    tool = getattr(self, tool_name)
-                    result = tool.run(clause)
+                    result = self._run_tool_guarded(tool_name, clause)
                 except Exception as exc:
                     result = ToolResult(name=tool_name, success=False, summary=f"{tool_name} failed.", error=str(exc))
                 results.append(result)
                 # Give newly opened/focused app window a brief moment before typing or clicking into it
-                if idx + 1 < len(compound_clauses) and tool_name in {"desktop_app_control", "window_manager", "browser_automation"}:
+                if idx + 1 < len(compound_clauses) and tool_name in {"desktop_app_control", "window_manager", "browser_automation", "workflow_engine"}:
                     time.sleep(0.55)
             return results
 
         selected = self.choose_tools(query)
+        if not selected and llm_generate_fn is not None:
+            planned = self.planner.plan(
+                query,
+                choose_tools_fn=self.choose_tools,
+                policy_eval_fn=lambda q, t: self.executor.policy.evaluate(query=q, tool_name=t).requires_confirmation,
+                llm_generate_fn=llm_generate_fn,
+            )
+            if planned.steps:
+                results = []
+                for step in planned.steps:
+                    try:
+                        res = self._run_tool_guarded(step.tool_name, step.instruction)
+                    except Exception as exc:
+                        res = ToolResult(name=step.tool_name, success=False, summary=f"{step.tool_name} failed.", error=str(exc))
+                    results.append(res)
+                return results
+
         if retrieved_memories:
             selected.insert(0, "memory_search")
 
@@ -359,8 +455,7 @@ class ToolRegistry:
                 if tool_name == "memory_search":
                     result = MemorySearchTool(memories).run(query)
                 else:
-                    tool = getattr(self, tool_name)
-                    result = tool.run(query)
+                    result = self._run_tool_guarded(tool_name, query)
             except Exception as exc:
                 result = ToolResult(
                     name=tool_name,

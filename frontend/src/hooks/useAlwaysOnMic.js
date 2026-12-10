@@ -25,11 +25,12 @@ export function useAlwaysOnMic({
   onCommand,
   onWakeOnly,
   onSleep,
+  onBargeIn,
   onStatus,
   onAudioLevel,
 }) {
-  const callbacksRef = useRef({ onCommand, onWakeOnly, onSleep, onStatus, onAudioLevel });
-  callbacksRef.current = { onCommand, onWakeOnly, onSleep, onStatus, onAudioLevel };
+  const callbacksRef = useRef({ onCommand, onWakeOnly, onSleep, onBargeIn, onStatus, onAudioLevel });
+  callbacksRef.current = { onCommand, onWakeOnly, onSleep, onBargeIn, onStatus, onAudioLevel };
 
   const languageRef = useRef(language);
   languageRef.current = language;
@@ -61,6 +62,7 @@ export function useAlwaysOnMic({
     let speechChunks = [];
     let speechSamples = 0;
     let voiceStreak = 0;
+    let bargeStreak = 0;
     let lastVoiceAt = 0;
     let noiseFloor = 0.0009;
 
@@ -184,12 +186,8 @@ export function useAlwaysOnMic({
         processorNode.onaudioprocess = (event) => {
           if (cancelled) return;
           const now = Date.now();
-          const isTtsActive =
-            pausedRef.current ||
-            Boolean(window.speechSynthesis?.speaking) ||
-            now < (ttsCooldownUntilRef?.current || 0);
-
-          if (isTtsActive) {
+          if (pausedRef.current) {
+            bargeStreak = 0;
             resetSegment();
             preRollChunks.length = 0;
             preRollSamples = 0;
@@ -201,8 +199,41 @@ export function useAlwaysOnMic({
           const pcm16k = downsampleTo16k(raw, audioCtx.sampleRate);
           const copy = new Float32Array(pcm16k.length);
           copy.set(pcm16k);
-
           const rms = computeRms(copy);
+
+          const synthSpeaking = Boolean(window.speechSynthesis?.speaking);
+          const inCooldown = now < (ttsCooldownUntilRef?.current || 0);
+
+          if (synthSpeaking || inCooldown) {
+            if (synthSpeaking && callbacksRef.current.onBargeIn) {
+              const bargeThresh = Math.max(0.011, noiseFloor * 6.5);
+              if (rms > bargeThresh) {
+                bargeStreak += 1;
+                if (bargeStreak >= 3) {
+                  bargeStreak = 0;
+                  if (ttsCooldownUntilRef) ttsCooldownUntilRef.current = 0;
+                  callbacksRef.current.onBargeIn();
+                  isRecordingSpeech = true;
+                  speechChunks = [copy];
+                  speechSamples = copy.length;
+                  lastVoiceAt = now;
+                  callbacksRef.current.onStatus?.({ state: "hearing", label: "Interrupted · listening..." });
+                  return;
+                }
+              } else {
+                bargeStreak = 0;
+              }
+            } else {
+              bargeStreak = 0;
+            }
+            resetSegment();
+            preRollChunks.length = 0;
+            preRollSamples = 0;
+            callbacksRef.current.onAudioLevel?.(0);
+            return;
+          }
+
+          bargeStreak = 0;
           const speechThresh = Math.max(0.0012, noiseFloor * 2.5);
 
           if (now - lastUiLevelAt >= 55) {

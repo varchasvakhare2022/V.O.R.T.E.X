@@ -135,6 +135,24 @@ class WorkflowEngine:
         thread.start()
         return True
 
+    def run_workflow_sync(self, name: str) -> tuple[bool, list[str]]:
+        """Execute workflow synchronously and return step summaries."""
+        key = self._key_for_name(name)
+        wf = self.workflows.get(key)
+        if wf is None:
+            return False, []
+        logs: list[str] = []
+        for step in wf.steps:
+            try:
+                outcome = self._execute_step(step, wf)
+                if outcome:
+                    logs.append(outcome)
+            except Exception as e:
+                if self.logger:
+                    self.logger.error(f"Error in workflow '{wf.name}' step {step.type}: {e}")
+                logs.append(f"{step.type}: {e}")
+        return True, logs
+
     # ---------- execution ----------
 
     def _run_workflow_thread(self, wf: Workflow):
@@ -158,7 +176,7 @@ class WorkflowEngine:
             speak=False,
         )
 
-    def _execute_step(self, step: WorkflowStep, wf: Workflow):
+    def _execute_step(self, step: WorkflowStep, wf: Workflow) -> str:
         t = step.type.lower()
         p = step.params
 
@@ -166,33 +184,57 @@ class WorkflowEngine:
             text = p.get("text", "")
             if text:
                 self.controller._emit_system_message(text, speak=True)
+                return text
+            return ""
 
-        elif t == "sleep":
-            seconds = float(p.get("seconds", 1.0))
-            time.sleep(max(0.0, seconds))
+        if t == "sleep":
+            seconds = min(5.0, max(0.0, float(p.get("seconds", 1.0))))
+            time.sleep(seconds)
+            return ""
 
-        elif t == "open_app":
+        if t == "open_app":
             app = p.get("app")
             if app:
                 msg = p.get("message", f"Opening {app} for you.")
                 self.controller._handle_open_app(app, msg, uses_context=False)
+                return f"Opened {app}"
+            return ""
 
-        elif t == "close_app":
+        if t == "close_app":
             app = p.get("app")
             if app:
                 msg = p.get("message", f"Closing {app} for you.")
                 self.controller._handle_close_app(app, msg, uses_context=False)
+                return f"Closed {app}"
+            return ""
 
-        elif t == "note":
+        if t == "system" and hasattr(self.controller, "_handle_system_action"):
+            cmd = p.get("command") or p.get("action") or ""
+            if cmd:
+                return str(self.controller._handle_system_action(cmd) or "")
+            return ""
+
+        if t == "open_url" and hasattr(self.controller, "_handle_open_url"):
+            url = p.get("url") or ""
+            if url:
+                return str(self.controller._handle_open_url(url) or "")
+            return ""
+
+        if t == "health" and hasattr(self.controller, "_handle_health_check"):
+            return str(self.controller._handle_health_check() or "")
+
+        if t == "note":
             text = p.get("text")
             if text:
                 category = p.get("category", "workflow")
                 self.controller.memory.add(text, category=category)
                 self.controller._refresh_memory_panel()
+                return f"Saved note: {text}"
+            return ""
 
-        else:
-            if self.logger:
-                self.logger.warning(f"Workflow '{wf.name}': unknown step type '{step.type}'")
+        if self.logger:
+            self.logger.warning(f"Workflow '{wf.name}': unknown step type '{step.type}'")
+        return ""
 
     # ---------- helpers ----------
 

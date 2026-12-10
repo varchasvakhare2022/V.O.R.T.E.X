@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 import time
 
@@ -13,6 +14,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .models import Conversation, Message
+from .proactive import get_proactive_engine, parse_reminder_request
 from .security import get_security_guardian
 from .speech import SpeechTranscriptionService
 from .speech_guard import decode_audio_to_16k_mono, get_always_on_speech_service
@@ -215,6 +217,135 @@ class SystemTelemetryView(APIView):
         return Response(result.data[0] if result.data else {})
 
 
+def _prepare_chat_turn(request):
+    serializer = ChatRequestSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+
+    conversation_id = serializer.validated_data.get("conversation_id")
+    user_text = serializer.validated_data["message"].strip()
+    user_id = serializer.validated_data.get("user_id", "local-user")
+    requested_session_id = serializer.validated_data.get("session_id", "")
+    mode = serializer.validated_data.get("mode", "general")
+    memory_enabled = serializer.validated_data.get("memory_enabled", True)
+    memory_scope = serializer.validated_data.get("memory_scope", "session")
+
+    if conversation_id:
+        conversation = get_object_or_404(Conversation, pk=conversation_id)
+    else:
+        conversation = Conversation.objects.create(
+            user_id=user_id,
+            title="New conversation",
+            mode=mode,
+            memory_enabled=memory_enabled,
+        )
+
+    if conversation.user_id != user_id:
+        return None, Response({"detail": "conversation does not belong to this user"}, status=status.HTTP_404_NOT_FOUND)
+
+    conversation.mode = mode or conversation.mode
+    conversation.memory_enabled = memory_enabled
+    conversation.save(update_fields=["mode", "memory_enabled", "updated_at"])
+
+    if conversation.title == "New conversation":
+        conversation.title = user_text[:48] + ("..." if len(user_text) > 48 else "")
+        conversation.save(update_fields=["title", "updated_at"])
+
+    assistant_service = get_assistant_service()
+    user_message = Message.objects.create(
+        conversation=conversation,
+        user_id=user_id,
+        session_id=requested_session_id or str(conversation.id),
+        role=Message.ROLE_USER,
+        content=user_text,
+        embedding=None,
+        metadata={
+            "mode": mode,
+            "memory_enabled": memory_enabled,
+            "memory_scope": memory_scope,
+        },
+    )
+
+    history = [
+        {"role": item.role, "content": item.content}
+        for item in conversation.messages.exclude(pk=user_message.pk).order_by("created_at", "id")
+    ]
+    return {
+        "conversation": conversation,
+        "user_message": user_message,
+        "user_text": user_text,
+        "user_id": user_id,
+        "requested_session_id": requested_session_id,
+        "mode": mode,
+        "memory_enabled": memory_enabled,
+        "memory_scope": memory_scope,
+        "history": history,
+        "assistant_service": assistant_service,
+    }, None
+
+
+def _finalize_chat_turn(turn: dict, reply) -> dict:
+    conversation = turn["conversation"]
+    user_message = turn["user_message"]
+    user_text = turn["user_text"]
+    user_id = turn["user_id"]
+    requested_session_id = turn["requested_session_id"]
+    mode = turn["mode"]
+    memory_enabled = turn["memory_enabled"]
+    memory_scope = turn["memory_scope"]
+    assistant_service = turn["assistant_service"]
+
+    metadata = {
+        "mode": mode,
+        "memory_enabled": memory_enabled,
+        "memory_scope": memory_scope,
+        "reply_source": reply.source,
+        "retrieved_message_ids": [item.message_id for item in reply.retrieved_memories],
+        "tools_used": [tool.name for tool in reply.tool_results if tool.success],
+    }
+    raw_conf = getattr(reply, "confirmation_pending", None)
+    confirmation_pending = raw_conf if isinstance(raw_conf, dict) else None
+    if confirmation_pending:
+        metadata["confirmation_pending"] = confirmation_pending
+
+    assistant_message = Message.objects.create(
+        conversation=conversation,
+        user_id=user_id,
+        session_id=requested_session_id or str(conversation.id),
+        role=Message.ROLE_ASSISTANT,
+        content=reply.content,
+        embedding=None,
+        metadata=metadata,
+    )
+
+    if memory_enabled:
+        _schedule_message_embeddings(
+            [(user_message.pk, user_text), (assistant_message.pk, reply.content)],
+            assistant_service,
+        )
+
+    return {
+        "conversation": ConversationSerializer(conversation).data,
+        "user_message": MessageSerializer(user_message).data,
+        "assistant_message": MessageSerializer(assistant_message).data,
+        "source": reply.source,
+        "memory_enabled": memory_enabled,
+        "memory_scope": memory_scope,
+        "retrieved_memories": [
+            {
+                "message_id": item.message_id,
+                "conversation_id": item.conversation_id,
+                "role": item.role,
+                "content": item.content,
+                "score": round(item.score, 4),
+                "created_at": item.created_at,
+            }
+            for item in reply.retrieved_memories
+        ],
+        "tool_results": [tool.to_dict() for tool in reply.tool_results],
+        "confirmation_pending": confirmation_pending,
+    }
+
+
 class ChatView(APIView):
     authentication_classes = []
     permission_classes = []
@@ -224,112 +355,142 @@ class ChatView(APIView):
         if locked is not None:
             return locked
 
-        serializer = ChatRequestSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
+        turn, error_response = _prepare_chat_turn(request)
+        if error_response is not None:
+            return error_response
 
-        conversation_id = serializer.validated_data.get("conversation_id")
-        user_text = serializer.validated_data["message"].strip()
-        user_id = serializer.validated_data.get("user_id", "local-user")
-        requested_session_id = serializer.validated_data.get("session_id", "")
-        mode = serializer.validated_data.get("mode", "general")
-        memory_enabled = serializer.validated_data.get("memory_enabled", True)
-        memory_scope = serializer.validated_data.get("memory_scope", "session")
-
-        if conversation_id:
-            conversation = get_object_or_404(Conversation, pk=conversation_id)
-        else:
-            conversation = Conversation.objects.create(
-                user_id=user_id,
-                title="New conversation",
-                mode=mode,
-                memory_enabled=memory_enabled,
-            )
-
-        if conversation.user_id != user_id:
-            return Response({"detail": "conversation does not belong to this user"}, status=status.HTTP_404_NOT_FOUND)
-
-        conversation.mode = mode or conversation.mode
-        conversation.memory_enabled = memory_enabled
-        conversation.save(update_fields=["mode", "memory_enabled", "updated_at"])
-
-        if conversation.title == "New conversation":
-            conversation.title = user_text[:48] + ("..." if len(user_text) > 48 else "")
-            conversation.save(update_fields=["title", "updated_at"])
-
-        assistant_service = get_assistant_service()
-        user_message = Message.objects.create(
-            conversation=conversation,
-            user_id=user_id,
-            session_id=requested_session_id or str(conversation.id),
-            role=Message.ROLE_USER,
-            content=user_text,
-            embedding=None,
-            metadata={
-                "mode": mode,
-                "memory_enabled": memory_enabled,
-                "memory_scope": memory_scope,
-            },
+        reply = turn["assistant_service"].build_reply(
+            user_text=turn["user_text"],
+            history=turn["history"],
+            user_id=turn["user_id"],
+            conversation_id=turn["conversation"].id,
+            mode=turn["mode"],
+            memory_enabled=turn["memory_enabled"],
+            memory_scope=turn["memory_scope"],
+            exclude_message_ids=[turn["user_message"].pk],
         )
-
-        history = [
-            {"role": item.role, "content": item.content}
-            for item in conversation.messages.exclude(pk=user_message.pk).order_by("created_at", "id")
-        ]
-        reply = assistant_service.build_reply(
-            user_text=user_text,
-            history=history,
-            user_id=user_id,
-            conversation_id=conversation.id,
-            mode=mode,
-            memory_enabled=memory_enabled,
-            memory_scope=memory_scope,
-            exclude_message_ids=[user_message.pk],
-        )
-
-        assistant_message = Message.objects.create(
-            conversation=conversation,
-            user_id=user_id,
-            session_id=requested_session_id or str(conversation.id),
-            role=Message.ROLE_ASSISTANT,
-            content=reply.content,
-            embedding=None,
-            metadata={
-                "mode": mode,
-                "memory_enabled": memory_enabled,
-                "memory_scope": memory_scope,
-                "reply_source": reply.source,
-                "retrieved_message_ids": [item.message_id for item in reply.retrieved_memories],
-                "tools_used": [tool.name for tool in reply.tool_results if tool.success],
-            },
-        )
-
-        if memory_enabled:
-            _schedule_message_embeddings(
-                [(user_message.pk, user_text), (assistant_message.pk, reply.content)],
-                assistant_service,
-            )
-
-        response_data = {
-            "conversation": ConversationSerializer(conversation).data,
-            "user_message": MessageSerializer(user_message).data,
-            "assistant_message": MessageSerializer(assistant_message).data,
-            "source": reply.source,
-            "memory_enabled": memory_enabled,
-            "memory_scope": memory_scope,
-            "retrieved_memories": [
-                {
-                    "message_id": item.message_id,
-                    "conversation_id": item.conversation_id,
-                    "role": item.role,
-                    "content": item.content,
-                    "score": round(item.score, 4),
-                    "created_at": item.created_at,
-                }
-                for item in reply.retrieved_memories
-            ],
-            "tool_results": [tool.to_dict() for tool in reply.tool_results],
-        }
+        response_data = _finalize_chat_turn(turn, reply)
         return Response(response_data, status=status.HTTP_201_CREATED)
+
+
+class ChatStreamView(APIView):
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request):
+        locked = _locked_response()
+        if locked is not None:
+            return locked
+
+        turn, error_response = _prepare_chat_turn(request)
+        if error_response is not None:
+            return error_response
+
+        def _event_stream():
+            try:
+                yield json.dumps(
+                    {
+                        "type": "start",
+                        "conversation": ConversationSerializer(turn["conversation"]).data,
+                        "user_message": MessageSerializer(turn["user_message"]).data,
+                    }
+                ) + "\n"
+
+                stream = turn["assistant_service"].stream_reply(
+                    user_text=turn["user_text"],
+                    history=turn["history"],
+                    user_id=turn["user_id"],
+                    conversation_id=turn["conversation"].id,
+                    mode=turn["mode"],
+                    memory_enabled=turn["memory_enabled"],
+                    memory_scope=turn["memory_scope"],
+                    exclude_message_ids=[turn["user_message"].pk],
+                )
+                for event in stream:
+                    kind = event.get("type")
+                    if kind == "delta":
+                        yield json.dumps({"type": "delta", "text": event.get("text", "")}) + "\n"
+                    elif kind == "done":
+                        close_old_connections()
+                        payload = _finalize_chat_turn(turn, event["reply"])
+                        yield json.dumps({"type": "done", "payload": payload}) + "\n"
+            except Exception as exc:
+                yield json.dumps({"type": "error", "detail": str(exc) or "Streaming failed"}) + "\n"
+            finally:
+                close_old_connections()
+
+        response = StreamingHttpResponse(_event_stream(), content_type="application/x-ndjson")
+        response["Cache-Control"] = "no-cache"
+        response["X-Accel-Buffering"] = "no"
+        return response
+
+
+class ProactiveEventsView(APIView):
+    authentication_classes = []
+    permission_classes = []
+
+    def get(self, request):
+        locked = _locked_response()
+        if locked is not None:
+            return locked
+        try:
+            since = max(0, int(request.query_params.get("since", "0") or 0))
+        except ValueError:
+            since = 0
+        events = get_proactive_engine().get_events_since(since_id=since)
+        last_id = int(events[-1]["id"]) if events else since
+        return Response({"events": events, "last_id": last_id})
+
+
+class RemindersView(APIView):
+    authentication_classes = []
+    permission_classes = []
+
+    def get(self, request):
+        locked = _locked_response()
+        if locked is not None:
+            return locked
+        include_fired = str(request.query_params.get("include_fired", "false")).lower() == "true"
+        reminders = [item.to_dict() for item in get_proactive_engine().list_reminders(include_fired=include_fired)]
+        return Response({"reminders": reminders})
+
+    def post(self, request):
+        locked = _locked_response()
+        if locked is not None:
+            return locked
+        raw_message = str(request.data.get("message") or request.data.get("raw") or "").strip()
+        if raw_message:
+            parsed = parse_reminder_request(raw_message)
+            if not parsed:
+                return Response(
+                    {"detail": "Could not parse reminder time. Try e.g. 'Remind me in 20 minutes to stretch'."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            text, trigger_at, due_label = parsed
+        else:
+            text = str(request.data.get("text") or "").strip()
+            try:
+                trigger_at = float(request.data.get("trigger_at"))
+            except (TypeError, ValueError):
+                return Response({"detail": "Provide 'message' or valid 'text' and 'trigger_at'."}, status=status.HTTP_400_BAD_REQUEST)
+            due_label = str(request.data.get("due_label") or "").strip()
+            if not text:
+                return Response({"detail": "Reminder text cannot be empty."}, status=status.HTTP_400_BAD_REQUEST)
+
+        item = get_proactive_engine().add_reminder(text=text, trigger_at=trigger_at, due_label=due_label)
+        return Response({"ok": True, "reminder": item.to_dict()}, status=status.HTTP_201_CREATED)
+
+    def delete(self, request, reminder_id: str | None = None):
+        locked = _locked_response()
+        if locked is not None:
+            return locked
+        target_id = str(reminder_id or request.query_params.get("id") or request.data.get("id") or "").strip()
+        if not target_id:
+            return Response({"detail": "Reminder id is required."}, status=status.HTTP_400_BAD_REQUEST)
+        deleted = get_proactive_engine().delete_reminder(target_id)
+        if not deleted:
+            return Response({"detail": "Reminder not found."}, status=status.HTTP_404_NOT_FOUND)
+        return Response({"ok": True, "deleted_id": target_id})
 
 
 class MemorySearchView(APIView):

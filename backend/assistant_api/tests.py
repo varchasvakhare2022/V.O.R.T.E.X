@@ -300,6 +300,24 @@ class AssistantToolsTests(TestCase):
             self.assertEqual(rep.source, "tool_direct")
             self.assertIn("settings", rep.content.lower())
 
+        # Compound "check battery and RAM" must not duplicate the telemetry sentence
+        with patch.object(svc.tool_registry.system_health, "run") as mk_health:
+            from assistant_api.tools.base import ToolResult
+
+            mk_health.return_value = ToolResult(
+                name="system_health",
+                success=True,
+                summary="Battery 99%, RAM 50%.",
+                data=[{"battery_percent": 99, "ac_plugged_in": True, "ram_percent": 50, "ram_used_gb": 8, "ram_total_gb": 16}],
+            )
+            rep_health = svc.build_reply(
+                user_text="check battery and RAM",
+                history=[],
+                user_id="local-user",
+                conversation_id=None,
+            )
+            self.assertEqual(rep_health.content.count("System telemetry"), 1)
+
 
 class SpeechGuardTests(TestCase):
     def test_wake_phrase_and_casual_conversation_filtering(self) -> None:
@@ -350,6 +368,36 @@ class SpeechGuardTests(TestCase):
         r8 = parse_directed_utterance("stop listening", in_followup_window=True)
         self.assertTrue(r8.accepted)
         self.assertEqual(r8.action, "sleep")
+
+        # Smart always-on direct commands work even WITHOUT "Hey Vortex" while blocking casual talk
+        for cmd_text, expected in [
+            ("open Chrome", "open Chrome"),
+            ("check battery and RAM", "check battery and RAM"),
+            ("increase volume", "increase volume"),
+            ("can you lock the laptop", "lock the laptop"),
+            ("what time is it", "what time is it"),
+            ("scroll down", "scroll down"),
+        ]:
+            d = parse_directed_utterance(cmd_text, in_followup_window=False, allow_direct_commands=True)
+            self.assertTrue(d.accepted, cmd_text)
+            self.assertEqual(d.action, "command")
+            self.assertEqual(d.reason, "direct_command")
+            self.assertEqual(d.command, expected)
+
+            # Strict mode still requires explicit wake word
+            strict = parse_directed_utterance(cmd_text, in_followup_window=False, allow_direct_commands=False)
+            self.assertFalse(strict.accepted, cmd_text)
+
+        for casual_text in [
+            "yeah I'll call you back after dinner",
+            "mom where is my phone charger",
+            "open the door please",
+            "I am talking to my friend about Chrome",
+            "how are you doing bro",
+            "wait a second hold on",
+        ]:
+            c = parse_directed_utterance(casual_text, in_followup_window=False, allow_direct_commands=True)
+            self.assertFalse(c.accepted, f"Should ignore casual speech: {casual_text}")
 
     def test_voice_identity_gallery_loads_and_scores(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

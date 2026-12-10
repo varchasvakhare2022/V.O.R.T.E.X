@@ -781,11 +781,14 @@ class AssistantService:
             return None
 
         if len(actionable_results) > 1 and all(t.name in ACTION_DIRECT_TOOLS for t in actionable_results):
-            step_lines = [
-                self._format_single_direct_tool(t, language_profile) or t.summary
-                for t in actionable_results
-            ]
-            return " ".join(part for part in step_lines if part)
+            step_lines: list[str] = []
+            seen: set[str] = set()
+            for t in actionable_results:
+                part = (self._format_single_direct_tool(t, language_profile) or t.summary or "").strip()
+                if part and part not in seen:
+                    seen.add(part)
+                    step_lines.append(part)
+            return " ".join(step_lines)
 
         return self._format_single_direct_tool(actionable_results[0], language_profile)
 

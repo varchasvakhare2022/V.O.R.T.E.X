@@ -68,6 +68,183 @@ WHISPER_HALLUCINATIONS = {
     "amara.org",
 }
 
+CONVERSATION_FILLERS = {
+    "hmm",
+    "hm",
+    "uh",
+    "um",
+    "yeah",
+    "yes",
+    "no",
+    "nope",
+    "yep",
+    "ok",
+    "okay",
+    "alright",
+    "right",
+    "haan",
+    "nahi",
+    "achha",
+    "acha",
+    "thanks",
+    "thank you",
+    "welcome",
+    "sorry",
+    "hello",
+    "hi",
+    "hey",
+    "bye",
+    "good night",
+    "good morning",
+    "good evening",
+    "what",
+    "why",
+    "who",
+    "really",
+    "seriously",
+    "oh",
+    "ah",
+    "nice",
+    "cool",
+    "fine",
+    "sure",
+    "wait",
+    "hold on",
+}
+
+HUMAN_ADDRESSED_RE = re.compile(
+    r"^(?:(?:hey|hi|hello|yo)\s+(?:man|bro|dude|mate|bhai|yaar|dost|mom|mummy|maa|dad|papa|baba|sis|sister|brother|friend|friends|guys|everyone|baby|honey|babe|there)\b|"
+    r"(?:bro|man|dude|bhai|yaar|dost|mom|mummy|maa|dad|papa|baba|listen|look)\b)",
+    re.IGNORECASE,
+)
+
+SOCIAL_CONVO_RE = re.compile(
+    r"\b(?:how are you|how r u|what are you doing|where are you|are you coming|are you free|are you there|"
+    r"can you hear me|call you later|call me back|on the phone|did you eat|did you watch|talk to you|"
+    r"miss you|love you|happy birthday|see you soon|see you later|wait a minute|wait a second|one second|"
+    r"give me a minute|kaisa hai|kya kar raha|kya kar rahe|baad mein baat|ghar kab|khana khaya)\b",
+    re.IGNORECASE,
+)
+
+FIRST_OR_THIRD_PERSON_NARRATIVE_RE = re.compile(
+    r"^(?:i|i'm|im|i'll|i've|we|we're|he|he's|she|she's|they|they're|my friend|my mom|my dad|you know|actually|so basically|today i|yesterday|tomorrow)\b",
+    re.IGNORECASE,
+)
+
+PHYSICAL_WORLD_NOUN_RE = re.compile(
+    r"\b(?:door|fridge|bottle|cup|glass|plate|bag|jacket|shoes|tv|television|fan|air conditioner|heater|stove|kettle|curtain|lights?|lamp|bed|gate|car|bike)\b",
+    re.IGNORECASE,
+)
+
+POLITE_CMD_PREFIX_RE = re.compile(
+    r"^(?:please|pls|kindly|hey|can you please|can you|could you please|could you|would you|will you|just|now)\s+",
+    re.IGNORECASE,
+)
+
+DIRECT_STANDALONE_COMMANDS = {
+    "screenshot",
+    "mute",
+    "unmute",
+    "pause",
+    "resume",
+    "minimize",
+    "maximize",
+    "restore",
+    "refresh",
+    "reload",
+    "undo",
+    "redo",
+    "copy",
+    "paste",
+    "scroll up",
+    "scroll down",
+    "volume up",
+    "volume down",
+    "zoom in",
+    "zoom out",
+    "alt tab",
+    "list windows",
+    "show windows",
+    "lock laptop",
+    "lock screen",
+    "lock computer",
+    "sleep laptop",
+    "what's on screen",
+    "whats on screen",
+    "what's on my screen",
+    "read screen",
+}
+
+DIRECT_ACTION_VERB_RE = re.compile(
+    r"^(?:open|launch|start|run|close|quit|exit|kill|shut\s+down|shutdown|restart|reboot|lock|unlock|sleep|hibernate|"
+    r"minimize|maximize|restore|focus|switch\s+to|snap|list|show|click|double\s+click|right\s+click|tap|press|hit|"
+    r"type|write|scroll|swipe|drag|copy|paste|cut|undo|redo|select|save|search|google|find|look\s+up|check|"
+    r"inspect|read|summarize|explain|calculate|play|pause|resume|stop|next|previous|skip|mute|unmute|"
+    r"increase|decrease|raise|lower|turn\s+up|turn\s+down|turn\s+on|turn\s+off|adjust|set|take|capture|screenshot|"
+    r"remember|remind|note|join|connect|disconnect|refresh|reload|zoom|kholo|band\s+karo)\b(?:\s+\S+|$)",
+    re.IGNORECASE,
+)
+
+DIRECT_INFO_QUERY_RE = re.compile(
+    r"^(?:what(?:'s| is)\s+(?:the\s+)?(?:time|date|day|weather|battery|ram|memory|cpu|disk|storage|network|ip|wifi|volume|brightness|on\s+(?:my\s+)?screen)\b|"
+    r"what\s+time\s+is\s+it\b|"
+    r"(?:battery|ram|memory|cpu|disk|system)\s+(?:status|health|telemetry|usage|level|percentage)\b|"
+    r"(?:awaaz|volume)\s+(?:badhao|kam\s+karo|mute|band)\b|"
+    r"(?:battery|ram|cpu|time|date|weather)\s+(?:check\s+karo|batao)\b|"
+    r"(?:chrome|notepad|settings|youtube|laptop|calculator|terminal)\s+(?:kholo|band\s+karo|lock\s+karo)\b|"
+    r"kya\s+time\s+hua\b)",
+    re.IGNORECASE,
+)
+
+
+def classify_direct_command(transcript: str) -> Optional[str]:
+    """
+    Identify clean imperative laptop/assistant commands from continuous mic speech
+    while rejecting casual room conversation, phone calls, and human banter.
+    Returns cleaned command string if confident, else None.
+    """
+    cleaned = " ".join((transcript or "").strip().split())
+    stripped = cleaned.strip(".,!?;:\"' ")
+    if not stripped:
+        return None
+
+    low = stripped.lower()
+    if low in CONVERSATION_FILLERS or len(low) < 3:
+        return None
+    if len(stripped.split()) > 16:
+        return None
+    if HUMAN_ADDRESSED_RE.match(low) or SOCIAL_CONVO_RE.search(low):
+        return None
+    if FIRST_OR_THIRD_PERSON_NARRATIVE_RE.match(low):
+        return None
+    if PHYSICAL_WORLD_NOUN_RE.search(low) and "windows" not in low:
+        return None
+
+    candidate = stripped
+    for _ in range(2):
+        m = POLITE_CMD_PREFIX_RE.match(candidate)
+        if not m:
+            break
+        candidate = candidate[m.end() :].strip(" ,.:;!?-")
+
+    if not candidate:
+        return None
+    cand_low = candidate.lower()
+    if cand_low in CONVERSATION_FILLERS:
+        return None
+    if FIRST_OR_THIRD_PERSON_NARRATIVE_RE.match(cand_low):
+        return None
+
+    if cand_low in DIRECT_STANDALONE_COMMANDS:
+        return candidate
+    if DIRECT_INFO_QUERY_RE.match(cand_low):
+        return candidate
+    if DIRECT_ACTION_VERB_RE.match(cand_low):
+        # Single ambiguous words like "open" or "check" with no object shouldn't fire alone
+        if len(cand_low.split()) >= 2 or cand_low in DIRECT_STANDALONE_COMMANDS:
+            return candidate
+    return None
+
 
 def _l2_norm(vec: np.ndarray) -> np.ndarray:
     arr = np.asarray(vec, dtype=np.float32).reshape(-1)
@@ -244,10 +421,15 @@ class DirectedParseResult:
     wake_detected: bool
 
 
-def parse_directed_utterance(transcript: str, *, in_followup_window: bool = False) -> DirectedParseResult:
+def parse_directed_utterance(
+    transcript: str,
+    *,
+    in_followup_window: bool = False,
+    allow_direct_commands: bool = True,
+) -> DirectedParseResult:
     """
-    Distinguish commands directed at VORTEX from normal conversation, phone calls,
-    or casual mentions of the word 'vortex' in the middle of background speech.
+    Distinguish commands directed at VORTEX (either via wake word OR clear imperative command syntax)
+    from normal conversation, phone calls, or casual background mentions.
     """
     cleaned = " ".join((transcript or "").strip().split())
     lowered = cleaned.lower().strip(".,!?;:\"' ")
@@ -260,7 +442,7 @@ def parse_directed_utterance(transcript: str, *, in_followup_window: bool = Fals
             wake_detected=False,
         )
 
-    if in_followup_window and any(phrase in lowered for phrase in SLEEP_PHRASES):
+    if any(phrase in lowered for phrase in SLEEP_PHRASES) and (in_followup_window or ANY_WAKE_RE.search(cleaned)):
         return DirectedParseResult(
             accepted=True,
             action="sleep",
@@ -316,8 +498,11 @@ def parse_directed_utterance(transcript: str, *, in_followup_window: bool = Fals
         )
 
     if in_followup_window:
-        # Avoid firing on 1-word conversational filler while follow-up window is active
-        if lowered in {"hmm", "uh", "um", "yeah", "yes", "no", "ok", "okay", "haan", "achha", "acha", "thanks", "thank you"}:
+        if (
+            lowered in CONVERSATION_FILLERS
+            or HUMAN_ADDRESSED_RE.match(lowered)
+            or SOCIAL_CONVO_RE.search(lowered)
+        ):
             return DirectedParseResult(
                 accepted=False,
                 action="ignored",
@@ -332,6 +517,17 @@ def parse_directed_utterance(transcript: str, *, in_followup_window: bool = Fals
             reason="followup_window",
             wake_detected=False,
         )
+
+    if allow_direct_commands:
+        direct_cmd = classify_direct_command(cleaned)
+        if direct_cmd:
+            return DirectedParseResult(
+                accepted=True,
+                action="command",
+                command=direct_cmd,
+                reason="direct_command",
+                wake_detected=False,
+            )
 
     return DirectedParseResult(
         accepted=False,
@@ -602,6 +798,7 @@ class AlwaysOnSpeechService:
         audio_bytes: bytes,
         language_hint: str = "hinglish",
         require_wake_word: bool = True,
+        listen_mode: str | None = None,
         camera_presence: str = "owner",
     ) -> dict:
         audio_16k, duration = decode_audio_to_16k_mono(audio_bytes)
@@ -686,8 +883,22 @@ class AlwaysOnSpeechService:
                 "followup_active": self.is_followup_active(),
             }
 
-        in_window = (not require_wake_word) or self.is_followup_active()
-        parsed = parse_directed_utterance(transcript, in_followup_window=in_window)
+        mode = (listen_mode or ("smart" if require_wake_word else "open")).strip().lower()
+        if mode == "strict":
+            in_window = self.is_followup_active()
+            allow_direct = False
+        elif mode == "open":
+            in_window = True
+            allow_direct = True
+        else:
+            in_window = self.is_followup_active()
+            allow_direct = True
+
+        parsed = parse_directed_utterance(
+            transcript,
+            in_followup_window=in_window,
+            allow_direct_commands=allow_direct,
+        )
 
         if not parsed.accepted:
             return {

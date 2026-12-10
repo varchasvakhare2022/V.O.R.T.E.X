@@ -5,8 +5,6 @@ import {
   Globe,
   Lock,
   Maximize2,
-  Mic,
-  MicOff,
   Minus,
   MousePointerClick,
   PanelLeft,
@@ -37,11 +35,9 @@ import {
   deleteNote,
   fetchNotes,
   fetchSystemTelemetry,
-  transcribeAudio,
 } from "@/services/chatService";
 import { fetchSecurityStatus, lockLaptopNow } from "@/services/securityService";
 import { useChatStore } from "@/store/chatStore";
-import { startWavStreamRecorder } from "@/utils/audioCapture";
 
 const CAPABILITY_CARDS = [
   {
@@ -84,11 +80,6 @@ function getTimeGreeting() {
   if (hour < 12) return "Good morning";
   if (hour < 17) return "Good afternoon";
   return "Good evening";
-}
-
-function getSpeechRecognition() {
-  if (typeof window === "undefined") return null;
-  return window.SpeechRecognition || window.webkitSpeechRecognition || null;
 }
 
 function resolveSpeechLanguage(language) {
@@ -173,15 +164,15 @@ export default function DesktopChatPage() {
 
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [autoSpeakReplies, setAutoSpeakReplies] = useState(true);
-  const [autoSendVoice, setAutoSendVoice] = useState(false);
   const [alwaysOnMic, setAlwaysOnMic] = useState(true);
-  const [requireWakeWord, setRequireWakeWord] = useState(true);
+  const [listenMode, setListenMode] = useState("smart");
   const [voiceEnrollBusy, setVoiceEnrollBusy] = useState(false);
-  const [sentinelStatus, setSentinelStatus] = useState({ state: "standby", label: "Sentinel ready" });
+  const [sentinelStatus, setSentinelStatus] = useState({
+    state: "standby",
+    label: "Always listening — say any command",
+  });
   const [audioLevel, setAudioLevel] = useState(0);
   const [isSpeaking, setIsSpeaking] = useState(false);
-  const [listening, setListening] = useState(false);
-  const [transcribing, setTranscribing] = useState(false);
   const [speechSupported, setSpeechSupported] = useState(false);
   const [sttSupported, setSttSupported] = useState(false);
   const [voiceStatus, setVoiceStatus] = useState("Voice ready");
@@ -205,8 +196,6 @@ export default function DesktopChatPage() {
   const closeSecuritySettings = useCallback(() => setSecurityPanelOpen(false), []);
   const transcriptRef = useRef(null);
   const composerRef = useRef(null);
-  const recognitionRef = useRef(null);
-  const wavRecorderRef = useRef(null);
 
   const {
     sessions,
@@ -274,9 +263,7 @@ export default function DesktopChatPage() {
       const parsed = JSON.parse(saved);
       setVoiceEnabled(parsed.voiceEnabled ?? true);
       setAutoSpeakReplies(parsed.autoSpeakReplies ?? true);
-      setAutoSendVoice(parsed.autoSendVoice ?? false);
-      setAlwaysOnMic(parsed.alwaysOnMic ?? true);
-      setRequireWakeWord(parsed.requireWakeWord ?? true);
+      setListenMode(parsed.listenMode ?? (parsed.requireWakeWord === false ? "open" : "smart"));
       setSelectedVoiceURI(parsed.selectedVoiceURI ?? "");
       setSpeechRate(parsed.speechRate ?? 1);
       setSpeechPitch(parsed.speechPitch ?? 1);
@@ -295,9 +282,7 @@ export default function DesktopChatPage() {
       JSON.stringify({
         voiceEnabled,
         autoSpeakReplies,
-        autoSendVoice,
-        alwaysOnMic,
-        requireWakeWord,
+        listenMode,
         selectedVoiceURI,
         speechRate,
         speechPitch,
@@ -308,9 +293,7 @@ export default function DesktopChatPage() {
   }, [
     voiceEnabled,
     autoSpeakReplies,
-    autoSendVoice,
-    alwaysOnMic,
-    requireWakeWord,
+    listenMode,
     selectedVoiceURI,
     speechRate,
     speechPitch,
@@ -435,9 +418,6 @@ export default function DesktopChatPage() {
 
   useEffect(() => {
     return () => {
-      recognitionRef.current?.stop?.();
-      wavRecorderRef.current?.cancel?.();
-      wavRecorderRef.current = null;
       if (ttsSafetyTimerRef.current) clearTimeout(ttsSafetyTimerRef.current);
       if (speechStartTimerRef.current) clearTimeout(speechStartTimerRef.current);
       if (typeof window !== "undefined") {
@@ -554,11 +534,12 @@ export default function DesktopChatPage() {
   );
 
   useAlwaysOnMic({
-    enabled: alwaysOnMic && !isSecurityLocked && !listening && !transcribing && !voiceEnrollBusy,
-    paused: isSending,
+    enabled: alwaysOnMic && !isSecurityLocked && !voiceEnrollBusy,
+    paused: false,
     deviceId: selectedInputDeviceId,
     language: speechLanguage,
-    requireWakeWord,
+    requireWakeWord: listenMode !== "open",
+    listenMode,
     ttsCooldownUntilRef,
     onStatus: setSentinelStatus,
     onAudioLevel: setAudioLevel,
@@ -573,7 +554,10 @@ export default function DesktopChatPage() {
       }
     },
     onSleep: () => {
-      setSentinelStatus({ state: "standby", label: "Sentinel standby ('Vortex')" });
+      setSentinelStatus({
+        state: "standby",
+        label: listenMode === "strict" ? "Listening for 'Vortex'" : "Always listening — say any command",
+      });
       if (voiceEnabled) {
         vortexCues.standby();
         speakText("Okay, standing by.", { interrupt: true });
@@ -634,155 +618,6 @@ export default function DesktopChatPage() {
     });
   };
 
-  const startBrowserSpeechFallback = () => {
-    const Recognition = getSpeechRecognition();
-    if (!Recognition) {
-      setVoiceStatus("Mic not supported");
-      return;
-    }
-    if (listening) {
-      recognitionRef.current?.stop?.();
-      return;
-    }
-
-    const recognition = new Recognition();
-    recognition.lang = resolveSpeechLanguage(speechLanguage);
-    recognition.interimResults = true;
-    recognition.continuous = false;
-    recognition.maxAlternatives = 1;
-    recognitionRef.current = recognition;
-    let latestTranscript = "";
-
-    setListening(true);
-    setVoiceStatus("Listening");
-
-    recognition.onresult = (event) => {
-      let transcriptText = "";
-      for (let idx = event.resultIndex; idx < event.results.length; idx += 1) {
-        transcriptText += event.results[idx][0].transcript;
-      }
-      latestTranscript = transcriptText.trim();
-      setCommandInput(latestTranscript);
-    };
-    recognition.onerror = () => {
-      setListening(false);
-      setVoiceStatus("Mic error");
-    };
-    recognition.onend = () => {
-      setListening(false);
-      setVoiceStatus("Voice ready");
-      recognitionRef.current = null;
-      if (autoSendVoice && latestTranscript) {
-        setCommandInput("");
-        sendPrompt(latestTranscript);
-      }
-    };
-    recognition.start();
-  };
-
-  const finishManualRecording = useCallback(async () => {
-    const activeRecorder = wavRecorderRef.current;
-    if (!activeRecorder) return;
-    wavRecorderRef.current = null;
-    setListening(false);
-    setAudioLevel(0);
-    setTranscribing(true);
-    setVoiceStatus("Transcribing");
-
-    const { blob, durationSec } = activeRecorder.stop();
-    if (!blob || durationSec < 0.25) {
-      setTranscribing(false);
-      setVoiceStatus("Recording too short");
-      return;
-    }
-
-    try {
-      const result = await transcribeAudio(blob, speechLanguage);
-      const transcriptText = (result.text || "").trim();
-      if (!transcriptText) {
-        setVoiceStatus("No clear speech detected");
-        return;
-      }
-      setCommandInput(transcriptText);
-      setVoiceStatus(`Transcribed (${result.language || "audio"})`);
-      if (autoSendVoice) {
-        setCommandInput("");
-        await sendPrompt(transcriptText);
-      } else {
-        composerRef.current?.focus();
-      }
-    } catch (err) {
-      setVoiceStatus(err?.message || "Transcription failed");
-      if (!window.vortexDesktop) {
-        startBrowserSpeechFallback();
-      }
-    } finally {
-      setTranscribing(false);
-    }
-  }, [speechLanguage, autoSendVoice, sendPrompt]);
-
-  const startVoiceInput = async () => {
-    if (transcribing) return;
-
-    if (wavRecorderRef.current && listening) {
-      await finishManualRecording();
-      return;
-    }
-
-    if (
-      typeof navigator === "undefined" ||
-      !navigator.mediaDevices?.getUserMedia ||
-      typeof (window.AudioContext || window.webkitAudioContext) === "undefined"
-    ) {
-      if (!window.vortexDesktop) {
-        startBrowserSpeechFallback();
-      } else {
-        setVoiceStatus("Microphone API unavailable");
-      }
-      return;
-    }
-
-    setListening(true);
-    setVoiceStatus("Starting mic...");
-
-    try {
-      // Allow always-on mic sentinel to release the mic stream cleanly first
-      await new Promise((resolve) => setTimeout(resolve, 260));
-      let heardSpeech = false;
-      let speechFrames = 0;
-      let lastSpeechAt = Date.now();
-      const startedAt = Date.now();
-
-      const controller = await startWavStreamRecorder({
-        deviceId: selectedInputDeviceId,
-        echoCancellation: true,
-        onLevel: (rms) => {
-          setAudioLevel(Math.min(1, rms / 0.025));
-          const now = Date.now();
-          if (rms >= 0.0022) {
-            speechFrames += 1;
-            if (speechFrames >= 2) {
-              heardSpeech = true;
-            }
-            lastSpeechAt = now;
-          } else if (heardSpeech && now - lastSpeechAt >= 1500 && wavRecorderRef.current === controller) {
-            finishManualRecording();
-          } else if (now - startedAt >= 18000 && wavRecorderRef.current === controller) {
-            finishManualRecording();
-          }
-        },
-      });
-      wavRecorderRef.current = controller;
-      setVoiceStatus("Listening — speak now or tap Stop");
-    } catch (err) {
-      setListening(false);
-      setAudioLevel(0);
-      wavRecorderRef.current = null;
-      setVoiceStatus(err?.message ? `Mic unavailable: ${err.message}` : "Mic unavailable");
-      await refreshAudioDevices();
-    }
-  };
-
   const handleManualLock = async () => {
     try {
       const next = await lockLaptopNow("manual_lock");
@@ -807,9 +642,9 @@ export default function DesktopChatPage() {
     if (absenceWarning || security?.presence_status === "unknown" || security?.presence_status === "obstructed") {
       return "warning";
     }
-    if (showThinking || transcribing) return "thinking";
+    if (showThinking || sentinelStatus.state === "analyzing") return "thinking";
     if (isSpeaking) return "speaking";
-    if (listening || sentinelStatus.state === "hearing" || sentinelStatus.state === "followup") {
+    if (sentinelStatus.state === "hearing" || sentinelStatus.state === "followup") {
       return "listening";
     }
     return "standby";
@@ -818,9 +653,7 @@ export default function DesktopChatPage() {
     absenceWarning,
     security?.presence_status,
     showThinking,
-    transcribing,
     isSpeaking,
-    listening,
     sentinelStatus.state,
   ]);
 
@@ -828,18 +661,24 @@ export default function DesktopChatPage() {
     if (absenceWarning) {
       return `Owner stepped away · Auto-locking in ${Math.ceil(security?.seconds_until_lock || 0)}s`;
     }
-    if (coreState === "thinking") return "Processing command and driving desktop pipeline...";
+    if (coreState === "thinking") return "Identifying command and driving desktop pipeline...";
     if (coreState === "speaking") return "Speaking response live...";
     if (coreState === "listening") return "Listening attentively to your voice...";
+    const listenDesc =
+      listenMode === "strict"
+        ? "Listening for 'Vortex'"
+        : listenMode === "open"
+          ? "Open Mic always active"
+          : "Always listening — say any command";
     if (security?.presence_status === "owner") {
       return alwaysOnMic
-        ? `Eyes on you (${Math.round((security?.score || 0) * 100)}%) · Mic Sentinel listening for 'Vortex'`
-        : `Face verified (${Math.round((security?.score || 0) * 100)}%) · Ready for commands`;
+        ? `Eyes on you (${Math.round((security?.score || 0) * 100)}%) · ${listenDesc}`
+        : `Face verified (${Math.round((security?.score || 0) * 100)}%) · Mic muted`;
     }
     return alwaysOnMic
-      ? "Standing by · Say 'Hey Vortex' anytime to command"
-      : "Core online · Ready for your next task";
-  }, [absenceWarning, security?.seconds_until_lock, security?.presence_status, security?.score, coreState, alwaysOnMic]);
+      ? `Standing by · ${listenDesc}`
+      : "Core online · Mic muted";
+  }, [absenceWarning, security?.seconds_until_lock, security?.presence_status, security?.score, coreState, alwaysOnMic, listenMode]);
 
   return (
     <div className="vortex-grid relative flex h-screen w-screen flex-col overflow-hidden bg-[#030712] text-slate-100">
@@ -854,14 +693,11 @@ export default function DesktopChatPage() {
         setVoiceEnabled={setVoiceEnabled}
         autoSpeakReplies={autoSpeakReplies}
         setAutoSpeakReplies={setAutoSpeakReplies}
-        autoSendVoice={autoSendVoice}
-        setAutoSendVoice={setAutoSendVoice}
         alwaysOnMic={alwaysOnMic}
         setAlwaysOnMic={setAlwaysOnMic}
-        requireWakeWord={requireWakeWord}
-        setRequireWakeWord={setRequireWakeWord}
+        listenMode={listenMode}
+        setListenMode={setListenMode}
         setVoiceEnrollBusy={setVoiceEnrollBusy}
-        transcribing={transcribing}
         selectedVoiceURI={selectedVoiceURI}
         setSelectedVoiceURI={setSelectedVoiceURI}
         speechRate={speechRate}
@@ -958,12 +794,12 @@ export default function DesktopChatPage() {
             }`}
             title={
               alwaysOnMic
-                ? "Always-On Selective Mic ACTIVE (Say 'Vortex' to command)"
-                : "Always-On Selective Mic OFF"
+                ? "Always-On Command Mic ACTIVE (click to pause temporarily)"
+                : "Always-On Command Mic paused (click to resume)"
             }
           >
             <Radio className={`h-3.5 w-3.5 ${alwaysOnMic ? "animate-pulse" : ""}`} />
-            <span className="hidden sm:inline">{alwaysOnMic ? "Mic Guard" : "Mic Off"}</span>
+            <span className="hidden sm:inline">{alwaysOnMic ? "Voice Active" : "Mic Paused"}</span>
           </button>
 
           <button
@@ -1080,9 +916,9 @@ export default function DesktopChatPage() {
               </div>
               <LiveWaveformBars
                 level={audioLevel}
-                active={alwaysOnMic || listening}
+                active={alwaysOnMic}
                 speaking={isSpeaking}
-                thinking={showThinking || transcribing}
+                thinking={showThinking || sentinelStatus.state === "analyzing"}
                 bars={11}
                 className="shrink-0"
               />
@@ -1116,7 +952,7 @@ export default function DesktopChatPage() {
                         <span>V.O.R.T.E.X Neural OS Online</span>
                         <LiveWaveformBars
                           level={audioLevel}
-                          active={alwaysOnMic || listening}
+                          active={alwaysOnMic}
                           speaking={isSpeaking}
                           thinking={showThinking}
                           bars={7}
@@ -1129,7 +965,9 @@ export default function DesktopChatPage() {
                         {livePresenceHeadline}
                       </p>
                       <p className="mt-1 text-xs text-slate-400">
-                        Say <span className="text-cyan-200">&ldquo;Hey Vortex&rdquo;</span> or click any capability below to launch apps, click buttons, type, scroll, research, or manage windows.
+                        Speak any command naturally anytime (e.g. <span className="text-cyan-200">&ldquo;Open Chrome&rdquo;</span>,{" "}
+                        <span className="text-cyan-200">&ldquo;Check RAM&rdquo;</span>) or say{" "}
+                        <span className="text-cyan-200">&ldquo;Hey Vortex&rdquo;</span> while casual background chatter stays ignored.
                       </p>
                     </div>
                   </div>
@@ -1218,9 +1056,9 @@ export default function DesktopChatPage() {
                   >
                     <LiveWaveformBars
                       level={audioLevel}
-                      active={alwaysOnMic || listening}
+                      active={alwaysOnMic}
                       speaking={isSpeaking}
-                      thinking={showThinking}
+                      thinking={showThinking || sentinelStatus.state === "analyzing"}
                       bars={6}
                     />
                     <span>{sentinelStatus.label}</span>
@@ -1240,27 +1078,10 @@ export default function DesktopChatPage() {
                       submit();
                     }
                   }}
-                  placeholder="Command VORTEX — open settings, click Save, type hello in Notepad, scroll down, check RAM..."
+                  placeholder="Say any command anytime or type here — open Chrome, click Save, scroll down, check RAM..."
                   lang={resolveSpeechLanguage(speechLanguage)}
                   className="max-h-36 min-h-[44px] flex-1 resize-none bg-transparent px-2.5 py-2 text-sm leading-6 text-slate-100 outline-none placeholder:text-slate-500"
                 />
-
-                <button
-                  type="button"
-                  onClick={startVoiceInput}
-                  disabled={transcribing || (!sttSupported && !getSpeechRecognition())}
-                  title={listening ? "Stop recording" : voiceStatus}
-                  className={`flex h-11 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition ${
-                    listening
-                      ? "animate-pulse border-rose-400/60 bg-rose-500/20 text-rose-100"
-                      : "border-violet-400/30 bg-violet-400/10 text-violet-100 hover:bg-violet-400/20"
-                  } disabled:opacity-40`}
-                >
-                  {listening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
-                  <span className="hidden sm:inline">
-                    {transcribing ? "Transcribing..." : listening ? "Stop" : "Speak"}
-                  </span>
-                </button>
 
                 <button
                   type="button"

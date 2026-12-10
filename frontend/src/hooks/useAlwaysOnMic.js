@@ -8,12 +8,19 @@ import {
   getMicStreamWithFallback,
 } from "@/utils/audioCapture";
 
+function standbyLabelFor(mode) {
+  if (mode === "strict") return "Listening for 'Vortex'";
+  if (mode === "open") return "Open Mic always active";
+  return "Always listening — say any command";
+}
+
 export function useAlwaysOnMic({
   enabled,
   paused = false,
   deviceId,
   language = "hinglish",
   requireWakeWord = true,
+  listenMode = "smart",
   ttsCooldownUntilRef,
   onCommand,
   onWakeOnly,
@@ -28,6 +35,8 @@ export function useAlwaysOnMic({
   languageRef.current = language;
   const requireWakeRef = useRef(requireWakeWord);
   requireWakeRef.current = requireWakeWord;
+  const listenModeRef = useRef(listenMode);
+  listenModeRef.current = listenMode;
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
 
@@ -42,6 +51,7 @@ export function useAlwaysOnMic({
     let sourceNode = null;
     let processorNode = null;
     let processingInFlight = false;
+    let queuedChunks = null;
 
     const preRollChunks = [];
     let preRollSamples = 0;
@@ -52,7 +62,7 @@ export function useAlwaysOnMic({
     let speechSamples = 0;
     let voiceStreak = 0;
     let lastVoiceAt = 0;
-    let noiseFloor = 0.0022;
+    let noiseFloor = 0.0009;
 
     const resetSegment = () => {
       isRecordingSpeech = false;
@@ -62,17 +72,24 @@ export function useAlwaysOnMic({
     };
 
     const flushSegment = async (chunksToSend) => {
-      if (processingInFlight || cancelled) return;
+      if (cancelled) return;
+      if (processingInFlight) {
+        queuedChunks = chunksToSend;
+        return;
+      }
+
       const merged = concatFloat32(chunksToSend);
-      if (merged.length < 16000 * 0.4) return;
+      if (merged.length < 16000 * 0.35) return;
 
       processingInFlight = true;
-      callbacksRef.current.onStatus?.({ state: "analyzing", label: "Checking speech..." });
+      callbacksRef.current.onStatus?.({ state: "analyzing", label: "Identifying command..." });
       try {
         const wavBlob = encodeWav16k(merged);
+        const curMode = listenModeRef.current || (requireWakeRef.current ? "smart" : "open");
         const result = await sendPassiveListenAudio(wavBlob, {
           language: languageRef.current,
-          requireWakeWord: requireWakeRef.current,
+          requireWakeWord: curMode !== "open",
+          listenMode: curMode,
         });
         if (cancelled) return;
 
@@ -102,7 +119,10 @@ export function useAlwaysOnMic({
           } else if (reason === "no_wake_word" && result.transcript) {
             callbacksRef.current.onStatus?.({
               state: "filtered",
-              label: "Background speech ignored (no 'Vortex' wake)",
+              label:
+                curMode === "strict"
+                  ? "Background speech ignored (no 'Vortex' wake)"
+                  : "Conversation ignored (not a command)",
               followupActive: result.followup_active,
             });
           } else {
@@ -110,7 +130,7 @@ export function useAlwaysOnMic({
               state: result.followup_active ? "followup" : "standby",
               label: result.followup_active
                 ? `Listening window (${Math.ceil(result.followup_seconds_remaining || 10)}s)`
-                : "Sentinel listening ('Vortex')",
+                : standbyLabelFor(curMode),
               followupActive: result.followup_active,
             });
           }
@@ -119,6 +139,11 @@ export function useAlwaysOnMic({
         // Ignore transient network errors while passive listening
       } finally {
         processingInFlight = false;
+        const pending = queuedChunks;
+        queuedChunks = null;
+        if (pending && !cancelled) {
+          flushSegment(pending);
+        }
       }
     };
 
@@ -144,10 +169,13 @@ export function useAlwaysOnMic({
         const silentGain = audioCtx.createGain();
         silentGain.gain.value = 0;
 
-        callbacksRef.current.onStatus?.({ state: "standby", label: "Sentinel listening ('Vortex')" });
+        callbacksRef.current.onStatus?.({
+          state: "standby",
+          label: standbyLabelFor(listenModeRef.current || "smart"),
+        });
 
         let lastUiLevelAt = 0;
-        let keepaliveTimer = setInterval(() => {
+        const keepaliveTimer = setInterval(() => {
           if (!cancelled && audioCtx && audioCtx.state === "suspended") {
             audioCtx.resume().catch(() => {});
           }
@@ -175,12 +203,14 @@ export function useAlwaysOnMic({
           copy.set(pcm16k);
 
           const rms = computeRms(copy);
-          const speechThresh = Math.max(0.0045, noiseFloor * 2.8);
+          const speechThresh = Math.max(0.0012, noiseFloor * 2.5);
 
           if (now - lastUiLevelAt >= 55) {
             lastUiLevelAt = now;
-            // Normalized reactive audio level [0..1] for living core and equalizer bars
-            const normLevel = Math.min(1, Math.max(0, (rms - noiseFloor * 0.7) / 0.025));
+            const normLevel = Math.min(
+              1,
+              Math.max(0, (rms - noiseFloor * 0.8) / Math.max(0.0055, noiseFloor * 7)),
+            );
             callbacksRef.current.onAudioLevel?.(normLevel);
           }
 
@@ -193,29 +223,29 @@ export function useAlwaysOnMic({
             }
 
             if (rms > speechThresh) {
-              voiceStreak += rms > speechThresh * 1.45 ? 2 : 1;
-              if (voiceStreak >= 2 && !processingInFlight) {
+              voiceStreak += rms > speechThresh * 1.35 ? 2 : 1;
+              if (voiceStreak >= 2) {
                 isRecordingSpeech = true;
                 speechChunks = [...preRollChunks];
                 speechSamples = preRollSamples;
                 lastVoiceAt = now;
-                callbacksRef.current.onStatus?.({ state: "hearing", label: "Hearing speech..." });
+                callbacksRef.current.onStatus?.({ state: "hearing", label: "Hearing voice..." });
               }
             } else {
               voiceStreak = 0;
-              noiseFloor = Math.min(0.025, Math.max(0.0007, noiseFloor * 0.96 + rms * 0.04));
+              noiseFloor = Math.min(0.025, Math.max(0.00015, noiseFloor * 0.96 + rms * 0.04));
             }
             return;
           }
 
           speechChunks.push(copy);
           speechSamples += copy.length;
-          if (rms > speechThresh * 0.8) {
+          if (rms > speechThresh * 0.72) {
             lastVoiceAt = now;
           }
 
           const silenceElapsed = now - lastVoiceAt;
-          if (silenceElapsed >= 720 || speechSamples >= 16000 * 7.5) {
+          if (silenceElapsed >= 620 || speechSamples >= 16000 * 7.5) {
             const payload = speechChunks;
             resetSegment();
             flushSegment(payload);
@@ -245,6 +275,7 @@ export function useAlwaysOnMic({
 
     return () => {
       cancelled = true;
+      queuedChunks = null;
       cleanupKeepalive?.();
       callbacksRef.current.onAudioLevel?.(0);
       try {

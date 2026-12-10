@@ -150,11 +150,15 @@ export async function fetchSystemTelemetry() {
   return response.data || {};
 }
 
-export async function sendPassiveListenAudio(audioBlob, { language = "hinglish", requireWakeWord = true } = {}) {
+export async function sendPassiveListenAudio(
+  audioBlob,
+  { language = "hinglish", requireWakeWord = true, listenMode = "smart" } = {},
+) {
   const formData = new FormData();
   formData.append("audio", audioBlob, "passive-utterance.wav");
   formData.append("language", language);
   formData.append("require_wake_word", requireWakeWord ? "true" : "false");
+  formData.append("listen_mode", listenMode);
 
   const response = await http.post("/speech/listen/", formData, {
     headers: { "Content-Type": "multipart/form-data" },

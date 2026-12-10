@@ -417,6 +417,7 @@ class AlwaysOnListenView(APIView):
 
         language_hint = str(request.data.get("language", "hinglish"))
         require_wake_word = str(request.data.get("require_wake_word", "true")).lower() != "false"
+        listen_mode = request.data.get("listen_mode")
         audio_bytes = audio_file.read()
 
         guardian = get_security_guardian()
@@ -427,6 +428,7 @@ class AlwaysOnListenView(APIView):
                 audio_bytes=audio_bytes,
                 language_hint=language_hint,
                 require_wake_word=require_wake_word,
+                listen_mode=str(listen_mode) if listen_mode is not None else None,
                 camera_presence=camera_presence,
             )
             return Response(result)

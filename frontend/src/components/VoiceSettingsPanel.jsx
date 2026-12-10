@@ -18,14 +18,11 @@ export default function VoiceSettingsPanel({
   setVoiceEnabled,
   autoSpeakReplies,
   setAutoSpeakReplies,
-  autoSendVoice,
-  setAutoSendVoice,
   alwaysOnMic,
   setAlwaysOnMic,
-  requireWakeWord,
-  setRequireWakeWord,
+  listenMode,
+  setListenMode,
   setVoiceEnrollBusy,
-  transcribing,
   selectedVoiceURI,
   setSelectedVoiceURI,
   speechRate,
@@ -100,7 +97,7 @@ export default function VoiceSettingsPanel({
         deviceId: selectedInputDeviceId,
         echoCancellation: false,
         onLevel: (rms) => {
-          setSampleLevel(Math.min(100, Math.round(rms * 1800)));
+          setSampleLevel(Math.min(100, Math.round(rms * 4200)));
         },
       });
       wavRecorderRef.current = controller;
@@ -355,30 +352,22 @@ export default function VoiceSettingsPanel({
                   <span className="text-xs uppercase tracking-[0.14em] text-slate-400">
                     Voice input mode
                   </span>
-                  <div className="rounded-xl border border-white/10 bg-white/[0.03] px-4 py-3 text-sm text-slate-300">
-                    {transcribing
-                      ? "Backend transcription in progress"
-                      : sttSupported
-                        ? "Backend audio transcription ready"
-                        : "Mic recognition unavailable"}
+                  <div className="rounded-xl border border-emerald-400/30 bg-emerald-400/[0.08] px-4 py-3 text-sm text-emerald-100">
+                    {sttSupported
+                      ? alwaysOnMic
+                        ? "Always-active hands-free command capture"
+                        : "Mic paused (click Voice Active in top bar to resume)"
+                      : "Mic recognition unavailable"}
                   </div>
                 </label>
 
                 <label className="space-y-2">
                   <span className="text-xs uppercase tracking-[0.14em] text-slate-400">
-                    Auto-send voice input
+                    Command execution
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => setAutoSendVoice(!autoSendVoice)}
-                    className={`w-full rounded-xl border px-4 py-3 text-left text-sm transition ${
-                      autoSendVoice
-                        ? "border-violet-400/40 bg-violet-400/[0.08] text-violet-100"
-                        : "border-white/10 bg-white/[0.03] text-slate-300"
-                    }`}
-                  >
-                    {autoSendVoice ? "Send after speech ends" : "Leave transcript in input box"}
-                  </button>
+                  <div className="rounded-xl border border-white/10 bg-white/[0.03] px-4 py-3 text-sm text-slate-300">
+                    Automatic on recognized owner commands
+                  </div>
                 </label>
               </div>
 
@@ -457,30 +446,56 @@ export default function VoiceSettingsPanel({
                 </div>
               ) : null}
 
-              <div className="grid gap-3 md:grid-cols-2">
+              <div className="space-y-3">
                 <button
                   type="button"
                   onClick={() => setAlwaysOnMic(!alwaysOnMic)}
-                  className={`rounded-xl border px-4 py-3 text-left text-sm transition ${
+                  className={`w-full rounded-xl border px-4 py-3 text-left text-sm transition ${
                     alwaysOnMic
                       ? "border-emerald-400/45 bg-emerald-400/10 text-emerald-100"
                       : "border-white/10 bg-white/[0.03] text-slate-300"
                   }`}
                 >
-                  Always-On Mic Sentinel: {alwaysOnMic ? "ACTIVE" : "OFF"}
+                  Always-Active Mic Sentinel: {alwaysOnMic ? "LISTENING 24/7" : "PAUSED"}
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() => setRequireWakeWord(!requireWakeWord)}
-                  className={`rounded-xl border px-4 py-3 text-left text-sm transition ${
-                    requireWakeWord
-                      ? "border-cyan-400/45 bg-cyan-400/10 text-cyan-100"
-                      : "border-amber-400/35 bg-amber-400/10 text-amber-100"
-                  }`}
-                >
-                  Wake Gate ('Vortex'): {requireWakeWord ? "REQUIRED" : "OPEN MIC"}
-                </button>
+                <div className="rounded-xl border border-white/10 bg-slate-950/45 p-3">
+                  <div className="mb-2 flex items-center justify-between text-xs text-slate-300">
+                    <span className="uppercase tracking-[0.12em]">Command Identification Mode</span>
+                    <span className="text-cyan-200">
+                      {listenMode === "smart"
+                        ? "Auto Commands + 'Vortex'"
+                        : listenMode === "strict"
+                          ? "Wake Word Only"
+                          : "Open Mic"}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 text-xs">
+                    {[
+                      { id: "smart", label: "Smart Commands" },
+                      { id: "strict", label: "Strict 'Vortex'" },
+                      { id: "open", label: "Open Mic" },
+                    ].map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setListenMode(opt.id)}
+                        className={`rounded-lg border px-2.5 py-2 text-center transition ${
+                          listenMode === opt.id
+                            ? "border-cyan-400/60 bg-cyan-400/20 font-medium text-cyan-100"
+                            : "border-white/10 text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="mt-2 text-[11px] leading-5 text-slate-400">
+                    Smart Commands executes direct commands (&ldquo;open Chrome&rdquo;, &ldquo;check RAM&rdquo;,
+                    &ldquo;volume up&rdquo;) and &ldquo;Hey Vortex ...&rdquo; automatically while ignoring casual
+                    chat and phone calls.
+                  </p>
+                </div>
               </div>
 
               <div className="mt-3 grid gap-3 md:grid-cols-2">
@@ -577,7 +592,7 @@ export default function VoiceSettingsPanel({
                 </div>
                 <div className="flex items-center justify-between rounded-xl border border-white/8 bg-slate-950/40 px-4 py-3">
                   <span>Speech recognition</span>
-                  <span>{transcribing ? "Working" : sttSupported ? "Ready" : "Unavailable"}</span>
+                  <span>{sttSupported ? (alwaysOnMic ? "Listening 24/7" : "Paused") : "Unavailable"}</span>
                 </div>
               </div>
 

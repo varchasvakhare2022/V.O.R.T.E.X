@@ -61,15 +61,17 @@ export function useAlwaysOnMic({
     let isRecordingSpeech = false;
     let speechChunks = [];
     let speechSamples = 0;
+    let speechPeakRms = 0;
     let voiceStreak = 0;
     let bargeStreak = 0;
     let lastVoiceAt = 0;
-    let noiseFloor = 0.0009;
+    let noiseFloor = 0.0018;
 
     const resetSegment = () => {
       isRecordingSpeech = false;
       speechChunks = [];
       speechSamples = 0;
+      speechPeakRms = 0;
       voiceStreak = 0;
     };
 
@@ -267,13 +269,13 @@ export function useAlwaysOnMic({
           }
 
           bargeStreak = 0;
-          const speechThresh = Math.max(0.001, noiseFloor * 2.2);
+          const speechThresh = Math.max(0.0038, noiseFloor * 2.6);
 
           if (now - lastUiLevelAt >= 55) {
             lastUiLevelAt = now;
             const normLevel = Math.min(
               1,
-              Math.max(0, (rms - noiseFloor * 0.8) / Math.max(0.005, noiseFloor * 6.5)),
+              Math.max(0, (rms - noiseFloor * 0.8) / Math.max(0.006, noiseFloor * 6.5)),
             );
             callbacksRef.current.onAudioLevel?.(normLevel);
           }
@@ -287,32 +289,42 @@ export function useAlwaysOnMic({
             }
 
             if (rms > speechThresh) {
-              voiceStreak += rms > speechThresh * 1.35 ? 2 : 1;
-              if (voiceStreak >= 2) {
+              voiceStreak += rms > speechThresh * 1.4 ? 2 : 1;
+              if (voiceStreak >= 3) {
                 isRecordingSpeech = true;
                 speechChunks = [...preRollChunks];
                 speechSamples = preRollSamples;
+                speechPeakRms = rms;
                 lastVoiceAt = now;
                 callbacksRef.current.onStatus?.({ state: "hearing", label: "Hearing voice..." });
               }
             } else {
               voiceStreak = 0;
-              noiseFloor = Math.min(0.012, Math.max(0.00015, noiseFloor * 0.96 + rms * 0.04));
+              noiseFloor = Math.min(0.012, Math.max(0.0003, noiseFloor * 0.95 + rms * 0.05));
             }
             return;
           }
 
           speechChunks.push(copy);
           speechSamples += copy.length;
-          if (rms > speechThresh * 0.68) {
+          if (rms > speechPeakRms) speechPeakRms = rms;
+          if (rms > Math.max(0.0028, speechThresh * 0.85)) {
             lastVoiceAt = now;
           }
 
           const silenceElapsed = now - lastVoiceAt;
           if (silenceElapsed >= 560 || speechSamples >= 16000 * 7.5) {
             const payload = speechChunks;
+            const peakWasSpeech = speechPeakRms >= Math.max(0.0048, noiseFloor * 2.8);
             resetSegment();
-            flushSegment(payload);
+            if (peakWasSpeech) {
+              flushSegment(payload);
+            } else {
+              callbacksRef.current.onStatus?.({
+                state: "standby",
+                label: standbyLabelFor(listenModeRef.current || "smart"),
+              });
+            }
           }
         };
 

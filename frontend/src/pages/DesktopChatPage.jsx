@@ -833,13 +833,18 @@ export default function DesktopChatPage() {
     }
   };
 
+  const absenceWarnThreshold = Math.min(
+    4.0,
+    Math.max(2.0, (security?.config?.absence_lock_seconds || 8) * 0.55),
+  );
   const absenceWarning =
     !isSecurityLocked &&
     security?.config?.continuous_guard_enabled &&
     security?.has_enrolled_face &&
+    security?.presence_status !== "owner" &&
     security?.seconds_until_lock !== null &&
     security?.seconds_until_lock !== undefined &&
-    security.seconds_until_lock < Math.max(2, (security.config.absence_lock_seconds || 8) - 1.5);
+    security.seconds_until_lock <= absenceWarnThreshold;
 
   const coreState = useMemo(() => {
     if (isSecurityLocked) return "locked";

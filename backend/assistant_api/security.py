@@ -264,7 +264,10 @@ class SecurityGuardianService:
                 and self.engine.has_enrolled_face()
                 and now >= self._enrolling_until
             ):
-                seconds_until_lock = max(0.0, self.config.absence_lock_seconds - seconds_since_owner)
+                if self.presence_status == "owner" and seconds_since_owner < 1.2:
+                    seconds_until_lock = float(self.config.absence_lock_seconds)
+                else:
+                    seconds_until_lock = max(0.0, self.config.absence_lock_seconds - seconds_since_owner)
 
             return {
                 "security_enabled": getattr(settings, "VORTEX_SECURITY_ENABLED", True),
@@ -802,7 +805,8 @@ class SecurityGuardianService:
                 overlay_jpeg = self._render_overlay_jpeg(frame, None, current_presence, current_state)
             else:
                 self._dark_streak = 0
-                if motion < 0.25:
+                # Real hardware webcams produce subtle sensor noise (>0.06); only treat near-zero bit-identical feeds as frozen
+                if motion < 0.06:
                     self._frozen_streak += 1
                 else:
                     self._frozen_streak = 0
@@ -1010,12 +1014,12 @@ class SecurityGuardianService:
         else:
             pose_ptp = 0.0
 
-        # Any blink or slight 3D posture shift refreshes continuous liveness window
-        if ear_ptp >= 0.045 or pose_ptp >= 0.028:
+        # Any blink, micro-posture shift, or natural camera motion refreshes continuous liveness window
+        if ear_ptp >= 0.025 or pose_ptp >= 0.014 or self._motion_energy >= 0.12:
             self._unlocked_static_since = now
             return True
 
-        return (now - self._unlocked_static_since) < 30.0
+        return (now - self._unlocked_static_since) < 120.0
 
     def evaluate_frame(self, frame: np.ndarray, *, now: float | None = None) -> float:
         """Process a single BGR frame through face recognition, anti-spoofing, and challenge guards."""
@@ -1036,7 +1040,7 @@ class SecurityGuardianService:
         if locked_challenge and has_enrolled:
             return self._process_active_challenge_tick(frame, cur_now)
 
-        use_recovery = state_snapshot == "LOCKED" or (cur_now - last_seen) > 2.5
+        use_recovery = state_snapshot == "LOCKED" or (cur_now - last_seen) > 0.7
         threshold = self.config.unlock_threshold if state_snapshot == "LOCKED" else self.config.keepalive_threshold
         match = self.engine.match_frame(
             frame,
@@ -1105,7 +1109,7 @@ class SecurityGuardianService:
                         self._emit_event("locked_spoof", "Photo or screen spoof detected. Locking laptop now.")
                 else:
                     self._spoof_streak = 0
-                    freeze_ok = (not self.config.strict_liveness) or (self._frozen_streak < 75)
+                    freeze_ok = (not self.config.strict_liveness) or (self._frozen_streak < 180)
                     self.presence_status = "owner"
                     if self.state == "LOCKED" and not is_enrolling:
                         if liveness_mode == "challenge":
@@ -1138,9 +1142,9 @@ class SecurityGuardianService:
                         elif not freeze_ok:
                             self.last_quality_warning = "Static/frozen camera input detected; natural movement required."
                         else:
-                            self.last_quality_warning = (
-                                "Motionless face detected for 30s — blink or shift naturally to stay unlocked."
-                            )
+                            # Keep owner presence fresh while verified face is clearly looking at screen without spoof signals
+                            self.last_owner_seen_at = cur_now
+                            self.last_quality_warning = ""
             elif match.face_detected and not match.matched:
                 self._owner_unlock_streak = 0
                 self._spoof_streak = 0
@@ -1162,12 +1166,26 @@ class SecurityGuardianService:
                             self._reset_liveness_tracking()
                             self._emit_event("locked_intruder", "Unauthorized person detected. Laptop locked.")
                 else:
-                    self.presence_status = "unclear_face"
+                    if (
+                        self.state == "UNLOCKED"
+                        and self.presence_status == "owner"
+                        and (cur_now - self.last_owner_seen_at) < 1.6
+                    ):
+                        self.presence_status = "owner"
+                    else:
+                        self.presence_status = "unclear_face"
             else:
                 self._owner_unlock_streak = 0
                 self._intruder_streak = 0
                 self._spoof_streak = 0
-                self.presence_status = "absent"
+                if (
+                    self.state == "UNLOCKED"
+                    and self.presence_status == "owner"
+                    and (cur_now - self.last_owner_seen_at) < 1.6
+                ):
+                    self.presence_status = "owner"
+                else:
+                    self.presence_status = "absent"
                 if (
                     self.state == "UNLOCKED"
                     and self.config.continuous_guard_enabled

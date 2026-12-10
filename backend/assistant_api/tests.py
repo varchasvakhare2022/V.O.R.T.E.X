@@ -142,7 +142,7 @@ class SecurityGuardianAndAPITests(TestCase):
             health = self.client.get("/api/health/")
             self.assertEqual(health.status_code, 200)
             self.assertEqual(health.json()["status"], "ok")
-            self.assertEqual(health.json()["api_version"], 3)
+            self.assertEqual(health.json()["api_version"], 4)
 
             status_res = self.client.get("/api/security/status/")
             self.assertEqual(status_res.status_code, 200)
@@ -1245,6 +1245,66 @@ class AdvancedUpgradeTests(TestCase):
             )
             self.assertTrue(out["accepted"])
             self.assertEqual(out["command"], "Open Chrome")
+
+    def test_continuous_guard_no_false_away_while_owner_still_or_brief_miss(self) -> None:
+        from assistant_api.security import SecurityGuardianService
+        from vortex.core.face_engine import FaceMatchResult
+        from vortex.core.liveness import FacialGeometry, PassiveSpoofResult
+
+        with tempfile.TemporaryDirectory() as tmp:
+            guardian = SecurityGuardianService(data_dir=Path(tmp))
+            guardian.state = "UNLOCKED"
+            guardian.config.continuous_guard_enabled = True
+            guardian.config.absence_lock_seconds = 8.0
+            guardian.config.strict_liveness = True
+            guardian.last_owner_seen_at = 100.0
+            guardian.presence_status = "owner"
+            guardian._frozen_streak = 0
+
+            frame = np.full((240, 320, 3), 120, dtype=np.uint8)
+            match_owner = FaceMatchResult(
+                matched=True,
+                score=0.72,
+                best_template_score=0.72,
+                top_k_score=0.72,
+                centroid_score=0.72,
+                face_detected=True,
+                det_score=0.95,
+                sharpness=50.0,
+                frontal_score=0.92,
+                bbox=[80, 60, 200, 200],
+            )
+            match_miss = FaceMatchResult(matched=False, score=0.0, best_template_score=0.0, top_k_score=0.0, centroid_score=0.0, face_detected=False)
+            static_geom = FacialGeometry(0.34, 0.34, 0.34, 110.0, 0.0, 0.52, (140.0, 130.0), 120.0, used_106=True)
+
+            with (
+                patch.object(guardian.engine, "has_enrolled_face", return_value=True),
+                patch.object(guardian.spoof_detector, "analyze", return_value=PassiveSpoofResult(False, 0.0, 0.0, 0.0, 0.0)),
+                patch.object(guardian.engine, "extract_facial_geometry", return_value=static_geom),
+            ):
+                # Motionless owner looking at screen 45s+ still keeps owner presence fresh (not false 'owner away')
+                guardian._unlocked_static_since = 50.0
+                with patch.object(guardian.engine, "match_frame", return_value=match_owner):
+                    guardian.evaluate_frame(frame, now=100.5)
+                    self.assertEqual(guardian.presence_status, "owner")
+                    self.assertAlmostEqual(guardian.last_owner_seen_at, 100.5, places=2)
+                    self.assertFalse(guardian._absence_warned)
+
+                # Brief 0.9s transient miss keeps stable 'owner' presence without yellow flicker
+                with patch.object(guardian.engine, "match_frame", return_value=match_miss):
+                    guardian.evaluate_frame(frame, now=101.4)
+                    self.assertEqual(guardian.presence_status, "owner")
+
+                # Genuine absence >= 1.6s marks absent and locks cleanly after 8s
+                with patch.object(guardian.engine, "match_frame", return_value=match_miss):
+                    guardian.evaluate_frame(frame, now=102.5)
+                    self.assertEqual(guardian.presence_status, "absent")
+                    guardian.evaluate_frame(frame, now=106.0)
+                    self.assertTrue(guardian._absence_warned)
+                    guardian.evaluate_frame(frame, now=109.0)
+                    self.assertEqual(guardian.state, "LOCKED")
+                    self.assertEqual(guardian.lock_reason, "owner_absent")
+
 
 
 

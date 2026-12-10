@@ -657,11 +657,11 @@ class FaceRecognitionEngine:
             return None, err or "models_unavailable"
 
         enhanced, enh_mode = enhance_webcam_frame(frame_bgr, strength="auto")
-        faces = self._detector.detect(enhanced, score_thresh=0.45)
+        faces = self._detector.detect(enhanced, score_thresh=0.36)
 
         if not faces and allow_recovery_pass:
             recovery, enh_mode = enhance_webcam_frame(frame_bgr, strength="recovery")
-            faces = self._detector.detect(recovery, score_thresh=0.36)
+            faces = self._detector.detect(recovery, score_thresh=0.28)
             if faces:
                 enhanced = recovery
             else:
@@ -671,7 +671,7 @@ class FaceRecognitionEngine:
                 x0, x1 = int(w * 0.15), int(w * 0.85)
                 center = recovery[y0:y1, x0:x1]
                 if center.size > 0:
-                    center_faces = self._detector.detect(center, score_thresh=0.36)
+                    center_faces = self._detector.detect(center, score_thresh=0.28)
                     for cf in center_faces:
                         cf.bbox[0] += x0
                         cf.bbox[2] += x0

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
+import difflib
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import time
 
 from django.conf import settings
 
@@ -86,6 +89,12 @@ APP_CATALOG: dict[str, dict] = {
         "focus_titles": ["Visual Studio Code", "Code"],
         "launch": ["cmd.exe", "/c", "start", "", "code"],
         "process_names": ["Code.exe"],
+    },
+    "antigravity": {
+        "aliases": ["antigravity", "antigravity ide", "anti gravity", "anti-gravity"],
+        "focus_titles": ["Antigravity IDE", "Antigravity"],
+        "launch": None,
+        "process_names": ["Antigravity.exe", "Antigravity IDE.exe"],
     },
     "spotify": {
         "aliases": ["spotify"],
@@ -297,9 +306,24 @@ CLOSE_PATTERNS = (
 )
 
 _UWP_APPS_CACHE: dict[str, str] | None = None
+_START_MENU_CACHE: tuple[float, list[tuple[str, Path]]] | None = None
+
+SW_RESTORE = 9
+SW_MAXIMIZE = 3
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_OWN_PROCESS_ID = os.getpid()
+
+
+def _normalize_app_token(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (text or "").lower())
 
 
 def _get_start_menu_shortcuts() -> list[tuple[str, Path]]:
+    global _START_MENU_CACHE
+    now = time.monotonic()
+    if _START_MENU_CACHE is not None and (now - _START_MENU_CACHE[0]) < 30.0:
+        return _START_MENU_CACHE[1]
+
     roots = [
         Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
         Path(os.environ.get("PROGRAMDATA", "C:\\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
@@ -313,7 +337,222 @@ def _get_start_menu_shortcuts() -> list[tuple[str, Path]]:
                 if fname.lower().endswith((".lnk", ".url")):
                     stem = Path(fname).stem.lower()
                     found.append((stem, Path(dirpath) / fname))
+    _START_MENU_CACHE = (now, found)
     return found
+
+
+def _query_process_exe_name(pid: int) -> str:
+    if pid <= 0 or sys.platform != "win32":
+        return ""
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return ""
+    try:
+        size = wintypes.DWORD(512)
+        buf = ctypes.create_unicode_buffer(size.value)
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return os.path.basename(buf.value)
+    except Exception:
+        return ""
+    finally:
+        kernel32.CloseHandle(handle)
+    return ""
+
+
+def enumerate_app_windows() -> list[dict]:
+    """List visible/minimized top-level application windows with title, exe name, and state."""
+    if sys.platform != "win32":
+        return []
+    user32 = ctypes.windll.user32
+    windows: list[dict] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _enum_cb(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        title = buf.value.strip()
+        if not title or title in {"Program Manager", "VORTEX Desktop"}:
+            return True
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == _OWN_PROCESS_ID:
+            return True
+        exe_name = _query_process_exe_name(pid.value)
+        windows.append(
+            {
+                "hwnd": int(hwnd),
+                "title": title,
+                "pid": int(pid.value),
+                "exe": exe_name,
+                "is_minimized": bool(user32.IsIconic(hwnd)),
+                "is_maximized": bool(user32.IsZoomed(hwnd)),
+            }
+        )
+        return True
+
+    user32.EnumWindows(_enum_cb, 0)
+    return windows
+
+
+def bring_window_to_front(hwnd: int, *, maximize: bool = False) -> tuple[bool, bool]:
+    """Restore if minimized, maximize when requested, and transfer Windows foreground focus."""
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    was_minimized = bool(user32.IsIconic(hwnd))
+    if was_minimized:
+        user32.ShowWindow(hwnd, SW_RESTORE)
+    if maximize:
+        user32.ShowWindow(hwnd, SW_MAXIMIZE)
+
+    fg = user32.GetForegroundWindow()
+    fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+    cur_tid = kernel32.GetCurrentThreadId()
+    attached = False
+    try:
+        if fg_tid and fg_tid != cur_tid:
+            attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+    finally:
+        if attached and fg_tid:
+            try:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+            except Exception:
+                pass
+    time.sleep(0.05)
+    return was_minimized, bool(user32.IsZoomed(hwnd))
+
+
+def find_matching_window(
+    *,
+    aliases: list[str] | None = None,
+    focus_titles: list[str] | None = None,
+    process_names: list[str] | None = None,
+    target_name: str = "",
+) -> dict | None:
+    """Find best matching open or minimized window by process name, title substring, or normalized form."""
+    windows = enumerate_app_windows()
+    if not windows:
+        return None
+
+    proc_targets = {p.lower() for p in (process_names or []) if p}
+    proc_stems = {_normalize_app_token(Path(p).stem) for p in proc_targets}
+    title_terms = [t.strip().lower() for t in [*(focus_titles or []), *(aliases or []), target_name] if t and t.strip()]
+    norm_terms = [_normalize_app_token(t) for t in title_terms if len(_normalize_app_token(t)) >= 3]
+
+    best_score = -1
+    best_win: dict | None = None
+    for win in windows:
+        title_low = win["title"].lower()
+        title_norm = _normalize_app_token(title_low)
+        exe_low = (win.get("exe") or "").lower()
+        exe_stem_norm = _normalize_app_token(Path(exe_low).stem) if exe_low else ""
+
+        score = 0
+        if exe_low and exe_low in proc_targets:
+            score = max(score, 100)
+        if exe_stem_norm and exe_stem_norm in proc_stems:
+            score = max(score, 95)
+        if exe_stem_norm and any(nt == exe_stem_norm or nt in exe_stem_norm for nt in norm_terms):
+            score = max(score, 85)
+        for term in title_terms:
+            if term == title_low:
+                score = max(score, 90)
+            elif re.search(rf"\b{re.escape(term)}\b", title_low):
+                score = max(score, 75)
+            elif term in title_low:
+                score = max(score, 65)
+        for nt in norm_terms:
+            if nt in title_norm:
+                score = max(score, 55)
+
+        if score <= 0:
+            continue
+        # Prefer minimized windows only slightly less? No, prioritize higher confidence, then non-empty title
+        if score > best_score:
+            best_score = score
+            best_win = win
+
+    return best_win
+
+
+def get_installed_app_names(limit: int = 40) -> list[str]:
+    """Collect installed Start Menu + Catalog app names for STT vocabulary priming and fuzzy recovery."""
+    names: dict[str, str] = {}
+    for app_key, cfg in APP_CATALOG.items():
+        disp = (cfg.get("focus_titles") or [app_key.title()])[0]
+        names[_normalize_app_token(disp)] = disp
+    for stem, _path in _get_start_menu_shortcuts():
+        if "uninstall" in stem or len(stem) < 2:
+            continue
+        cleaned = re.sub(r"\s+", " ", stem).strip()
+        pretty = " ".join(w if w.isupper() else w.capitalize() for w in cleaned.split())
+        names.setdefault(_normalize_app_token(cleaned), pretty)
+    # Put high-signal developer & daily apps first cleanly
+    ordered = sorted(names.values(), key=lambda n: (n.lower() not in {"antigravity", "antigravity ide", "chrome", "google chrome", "visual studio code", "brave", "discord", "spotify", "whatsapp"}, n.lower()))
+    return ordered[:limit]
+
+
+def resolve_known_app_name(target: str) -> str | None:
+    """Resolve exact, normalized, or high-confidence fuzzy match against catalog, shortcuts, and windows."""
+    cleaned = (target or "").strip(" ,.!?\"'")
+    if not cleaned:
+        return None
+    low = cleaned.lower()
+    norm = _normalize_app_token(low)
+    if not norm:
+        return None
+
+    # 1. Exact/normalized catalog match
+    for app_key, cfg in APP_CATALOG.items():
+        for alias in cfg.get("aliases", []):
+            if alias.lower() == low or _normalize_app_token(alias) == norm:
+                return app_key
+
+    # 2. Running windows
+    if find_matching_window(target_name=cleaned):
+        return cleaned
+
+    # 3. Start Menu shortcuts exact/normalized/substring
+    shortcuts = _get_start_menu_shortcuts()
+    for stem, _sc in shortcuts:
+        if "uninstall" in stem:
+            continue
+        if stem == low or _normalize_app_token(stem) == norm:
+            return stem
+    if len(norm) >= 4:
+        for stem, _sc in shortcuts:
+            if "uninstall" in stem:
+                continue
+            if low in stem or norm in _normalize_app_token(stem):
+                return stem
+
+    # 4. High-confidence fuzzy match (only for plausible multi-char words)
+    if len(norm) >= 5:
+        best_ratio = 0.0
+        best_match: str | None = None
+        candidates = [(alias, app_key) for app_key, cfg in APP_CATALOG.items() for alias in cfg.get("aliases", [])]
+        candidates.extend((stem, stem) for stem, _sc in shortcuts if "uninstall" not in stem)
+        for cand_str, resolved in candidates:
+            cn = _normalize_app_token(cand_str)
+            if not cn:
+                continue
+            ratio = difflib.SequenceMatcher(None, norm, cn).ratio()
+            if ratio > best_ratio:
+                best_ratio = ratio
+                best_match = resolved
+        if best_ratio >= 0.78:
+            return best_match
+
+    return None
 
 
 def _get_uwp_apps() -> dict[str, str]:
@@ -379,7 +618,7 @@ class DesktopAppControlTool(BaseTool):
 
         app_key = self._detect_app(lowered)
         if app_key is not None:
-            return self._run_catalog_action(action, app_key)
+            return self._run_catalog_action(action, app_key, raw_query=lowered)
 
         target_name = self._extract_target_name(query, action)
         if not target_name:
@@ -391,25 +630,55 @@ class DesktopAppControlTool(BaseTool):
             )
 
         if action == "open":
-            return self._open_dynamic_target(target_name)
+            return self._open_dynamic_target(target_name, raw_query=lowered)
         return self._close_dynamic_target(target_name)
 
-    def _run_catalog_action(self, action: str, app_key: str) -> ToolResult:
+    def _run_catalog_action(self, action: str, app_key: str, *, raw_query: str = "") -> ToolResult:
         app = APP_CATALOG[app_key]
         try:
             if action == "open":
-                subprocess.Popen(
-                    app["launch"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    shell=False,
-                )
-                return ToolResult(
-                    name=self.name,
-                    success=True,
-                    summary=f"Opened {app_key}.",
-                    data=[{"action": "open", "app": app_key, "status": "opened"}],
-                )
+                wants_new_instance = any(tok in raw_query for tok in ("new window", "new tab", "incognito", "private window"))
+                if not wants_new_instance:
+                    existing = find_matching_window(
+                        aliases=app.get("aliases", []),
+                        focus_titles=app.get("focus_titles", []),
+                        process_names=app.get("process_names", []),
+                        target_name=app_key,
+                    )
+                    if existing:
+                        was_min, _ = bring_window_to_front(existing["hwnd"], maximize=True)
+                        status_label = "maximized_existing" if was_min or not existing.get("is_maximized") else "focused_existing"
+                        action_phrase = "Restored and maximized" if was_min else "Maximized and focused"
+                        return ToolResult(
+                            name=self.name,
+                            success=True,
+                            summary=f"{action_phrase} existing {app_key} window ({existing['title']}).",
+                            data=[
+                                {
+                                    "action": "open",
+                                    "app": app_key,
+                                    "status": status_label,
+                                    "was_minimized": was_min,
+                                    "window_title": existing["title"],
+                                }
+                            ],
+                        )
+
+                if app.get("launch"):
+                    subprocess.Popen(
+                        app["launch"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        shell=False,
+                    )
+                    return ToolResult(
+                        name=self.name,
+                        success=True,
+                        summary=f"Opened {app_key}.",
+                        data=[{"action": "open", "app": app_key, "status": "opened"}],
+                    )
+
+                return self._open_dynamic_target(app_key, raw_query=raw_query, skip_existing_check=True)
 
             if not app.get("allow_close", True):
                 return ToolResult(
@@ -467,9 +736,39 @@ class DesktopAppControlTool(BaseTool):
                 error=str(exc),
             )
 
-    def _open_dynamic_target(self, target_name: str) -> ToolResult:
+    def _open_dynamic_target(
+        self,
+        target_name: str,
+        *,
+        raw_query: str = "",
+        skip_existing_check: bool = False,
+    ) -> ToolResult:
         cleaned = target_name.strip(" \"'.")
         lowered = cleaned.lower()
+        norm_target = _normalize_app_token(lowered)
+
+        # 0. Check already-open/minimized window first unless user explicitly asked for a new window
+        wants_new = any(tok in raw_query for tok in ("new window", "new tab"))
+        if not skip_existing_check and not wants_new:
+            existing = find_matching_window(target_name=cleaned)
+            if existing:
+                was_min, _ = bring_window_to_front(existing["hwnd"], maximize=True)
+                status_label = "maximized_existing" if was_min or not existing.get("is_maximized") else "focused_existing"
+                action_phrase = "Restored and maximized" if was_min else "Maximized and focused"
+                return ToolResult(
+                    name=self.name,
+                    success=True,
+                    summary=f"{action_phrase} existing {cleaned} window ({existing['title']}).",
+                    data=[
+                        {
+                            "action": "open",
+                            "app": cleaned,
+                            "status": status_label,
+                            "was_minimized": was_min,
+                            "window_title": existing["title"],
+                        }
+                    ],
+                )
 
         # 1. Local path or drive (e.g., "d drive", "c:\\users")
         drive_match = re.match(r"^([a-z])\s*drive$", lowered)
@@ -493,18 +792,33 @@ class DesktopAppControlTool(BaseTool):
                 data=[{"action": "open", "app": cleaned, "status": "opened"}],
             )
 
-        # 2. Start Menu shortcut match
+        # 2. Start Menu shortcut match (exact -> normalized -> substring -> fuzzy)
         shortcuts = _get_start_menu_shortcuts()
         best_shortcut: Path | None = None
         for stem, sc_path in shortcuts:
-            if stem == lowered:
+            if "uninstall" in stem:
+                continue
+            if stem == lowered or (norm_target and _normalize_app_token(stem) == norm_target):
                 best_shortcut = sc_path
                 break
         if best_shortcut is None:
             for stem, sc_path in shortcuts:
-                if lowered in stem and "uninstall" not in stem:
+                if "uninstall" in stem:
+                    continue
+                if lowered in stem or (len(norm_target) >= 4 and norm_target in _normalize_app_token(stem)):
                     best_shortcut = sc_path
                     break
+        if best_shortcut is None and len(norm_target) >= 5:
+            best_ratio = 0.0
+            for stem, sc_path in shortcuts:
+                if "uninstall" in stem:
+                    continue
+                ratio = difflib.SequenceMatcher(None, norm_target, _normalize_app_token(stem)).ratio()
+                if ratio > best_ratio:
+                    best_ratio = ratio
+                    best_shortcut = sc_path if ratio >= 0.78 else best_shortcut
+            if best_ratio < 0.78:
+                best_shortcut = None
 
         if best_shortcut is not None:
             subprocess.Popen(
@@ -520,7 +834,7 @@ class DesktopAppControlTool(BaseTool):
             )
 
         # 3. Executable on PATH
-        exe_path = shutil.which(lowered) or shutil.which(lowered.replace(" ", ""))
+        exe_path = shutil.which(lowered) or shutil.which(norm_target)
         if exe_path:
             subprocess.Popen([exe_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return ToolResult(
@@ -532,9 +846,9 @@ class DesktopAppControlTool(BaseTool):
 
         # 4. Windows StartApps (UWP / Microsoft Store apps)
         uwp = _get_uwp_apps()
-        matched_uwp_name = next((name for name in uwp if name == lowered), None) or next(
-            (name for name in uwp if lowered in name),
-            None,
+        matched_uwp_name = (
+            next((name for name in uwp if name == lowered or _normalize_app_token(name) == norm_target), None)
+            or next((name for name in uwp if lowered in name or (len(norm_target) >= 4 and norm_target in _normalize_app_token(name))), None)
         )
         if matched_uwp_name:
             app_id = uwp[matched_uwp_name]
@@ -667,11 +981,15 @@ class DesktopAppControlTool(BaseTool):
 
     def _detect_app(self, lowered: str) -> str | None:
         # Match longest alias first so "youtube music" matches before "youtube"
+        norm_q = _normalize_app_token(lowered)
         candidates: list[tuple[int, str, str]] = []
         for app_key, config in APP_CATALOG.items():
             for alias in config.get("aliases", []):
                 candidates.append((len(alias), alias, app_key))
         for _length, alias, app_key in sorted(candidates, reverse=True):
             if re.search(rf"\b{re.escape(alias)}\b", lowered):
+                return app_key
+            na = _normalize_app_token(alias)
+            if len(na) >= 6 and na in norm_q:
                 return app_key
         return None

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from django.conf import settings
 
-from .speech_guard import decode_audio_to_16k_mono, is_cuda_runtime_error, normalize_quiet_speech
+from .speech_guard import build_stt_bias, decode_audio_to_16k_mono, is_cuda_runtime_error, normalize_quiet_speech
 
 
 @dataclass
@@ -24,13 +24,16 @@ class SpeechTranscriptionService:
         raw_bytes = b"".join(uploaded_file.chunks())
         audio_16k, decoded_duration = decode_audio_to_16k_mono(raw_bytes)
         language = self._resolve_language_hint(language_hint)
+        initial_prompt, hotwords = build_stt_bias(language_hint)
         transcribe_kwargs = {
             "task": "transcribe",
             "language": language,
             "beam_size": 5,
             "vad_filter": True,
+            "vad_parameters": {"min_silence_duration_ms": 350, "speech_pad_ms": 220},
             "condition_on_previous_text": False,
-            "initial_prompt": self._build_initial_prompt(language_hint),
+            "initial_prompt": initial_prompt,
+            "hotwords": hotwords,
         }
 
         if audio_16k.size > 0:
@@ -95,11 +98,13 @@ class SpeechTranscriptionService:
 
             device = "cpu" if force_cpu else settings.VORTEX_STT_DEVICE
             compute_type = "int8" if force_cpu else settings.VORTEX_STT_COMPUTE_TYPE
+            model_kwargs = {"device": device, "compute_type": compute_type}
+            if device == "cpu":
+                model_kwargs["cpu_threads"] = min(8, max(2, os.cpu_count() or 4))
             try:
                 self._model = WhisperModel(
                     settings.VORTEX_STT_MODEL,
-                    device=device,
-                    compute_type=compute_type,
+                    **model_kwargs,
                 )
             except Exception as exc:
                 if not force_cpu and device != "cpu" and is_cuda_runtime_error(exc):
@@ -107,6 +112,7 @@ class SpeechTranscriptionService:
                         settings.VORTEX_STT_MODEL,
                         device="cpu",
                         compute_type="int8",
+                        cpu_threads=min(8, max(2, os.cpu_count() or 4)),
                     )
                 else:
                     raise

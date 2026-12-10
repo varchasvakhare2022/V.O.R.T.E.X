@@ -5,6 +5,7 @@ import ctypes
 from ctypes import wintypes
 import io
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -862,43 +863,141 @@ class VoiceIdentityService:
         return self.get_status()
 
 
+def build_stt_bias(language_hint: str = "hinglish") -> tuple[str, str]:
+    """Build dynamic initial_prompt and hotwords from Vortex core commands and installed desktop apps."""
+    try:
+        from assistant_api.tools.desktop_app_control import get_installed_app_names
+
+        apps = get_installed_app_names(limit=28)
+    except Exception:
+        apps = ["Antigravity", "Antigravity IDE", "Chrome", "Visual Studio Code", "Notepad", "Settings"]
+
+    app_list_str = ", ".join(apps[:22])
+    hotwords = ", ".join(["Vortex", "Hey Vortex", *apps[:24]])
+    lowered = (language_hint or "").strip().lower()
+    if lowered in {"hi", "hi-in", "hindi"}:
+        prompt = f"Hey Vortex. {app_list_str} kholo, band karo, check battery, search the web, kya time hua hai."
+    else:
+        prompt = (
+            f"Hey Vortex. Open {app_list_str}. Close Chrome, maximize Antigravity, switch to Visual Studio Code, "
+            "lock laptop, check battery and RAM, search the web, what's on screen, kya time hua hai."
+        )
+    return prompt, hotwords
+
+
+def _extract_app_action_target(command: str) -> str | None:
+    m = re.match(
+        r"^\s*(?:open|launch|start|run|close|quit|kill|focus|switch\s+to|maximize|maximise|minimize|minimise|restore)\s+(?:the\s+|an?\s+|app\s+)?(?P<target>.+?)\s*$",
+        command or "",
+        re.IGNORECASE,
+    )
+    if not m:
+        return None
+    target = re.sub(r"\b(?:please|now|for me|window|app|application)\b", "", m.group("target"), flags=re.IGNORECASE)
+    return target.strip(" ,.!?\"'") or None
+
+
+def _is_unresolved_app_command(command: str) -> bool:
+    target = _extract_app_action_target(command)
+    if not target:
+        return False
+    low = target.lower()
+    if any(tok in low for tok in ("youtube", "google", "http", ".com", "drive", "\\", ":", "window", "screen")):
+        return False
+    try:
+        from assistant_api.tools.desktop_app_control import resolve_known_app_name
+
+        return resolve_known_app_name(target) is None
+    except Exception:
+        return False
+
+
+def _normalize_spoken_command(command: str) -> str:
+    """Fix common spaced-word artifacts like 'open anti gravity' -> 'open Antigravity'."""
+    if not command:
+        return ""
+    out = re.sub(r"\banti[\s-]+gravity(?:\s+ide)?\b", "Antigravity", command, flags=re.IGNORECASE)
+    return " ".join(out.split())
+
+
 class AlwaysOnSpeechService:
     """
-    Combines fast Whisper transcription, hallucination rejection, wake-phrase/direct-address
-    filtering, active follow-up window, and owner speaker verification.
+    Combines fast Whisper transcription, dynamic installed-app biasing, adaptive
+    high-accuracy rescue decoding, wake-phrase/direct-address filtering, active
+    follow-up window, and owner speaker verification.
     """
 
     def __init__(self) -> None:
         self._model = None
+        self._rescue_model = None
         self._model_lock = threading.Lock()
         self._followup_until: float = 0.0
         self.voice_id = VoiceIdentityService(data_dir=Path(settings.REPO_ROOT) / "data")
+
+    def _build_whisper_model(self, model_name: str, *, force_cpu: bool = False, local_only: bool = False):
+        from faster_whisper import WhisperModel
+
+        device = "cpu" if force_cpu else settings.VORTEX_STT_DEVICE
+        compute_type = "int8" if force_cpu else settings.VORTEX_STT_COMPUTE_TYPE
+        kwargs: dict = {"device": device, "compute_type": compute_type}
+        if device == "cpu":
+            kwargs["cpu_threads"] = min(8, max(2, os.cpu_count() or 4))
+        if local_only:
+            kwargs["local_files_only"] = True
+        try:
+            return WhisperModel(model_name, **kwargs)
+        except Exception as exc:
+            if not force_cpu and device != "cpu" and is_cuda_runtime_error(exc):
+                cpu_kwargs = {
+                    "device": "cpu",
+                    "compute_type": "int8",
+                    "cpu_threads": min(8, max(2, os.cpu_count() or 4)),
+                }
+                if local_only:
+                    cpu_kwargs["local_files_only"] = True
+                return WhisperModel(model_name, **cpu_kwargs)
+            raise
 
     def _get_wake_model(self, *, force_cpu: bool = False):
         if force_cpu or self._model is None:
             with self._model_lock:
                 if force_cpu or self._model is None:
-                    from faster_whisper import WhisperModel
-
                     model_name = getattr(settings, "VORTEX_WAKE_STT_MODEL", "tiny")
-                    device = "cpu" if force_cpu else settings.VORTEX_STT_DEVICE
-                    compute_type = "int8" if force_cpu else settings.VORTEX_STT_COMPUTE_TYPE
-                    try:
-                        self._model = WhisperModel(
-                            model_name,
-                            device=device,
-                            compute_type=compute_type,
-                        )
-                    except Exception as exc:
-                        if not force_cpu and device != "cpu" and is_cuda_runtime_error(exc):
-                            self._model = WhisperModel(
-                                model_name,
-                                device="cpu",
-                                compute_type="int8",
-                            )
-                        else:
-                            raise
+                    self._model = self._build_whisper_model(model_name, force_cpu=force_cpu)
         return self._model
+
+    def _get_rescue_model(self):
+        wake_name = getattr(settings, "VORTEX_WAKE_STT_MODEL", "tiny")
+        rescue_name = getattr(settings, "VORTEX_STT_MODEL", "small")
+        if not rescue_name or rescue_name == wake_name:
+            return None
+        if self._rescue_model is None:
+            with self._model_lock:
+                if self._rescue_model is None:
+                    try:
+                        # Prefer already-cached model offline so live commands never hang downloading
+                        self._rescue_model = self._build_whisper_model(rescue_name, force_cpu=True, local_only=True)
+                    except Exception:
+                        return None
+        return self._rescue_model
+
+    def _decode_segments(self, model, audio_16k: np.ndarray, transcribe_kwargs: dict) -> tuple[str, float]:
+        segments, _info = model.transcribe(audio_16k, **transcribe_kwargs)
+        segments_list = list(segments)
+        kept_texts: list[str] = []
+        logprobs: list[float] = []
+        for seg in segments_list:
+            if getattr(seg, "no_speech_prob", 0.0) > 0.72:
+                continue
+            avg_lp = float(getattr(seg, "avg_logprob", -0.3) or -0.3)
+            if avg_lp < -1.35:
+                continue
+            txt = seg.text.strip()
+            if txt:
+                kept_texts.append(txt)
+                logprobs.append(avg_lp)
+        mean_lp = float(sum(logprobs) / len(logprobs)) if logprobs else -2.0
+        return " ".join(kept_texts).strip(), mean_lp
 
     def is_followup_active(self) -> bool:
         return time.time() < self._followup_until
@@ -954,53 +1053,30 @@ class AlwaysOnSpeechService:
             }
 
         norm_audio = normalize_quiet_speech(audio_16k)
-        lang = None if language_hint in {"hinglish", "mixed", "auto"} else ("hi" if "hi" in language_hint.lower() else "en")
+        is_hindi_explicit = "hi" in language_hint.lower() and language_hint.lower() not in {"hinglish", "mixed", "auto"}
+        primary_lang = "hi" if is_hindi_explicit else "en"
+        initial_prompt, hotwords = build_stt_bias(language_hint)
         transcribe_kwargs = {
             "task": "transcribe",
-            "language": lang,
-            "beam_size": 2,
+            "language": primary_lang,
+            "beam_size": 4,
+            "best_of": 4,
             "vad_filter": True,
+            "vad_parameters": {"min_silence_duration_ms": 350, "speech_pad_ms": 220},
             "condition_on_previous_text": False,
-            "initial_prompt": (
-                "Hey Vortex. Open Chrome, lock laptop, increase volume, check battery, "
-                "search the web, kya time hua hai, remember that."
-            ),
+            "initial_prompt": initial_prompt,
+            "hotwords": hotwords,
         }
 
         try:
             model = self._get_wake_model()
-            segments, _info = model.transcribe(norm_audio, **transcribe_kwargs)
-            segments_list = list(segments)
+            transcript, mean_logprob = self._decode_segments(model, norm_audio, transcribe_kwargs)
         except Exception as exc:
             if is_cuda_runtime_error(exc):
                 model = self._get_wake_model(force_cpu=True)
-                segments, _info = model.transcribe(norm_audio, **transcribe_kwargs)
-                segments_list = list(segments)
+                transcript, mean_logprob = self._decode_segments(model, norm_audio, transcribe_kwargs)
             else:
                 raise
-
-        kept_texts: list[str] = []
-        for seg in segments_list:
-            if getattr(seg, "no_speech_prob", 0.0) > 0.72:
-                continue
-            if getattr(seg, "avg_logprob", 0.0) < -1.35:
-                continue
-            txt = seg.text.strip()
-            if txt:
-                kept_texts.append(txt)
-
-        transcript = " ".join(kept_texts).strip()
-        if not transcript:
-            return {
-                "accepted": False,
-                "action": "ignored",
-                "reason": "low_speech_confidence",
-                "transcript": "",
-                "command": "",
-                "speaker_ok": True,
-                "speaker_score": 1.0,
-                "followup_active": self.is_followup_active(),
-            }
 
         mode = (listen_mode or ("smart" if require_wake_word else "open")).strip().lower()
         if mode == "strict":
@@ -1013,11 +1089,73 @@ class AlwaysOnSpeechService:
             in_window = self.is_followup_active()
             allow_direct = True
 
-        parsed = parse_directed_utterance(
-            transcript,
-            in_followup_window=in_window,
-            allow_direct_commands=allow_direct,
+        parsed = (
+            parse_directed_utterance(
+                transcript,
+                in_followup_window=in_window,
+                allow_direct_commands=allow_direct,
+            )
+            if transcript
+            else DirectedParseResult(False, "ignored", "", "low_speech_confidence", False)
         )
+
+        # Two-stage adaptive rescue using cached small Whisper when fast pass has low confidence,
+        # Hindi mixed audio in Hinglish mode, or an unrecognized app target (e.g. "open and dig it...")
+        needs_rescue = (
+            (not transcript and metrics["active_rms"] >= 0.004)
+            or (transcript and mean_logprob < -0.58)
+            or (parsed.accepted and parsed.action == "command" and _is_unresolved_app_command(parsed.command))
+        )
+        if needs_rescue:
+            rescue_model = self._get_rescue_model()
+            if rescue_model is not None:
+                rescue_lang = None if language_hint in {"hinglish", "mixed", "auto"} else primary_lang
+                rescue_kwargs = {
+                    **transcribe_kwargs,
+                    "language": rescue_lang,
+                    "beam_size": 2,
+                    "best_of": 2,
+                }
+                try:
+                    rescue_txt, rescue_lp = self._decode_segments(rescue_model, norm_audio, rescue_kwargs)
+                    if rescue_txt:
+                        rescue_parsed = parse_directed_utterance(
+                            rescue_txt,
+                            in_followup_window=in_window,
+                            allow_direct_commands=allow_direct,
+                        )
+                        rescue_resolved_better = (
+                            parsed.accepted
+                            and parsed.action == "command"
+                            and _is_unresolved_app_command(parsed.command)
+                            and rescue_parsed.accepted
+                            and not _is_unresolved_app_command(rescue_parsed.command)
+                        )
+                        if (
+                            rescue_resolved_better
+                            or (not parsed.accepted and rescue_parsed.accepted)
+                            or rescue_lp > mean_logprob + 0.08
+                        ):
+                            transcript = rescue_txt
+                            mean_logprob = rescue_lp
+                            parsed = rescue_parsed
+                except Exception:
+                    pass
+
+        if not transcript:
+            return {
+                "accepted": False,
+                "action": "ignored",
+                "reason": "low_speech_confidence",
+                "transcript": "",
+                "command": "",
+                "speaker_ok": True,
+                "speaker_score": 1.0,
+                "followup_active": self.is_followup_active(),
+            }
+
+        if parsed.accepted and parsed.command:
+            parsed.command = _normalize_spoken_command(parsed.command)
 
         if not parsed.accepted:
             return {

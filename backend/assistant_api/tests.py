@@ -1020,6 +1020,104 @@ class AdvancedUpgradeTests(TestCase):
             self.assertTrue(done_ev["success"])
             self.assertEqual(done_ev["sources"][0]["url"], "https://finance.yahoo.com/quote/TSLA")
 
+    def test_open_app_maximizes_minimized_existing_window_and_recognizes_antigravity(self) -> None:
+        from assistant_api.tools.desktop_app_control import DesktopAppControlTool, resolve_known_app_name
+
+        tool = DesktopAppControlTool()
+        self.assertEqual(tool._detect_app("open antigravity"), "antigravity")
+        self.assertEqual(tool._detect_app("open anti gravity"), "antigravity")
+
+        with (
+            patch(
+                "assistant_api.tools.desktop_app_control.find_matching_window",
+                return_value={
+                    "hwnd": 99901,
+                    "title": "V.O.R.T.E.X - Antigravity IDE",
+                    "pid": 1234,
+                    "exe": "Antigravity IDE.exe",
+                    "is_minimized": True,
+                    "is_maximized": False,
+                },
+            ) as mk_find,
+            patch(
+                "assistant_api.tools.desktop_app_control.bring_window_to_front",
+                return_value=(True, True),
+            ) as mk_front,
+            patch("assistant_api.tools.desktop_app_control.subprocess.Popen") as mk_popen,
+        ):
+            res = tool.run("open antigravity")
+            self.assertTrue(res.success)
+            self.assertEqual(res.data[0]["status"], "maximized_existing")
+            self.assertTrue(res.data[0]["was_minimized"])
+            mk_find.assert_called_once()
+            mk_front.assert_called_once_with(99901, maximize=True)
+            mk_popen.assert_not_called()
+
+        with (
+            patch("assistant_api.tools.desktop_app_control.find_matching_window", return_value=None),
+            patch(
+                "assistant_api.tools.desktop_app_control._get_start_menu_shortcuts",
+                return_value=[("antigravity", Path("C:/Fake/Antigravity.lnk"))],
+            ),
+            patch("assistant_api.tools.desktop_app_control.subprocess.Popen") as mk_popen_launch,
+        ):
+            self.assertEqual(resolve_known_app_name("anti gravity"), "antigravity")
+            res_launch = tool.run("open antigravity")
+            self.assertTrue(res_launch.success)
+            mk_popen_launch.assert_called_once()
+
+    def test_always_on_speech_small_rescue_recovers_antigravity_from_mangled_tiny_decode(self) -> None:
+        import io
+        import wave
+
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            t = np.linspace(0, 1.4, 22400, endpoint=False, dtype=np.float32)
+            wf.writeframes((np.sin(2 * np.pi * 210 * t) * 0.12 * 32767).astype(np.int16).tobytes())
+
+        class TinyMangledSeg:
+            text = "Open and dig it every day"
+            no_speech_prob = 0.04
+            avg_logprob = -0.78
+
+        class SmallRescuedSeg:
+            text = "Open Antigravity"
+            no_speech_prob = 0.02
+            avg_logprob = -0.24
+
+        class FakeInfo:
+            language = "en"
+            duration = 1.4
+
+        class TinyFakeModel:
+            def transcribe(self, *args, **kwargs):
+                self.last_kwargs = kwargs
+                return [TinyMangledSeg()], FakeInfo()
+
+        class SmallFakeModel:
+            def transcribe(self, *args, **kwargs):
+                self.last_kwargs = kwargs
+                return [SmallRescuedSeg()], FakeInfo()
+
+        always_on = AlwaysOnSpeechService()
+        tiny_m = TinyFakeModel()
+        small_m = SmallFakeModel()
+        always_on._model = tiny_m
+        always_on._rescue_model = small_m
+
+        with patch.object(always_on.voice_id, "verify_speaker", return_value=(True, 0.92)):
+            out = always_on.process_passive_audio(
+                audio_bytes=buf.getvalue(),
+                language_hint="hinglish",
+                listen_mode="smart",
+            )
+            self.assertTrue(out["accepted"])
+            self.assertEqual(out["command"], "Open Antigravity")
+            self.assertIn("Antigravity", small_m.last_kwargs.get("hotwords", ""))
+
 
 
 

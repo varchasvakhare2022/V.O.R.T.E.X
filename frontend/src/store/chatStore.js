@@ -515,13 +515,17 @@ export const useChatStore = create(
               : [...withUserReplaced, finalAssistant];
 
             const finalActDone = get().liveActivity;
+            const finalizedSteps = (finalActDone?.steps || []).map((s) =>
+              s.state === "now" || s.state === "pending" ? { ...s, state: "ok" } : s,
+            );
+            const hasStepError = finalizedSteps.some((s) => s.state === "bad");
             if (finalActDone) {
               liveActivityClearTimer = setTimeout(() => {
                 const cur = get().liveActivity;
-                if (cur?.phase === "complete") {
+                if (cur?.phase === "complete" || cur?.phase === "error") {
                   set({ liveActivity: null });
                 }
-              }, 4500);
+              }, hasStepError ? 3600 : 2800);
             }
 
             return {
@@ -531,13 +535,20 @@ export const useChatStore = create(
               liveActivity: finalActDone
                 ? {
                     ...finalActDone,
-                    phase: "complete",
+                    phase: hasStepError ? "error" : "complete",
                     form: "sphere",
-                    glyph: (result.assistantMessage?.toolResults || []).length > 0 ? "check" : finalActDone.glyph,
+                    label: hasStepError
+                      ? "Action could not complete"
+                      : finalActDone.label === "Composing reply"
+                        ? "Completed"
+                        : finalActDone.label,
+                    glyph: hasStepError
+                      ? "excl"
+                      : (result.assistantMessage?.toolResults || []).length > 0
+                        ? "check"
+                        : finalActDone.glyph,
                     doneAt: Date.now(),
-                    steps: (finalActDone.steps || []).map((s) =>
-                      s.state === "now" || s.state === "pending" ? { ...s, state: "ok" } : s,
-                    ),
+                    steps: finalizedSteps,
                   }
                 : null,
               streamingReply: {

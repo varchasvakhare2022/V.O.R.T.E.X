@@ -8,7 +8,7 @@ import time
 from django.conf import settings
 
 from .base import BaseTool, ToolResult
-from .desktop_app_control import APP_CATALOG
+from .desktop_app_control import APP_CATALOG, bring_window_to_front, find_matching_window
 from .desktop_input_control import send_hotkey
 
 
@@ -163,6 +163,10 @@ class WindowManagerTool(BaseTool):
             for hwnd, title in windows:
                 if c_low in title.lower():
                     return hwnd, title
+        # Process-aware / normalized fallback when window title differs from app name
+        win = find_matching_window(aliases=candidates, target_name=target)
+        if win:
+            return win["hwnd"], win["title"]
         return None
 
     def _show_matching_window(self, lowered: str, action_name: str, sw_cmd: int) -> ToolResult:
@@ -189,7 +193,10 @@ class WindowManagerTool(BaseTool):
                 summary="No active window found.",
                 error="GetForegroundWindow returned null.",
             )
-        user32.ShowWindow(hwnd, sw_cmd)
+        if sw_cmd == SW_MAXIMIZE:
+            bring_window_to_front(hwnd, maximize=True)
+        else:
+            user32.ShowWindow(hwnd, sw_cmd)
         return ToolResult(
             name=self.name,
             success=True,
@@ -209,11 +216,7 @@ class WindowManagerTool(BaseTool):
                 data=[{"action": "focus_app", "app": target}],
             )
         hwnd, title = match
-        if user32.IsIconic(hwnd):
-            user32.ShowWindow(hwnd, SW_RESTORE)
-        # Allow Windows foreground lock nudge via Alt key if needed
-        user32.SetForegroundWindow(hwnd)
-        time.sleep(0.05)
+        bring_window_to_front(hwnd, maximize=bool(user32.IsIconic(hwnd)))
         after = self._get_active_window_title() or title
         return ToolResult(
             name=self.name,

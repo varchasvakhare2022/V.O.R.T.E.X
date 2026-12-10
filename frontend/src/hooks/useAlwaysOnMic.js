@@ -56,7 +56,7 @@ export function useAlwaysOnMic({
 
     const preRollChunks = [];
     let preRollSamples = 0;
-    const MAX_PREROLL_SAMPLES = 16000 * 0.65;
+    const MAX_PREROLL_SAMPLES = 16000 * 0.75;
 
     let isRecordingSpeech = false;
     let speechChunks = [];
@@ -228,10 +228,10 @@ export function useAlwaysOnMic({
 
           if (synthSpeaking || inCooldown) {
             if (synthSpeaking && callbacksRef.current.onBargeIn) {
-              const bargeThresh = Math.max(0.011, noiseFloor * 6.5);
+              const bargeThresh = Math.max(0.032, noiseFloor * 11.0);
               if (rms > bargeThresh) {
                 bargeStreak += 1;
-                if (bargeStreak >= 3) {
+                if (bargeStreak >= 4) {
                   bargeStreak = 0;
                   if (ttsCooldownUntilRef) ttsCooldownUntilRef.current = 0;
                   callbacksRef.current.onBargeIn();
@@ -298,7 +298,7 @@ export function useAlwaysOnMic({
           }
 
           const silenceElapsed = now - lastVoiceAt;
-          if (silenceElapsed >= 620 || speechSamples >= 16000 * 7.5) {
+          if (silenceElapsed >= 760 || speechSamples >= 16000 * 7.5) {
             const payload = speechChunks;
             resetSegment();
             flushSegment(payload);

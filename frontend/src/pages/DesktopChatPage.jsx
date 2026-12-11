@@ -35,6 +35,7 @@ import { useAutoScroll } from "@/hooks/useAutoScroll";
 import { useAlwaysOnMic } from "@/hooks/useAlwaysOnMic";
 import {
   addNote,
+  askScreenRegion,
   deleteNote,
   extendSpeechFollowup,
   fetchNotes,
@@ -155,6 +156,7 @@ export default function DesktopChatPage() {
       return "jarvis";
     }
   });
+  const [snipDismissAt, setSnipDismissAt] = useState(0);
   const [orbPinned, setOrbPinned] = useState(false);
   const [security, setSecurity] = useState(null);
   const [securityError, setSecurityError] = useState("");
@@ -197,6 +199,7 @@ export default function DesktopChatPage() {
   const isSpeakingRef = useRef(false);
   const streamSpeechStateRef = useRef({ streamKey: null, offset: 0, cancelled: false });
   const queuedVoicePromptRef = useRef("");
+  const activeSnipRegionRef = useRef(null);
   const [proactiveToast, setProactiveToast] = useState(null);
   const closeVoiceSettings = useCallback(() => setSettingsOpen(false), []);
   const closeSecuritySettings = useCallback(() => setSecurityPanelOpen(false), []);
@@ -224,6 +227,7 @@ export default function DesktopChatPage() {
     clearError,
     dismissActivity,
     submitTeachScreenClick,
+    recordCircleRegionTurn,
     setGlobalSearchQuery,
   } = useChatStore();
 
@@ -677,7 +681,29 @@ export default function DesktopChatPage() {
         speakText("Okay, standing by.", { interrupt: true });
       }
     },
-    onCommand: (cmd, res) => {
+    onCommand: async (cmd, res) => {
+      const snip = activeSnipRegionRef.current;
+      const cleanLow = String(cmd || "").trim().toLowerCase().replace(/[.!?]+$/, "");
+      const isConfirmReply = ["confirm", "yes", "approve", "cancel", "no", "abort", "stop"].includes(cleanLow);
+      if (snip && Date.now() - snip.ts < 45000 && !isConfirmReply) {
+        activeSnipRegionRef.current = null;
+        setSnipDismissAt(Date.now());
+        setSentinelStatus({
+          state: "accepted",
+          label: `Circled action: "${cmd}"`,
+        });
+        try {
+          const regionRes = await askScreenRegion({ ...snip.rect, question: cmd });
+          recordCircleRegionTurn({
+            question: cmd,
+            answer: regionRes.answer,
+            confirmationPending: regionRes.confirmation_pending || null,
+          });
+        } catch {
+          sendPrompt(cmd);
+        }
+        return;
+      }
       setSentinelStatus({
         state: "accepted",
         label: `Executed (${res.reason}): "${cmd}"`,
@@ -788,6 +814,10 @@ export default function DesktopChatPage() {
     const unsubscribe = window.vortexDesktop?.onOrbCommand?.((action) => {
       if (action && typeof action === "object" && action.type === "submit_prompt" && action.text) {
         sendPromptRef.current?.(String(action.text));
+      } else if (action && typeof action === "object" && action.type === "snip_region_active" && action.rect) {
+        activeSnipRegionRef.current = { rect: action.rect, ts: Date.now() };
+      } else if (action && typeof action === "object" && action.type === "snip_region_cleared") {
+        activeSnipRegionRef.current = null;
       } else if (action && typeof action === "object" && action.type === "dismiss_activity") {
         dismissActivity();
       } else if (action === "stop_speaking") {
@@ -956,6 +986,7 @@ export default function DesktopChatPage() {
       screenAnnotations: latestLiveReply?.screenAnnotations || [],
       teachPending: latestLiveReply?.teachPending || null,
       confirmationPending: latestLiveReply?.confirmationPending || null,
+      snipDismissAt,
     });
   }, [
     isSecurityLocked,
@@ -978,6 +1009,7 @@ export default function DesktopChatPage() {
     latestLiveReply?.screenAnnotations,
     latestLiveReply?.teachPending,
     latestLiveReply?.confirmationPending,
+    snipDismissAt,
   ]);
 
   return (

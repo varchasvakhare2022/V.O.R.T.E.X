@@ -620,6 +620,49 @@ export const useChatStore = create(
       clearError: () => set({ error: null }),
       dismissActivity: () => set({ liveActivity: null }),
 
+      recordCircleRegionTurn: ({ question = "", answer = "", confirmationPending = null }) => {
+        const { activeSessionId } = get();
+        const userMsg = {
+          id: `snip-u-${Date.now()}`,
+          role: "user",
+          content: `[Circled screen region] ${question}`,
+          createdAt: new Date().toISOString(),
+          status: "sent",
+          toolResults: [],
+          retrievedMemories: [],
+        };
+        const assistantMsg = {
+          id: `snip-a-${Date.now() + 1}`,
+          role: "assistant",
+          content: answer || "Processed circled region.",
+          createdAt: new Date().toISOString(),
+          status: "sent",
+          source: "circle_to_ask",
+          metadata: {
+            reply_source: "circle_to_ask",
+            confirmation_pending: confirmationPending || null,
+          },
+          confirmationPending: confirmationPending || null,
+          toolResults: [],
+          retrievedMemories: [],
+        };
+        set((state) => ({
+          latestLiveReply: {
+            id: assistantMsg.id,
+            content: assistantMsg.content,
+            streamedViaId: null,
+            diagram: null,
+            screenAnnotations: [],
+            teachPending: null,
+            confirmationPending: confirmationPending || null,
+          },
+          messagesBySession: {
+            ...state.messagesBySession,
+            [activeSessionId]: [...(state.messagesBySession[activeSessionId] || []), userMsg, assistantMsg],
+          },
+        }));
+      },
+
       submitTeachScreenClick: async ({ x, y, goal = "", label = "", executeNow = true }) => {
         const { activeSessionId, sessions } = get();
         const currentSession = sessions.find((s) => s.id === activeSessionId);

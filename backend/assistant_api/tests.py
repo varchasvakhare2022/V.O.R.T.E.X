@@ -142,7 +142,7 @@ class SecurityGuardianAndAPITests(TestCase):
             health = self.client.get("/api/health/")
             self.assertEqual(health.status_code, 200)
             self.assertEqual(health.json()["status"], "ok")
-            self.assertEqual(health.json()["api_version"], 11)
+            self.assertEqual(health.json()["api_version"], 12)
 
             status_res = self.client.get("/api/security/status/")
             self.assertEqual(status_res.status_code, 200)
@@ -1795,7 +1795,7 @@ class AdvancedUpgradeTests(TestCase):
         client = APIClient()
         health = client.get("/api/health/")
         self.assertEqual(health.status_code, 200)
-        self.assertEqual(health.data["api_version"], 11)
+        self.assertEqual(health.data["api_version"], 12)
 
         conv = Conversation.objects.create(title="Teach Session", user_id="local-user")
         with tempfile.TemporaryDirectory() as tmp:
@@ -1993,6 +1993,94 @@ class AdvancedUpgradeTests(TestCase):
                     self.assertIn("whatsapp", reply_pronoun.content.lower())
                     mk_front.assert_called_once()
                     mk_popen.assert_not_called()
+
+    @override_settings(VORTEX_SECURITY_ENABLED=False, VORTEX_TOOLS_ENABLED=True)
+    def test_circle_to_ask_region_send_message_click_and_copy(self) -> None:
+        from assistant_api.adaptive_screen_agent import _parse_circled_send_text, is_circled_region_action_query
+
+        self.assertEqual(_parse_circled_send_text("send him a hy"), (True, "hy"))
+        self.assertEqual(_parse_circled_send_text("send her hello"), (True, "hello"))
+        self.assertEqual(_parse_circled_send_text("reply ok got it"), (True, "ok got it"))
+        self.assertEqual(_parse_circled_send_text("send a message see you soon"), (True, "see you soon"))
+        self.assertEqual(_parse_circled_send_text("send him a message"), (True, ""))
+        self.assertTrue(is_circled_region_action_query("send him a hy"))
+        self.assertTrue(is_circled_region_action_query("open this chat"))
+        self.assertFalse(is_circled_region_action_query("what does this error mean?"))
+
+        svc = AssistantService()
+        svc.provider = None
+        client = APIClient()
+        fake_region = {
+            "region": {"x": 160, "y": 420, "w": 220, "h": 64},
+            "screenshot_path": "",
+            "ocr_text": "Timmo Bua\nCv kaise banae",
+            "ocr_lines": ["Timmo Bua", "Cv kaise banae"],
+            "vision_analysis": "",
+        }
+        wa_win = {"hwnd": 555, "title": "WhatsApp", "app": "whatsapp", "rect": [0, 0, 1920, 1080], "is_minimized": False}
+
+        with (
+            patch("assistant_api.views.get_assistant_service", return_value=svc),
+            patch("assistant_api.tools.screen_observer.ScreenObserverTool.observe_region", return_value=fake_region) as mk_obs,
+            patch("assistant_api.adaptive_screen_agent.get_active_window_context", return_value=wa_win),
+            patch("assistant_api.adaptive_screen_agent.bring_window_to_front", return_value=(False, False)) as mk_front,
+            patch("assistant_api.adaptive_screen_agent.ctypes.windll.user32.SetCursorPos") as mk_cursor,
+            patch.object(DesktopInputControlTool, "_mouse_click_here") as mk_click,
+            patch.object(DesktopInputControlTool, "_find_uia_element_center", return_value=None),
+            patch("assistant_api.tools.desktop_input_control.send_unicode_text") as mk_type,
+            patch("assistant_api.tools.desktop_input_control.send_hotkey") as mk_key,
+            patch("assistant_api.tools.desktop_input_control.set_clipboard_text", return_value=True) as mk_clip,
+        ):
+            # 1) "send him a hy" over a circled WhatsApp chat skips slow Vision & gates via confirmation
+            res = client.post(
+                "/api/screen/region-ask/",
+                data={"x": 160, "y": 420, "w": 220, "h": 64, "question": "send him a hy"},
+                format="json",
+            )
+            self.assertEqual(res.status_code, 200)
+            self.assertFalse(res.data["executed"])
+            self.assertEqual(res.data["confirmation_pending"]["tool_name"], "circle_to_ask_action")
+            self.assertIn("Timmo Bua", res.data["answer"])
+            self.assertIn("hy", res.data["answer"])
+            mk_obs.assert_called_with(x=160, y=420, w=220, h=64, query="send him a hy", include_vision=False)
+            mk_click.assert_not_called()
+            mk_type.assert_not_called()
+
+            # 2) Confirming clicks the circled chat center (270, 452), types "hy", and sends Enter
+            conf_res = client.post(
+                "/api/chat/",
+                data={"message": "confirm", "memory_enabled": False},
+                format="json",
+            )
+            self.assertIn(conf_res.status_code, (200, 201))
+            self.assertEqual(conf_res.data["source"], "tool_confirmed")
+            self.assertIn("hy", conf_res.data["assistant_message"]["content"])
+            mk_front.assert_called_with(555, maximize=False)
+            mk_cursor.assert_any_call(270, 452)
+            mk_click.assert_called_with("left")
+            mk_type.assert_called_with("hy")
+            mk_key.assert_called_with("enter")
+
+            # 3) "open this" executes immediate click on circled center
+            mk_click.reset_mock()
+            res_open = client.post(
+                "/api/screen/region-ask/",
+                data={"x": 160, "y": 420, "w": 220, "h": 64, "question": "open this"},
+                format="json",
+            )
+            self.assertEqual(res_open.status_code, 200)
+            self.assertTrue(res_open.data["executed"])
+            mk_click.assert_called_with("left")
+
+            # 4) "copy text" puts circled OCR text into clipboard cleanly
+            res_copy = client.post(
+                "/api/screen/region-ask/",
+                data={"x": 160, "y": 420, "w": 220, "h": 64, "question": "copy text"},
+                format="json",
+            )
+            self.assertEqual(res_copy.status_code, 200)
+            self.assertTrue(res_copy.data["executed"])
+            mk_clip.assert_called_with("Timmo Bua\nCv kaise banae")
 
 
 

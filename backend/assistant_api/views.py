@@ -124,7 +124,7 @@ class HealthView(APIView):
         return Response(
             {
                 "status": "ok",
-                "api_version": 11,
+                "api_version": 12,
                 "provider": provider,
                 "llm_online": llm_online,
                 "llm_model": llm_model,
@@ -734,26 +734,80 @@ class ScreenRegionAskView(APIView):
         except (TypeError, ValueError):
             return Response({"detail": "Valid x, y, w, h coordinates are required."}, status=status.HTTP_400_BAD_REQUEST)
         question = str(request.data.get("question") or "Explain what is shown in this selected screen area.").strip()
+        user_id = str(request.data.get("user_id") or "local-user")
 
+        from .adaptive_screen_agent import is_circled_region_action_query, plan_circled_region_action
         from .tools.screen_observer import ScreenObserverTool
 
-        region_info = ScreenObserverTool().observe_region(x=x, y=y, w=w, h=h, query=question)
-        ocr_text = region_info.get("ocr_text") or ""
-        vision_text = region_info.get("vision_analysis") or ""
+        is_action = is_circled_region_action_query(question)
+        region_info = ScreenObserverTool().observe_region(
+            x=x,
+            y=y,
+            w=w,
+            h=h,
+            query=question,
+            include_vision=not is_action,
+        )
         svc = get_assistant_service()
+
+        if is_action:
+            planned = plan_circled_region_action(
+                x=x,
+                y=y,
+                w=w,
+                h=h,
+                question=question,
+                region_info=region_info,
+            )
+            mode = planned.get("mode")
+            if mode == "action_done":
+                return Response(
+                    {
+                        "ok": True,
+                        "executed": bool(planned.get("executed")),
+                        "answer": planned.get("answer") or "Completed circled region action.",
+                        "region": region_info,
+                    }
+                )
+            if mode == "needs_confirmation":
+                conf_payload = svc.register_pending_region_action(
+                    user_id=user_id,
+                    region_action=planned["region_action"],
+                    query=planned["query"],
+                    reasons=planned.get("reasons"),
+                )
+                return Response(
+                    {
+                        "ok": True,
+                        "executed": False,
+                        "answer": f"Ready to {planned['query']}. Click Approve or say 'confirm' to send it.",
+                        "confirmation_pending": conf_payload,
+                        "region": region_info,
+                    }
+                )
+
+        ocr_text = (region_info.get("ocr_text") or "").strip()
+        vision_text = (region_info.get("vision_analysis") or "").strip()
         answer = vision_text
-        if not answer:
+        if not answer and ocr_text:
+            qa_system_prompt = (
+                "You are answering strictly about a user-selected screen box. "
+                "Base your response ONLY on the extracted OCR text inside that box. "
+                "Do not invent unrelated advice or medical suggestions."
+            )
             context_prompt = (
                 f"User circled screen region ({w}x{h}) at ({x},{y}) and asked: {question}\n"
-                + (f"Extracted visible OCR text:\n{ocr_text}\n" if ocr_text else "No readable text was detected in the box.")
+                f"Extracted visible OCR text:\n{ocr_text}\n"
             )
             if svc.provider is not None:
                 try:
-                    answer = svc.provider.generate(svc.system_prompt, context_prompt)
+                    answer = svc.provider.generate(qa_system_prompt, context_prompt)
                 except Exception:
                     answer = ""
             if not answer:
-                answer = f"Captured region text: {ocr_text[:400]}" if ocr_text else "Captured the screen area, though no clear text was readable inside it."
+                answer = f"Captured region text: {ocr_text[:400]}"
+        elif not answer:
+            answer = "Captured the selected screen area, though no clear text was readable inside it."
 
         return Response({"ok": True, "answer": answer, "region": region_info})
 

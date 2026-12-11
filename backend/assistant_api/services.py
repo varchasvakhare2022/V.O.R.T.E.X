@@ -967,6 +967,22 @@ class AssistantService:
                 entry = self._pending_actions.pop(user_id, None)
             if entry is None:
                 return None
+            if entry.get("tool_name") == "circle_to_ask_action" and isinstance(entry.get("region_action"), dict):
+                from .adaptive_screen_agent import execute_circled_region_action
+
+                ok, msg = execute_circled_region_action(entry["region_action"])
+                res = ToolResult(
+                    name="desktop_input_control",
+                    success=ok,
+                    summary=msg,
+                    data=[{"action": "circle_to_ask_action", "ok": ok}],
+                )
+                return AssistantReply(
+                    content=msg,
+                    source="tool_confirmed",
+                    retrieved_memories=[],
+                    tool_results=[res],
+                )
             result = self.tool_registry.execute_confirmed(tool_name=entry["tool_name"], query=entry["query"])
             reply_text = self._format_single_direct_tool(entry["query"], result, language_profile) or result.summary
             return AssistantReply(
@@ -977,6 +993,29 @@ class AssistantService:
             )
 
         return None
+
+    def register_pending_region_action(
+        self,
+        *,
+        user_id: str,
+        region_action: dict,
+        query: str,
+        reasons: list[str] | None = None,
+    ) -> dict:
+        entry = {
+            "tool_name": "circle_to_ask_action",
+            "query": query,
+            "reasons": list(reasons or []),
+            "region_action": dict(region_action),
+            "created_at": time.time(),
+        }
+        with self._pending_lock:
+            self._pending_actions[user_id] = entry
+        return {
+            "tool_name": "circle_to_ask_action",
+            "query": query,
+            "reasons": entry["reasons"],
+        }
 
     def _should_use_retrieval_for_intent(self, intent_profile: PromptIntentProfile) -> bool:
         return intent_profile.name not in {

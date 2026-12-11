@@ -55,7 +55,21 @@ export default function FloatingOrbOverlay() {
     latestDiagram: null,
     teachPending: null,
     confirmationPending: null,
+    snipDismissAt: 0,
   });
+
+  const toPhysicalRect = useCallback((rect) => {
+    if (!rect) return null;
+    const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+    const ox = typeof window !== "undefined" ? Number(window.screenX || 0) : 0;
+    const oy = typeof window !== "undefined" ? Number(window.screenY || 0) : 0;
+    return {
+      x: Math.max(0, Math.round((rect.x + ox) * dpr)),
+      y: Math.max(0, Math.round((rect.y + oy) * dpr)),
+      w: Math.max(16, Math.round(rect.w * dpr)),
+      h: Math.max(16, Math.round(rect.h * dpr)),
+    };
+  }, []);
 
   const initialPos = useMemo(() => loadSavedOrbPos(), []);
   const [pos, setPos] = useState(initialPos);
@@ -73,7 +87,7 @@ export default function FloatingOrbOverlay() {
   const [snipAskOpen, setSnipAskOpen] = useState(false);
   const [snipQuestion, setSnipQuestion] = useState("");
   const [snipBusy, setSnipBusy] = useState(false);
-  const [snipResultText, setSnipResultText] = useState("");
+  const [snipOutcome, setSnipOutcome] = useState(null);
   const [annotationsHidden, setAnnotationsHidden] = useState(false);
   const [teachPick, setTeachPick] = useState(null);
 
@@ -83,6 +97,8 @@ export default function FloatingOrbOverlay() {
   const askInputRef = useRef(null);
   const snipInputRef = useRef(null);
   const snipDragRef = useRef(null);
+  const snipRectRef = useRef(null);
+  const lastSnipDismissRef = useRef(0);
   const teachPickRef = useRef(null);
   teachPickRef.current = teachPick;
   const dragRef = useRef(null);
@@ -211,7 +227,9 @@ export default function FloatingOrbOverlay() {
         setSnipMode(false);
         setSnipAskOpen(false);
         setSnipRect(null);
+        snipRectRef.current = null;
         setSnipPoints([]);
+        window.vortexDesktop?.sendOrbCommand?.({ type: "snip_region_cleared" });
         if (teachPickRef.current) {
           setTeachPick(null);
           setPassThrough(false);
@@ -242,6 +260,7 @@ export default function FloatingOrbOverlay() {
       setSnipMode(true);
       setSnipAskOpen(false);
       setSnipRect(null);
+      snipRectRef.current = null;
       setSnipPoints([]);
       setPassThrough(true);
     });
@@ -269,14 +288,29 @@ export default function FloatingOrbOverlay() {
     };
   }, [setPassThrough]);
 
+  // Close snip picker if DesktopChatPage already fulfilled it via voice
+  useEffect(() => {
+    if (orbState.snipDismissAt && orbState.snipDismissAt !== lastSnipDismissRef.current) {
+      lastSnipDismissRef.current = orbState.snipDismissAt;
+      setSnipMode(false);
+      setSnipAskOpen(false);
+      setSnipRect(null);
+      snipRectRef.current = null;
+      setSnipPoints([]);
+      setSnipOutcome(null);
+    }
+  }, [orbState.snipDismissAt]);
+
   // Open floating research/reply card automatically while streaming or on new reply
   useEffect(() => {
     if (orbState.streamingText) {
+      setSnipOutcome(null);
       setReplyOpen(true);
       return;
     }
     if (orbState.latestReplyId && orbState.latestReplyId !== lastReplyIdRef.current) {
       lastReplyIdRef.current = orbState.latestReplyId;
+      setSnipOutcome(null);
       if (orbState.latestReplyText) {
         setReplyOpen(true);
       }
@@ -298,13 +332,14 @@ export default function FloatingOrbOverlay() {
       orbState.isSpeaking ||
       replyHovered ||
       orbState.teachPending ||
-      orbState.confirmationPending
+      orbState.confirmationPending ||
+      snipOutcome?.confirmationPending
     ) {
       return undefined;
     }
     const timer = setTimeout(() => setReplyOpen(false), 12000);
     return () => clearTimeout(timer);
-  }, [replyOpen, orbState.streamingText, orbState.isSpeaking, replyHovered, orbState.teachPending, orbState.confirmationPending]);
+  }, [replyOpen, orbState.streamingText, orbState.isSpeaking, replyHovered, orbState.teachPending, orbState.confirmationPending, snipOutcome?.confirmationPending]);
 
   // Smooth spring drag handling
   useEffect(() => {
@@ -380,18 +415,25 @@ export default function FloatingOrbOverlay() {
 
   const handleSubmitSnip = async (e) => {
     e?.preventDefault?.();
-    if (!snipRect || snipBusy) return;
+    const activeRect = snipRectRef.current || snipRect;
+    if (!activeRect || snipBusy) return;
     setSnipBusy(true);
     setPassThrough(true);
+    window.vortexDesktop?.sendOrbCommand?.({ type: "snip_region_cleared" });
     try {
+      const phys = toPhysicalRect(activeRect);
       const res = await askScreenRegion({
-        ...snipRect,
+        ...phys,
         question: snipQuestion.trim() || "Explain what is selected in this screen area.",
       });
-      setSnipResultText(res.answer || "Inspected selected area.");
+      setSnipOutcome({
+        text: res.answer || "Inspected selected area.",
+        confirmationPending: res.confirmation_pending || null,
+      });
       setSnipAskOpen(false);
       setSnipMode(false);
       setSnipRect(null);
+      snipRectRef.current = null;
       setSnipPoints([]);
       setSnipQuestion("");
       setReplyOpen(true);
@@ -422,9 +464,10 @@ export default function FloatingOrbOverlay() {
   const coreGlyph = orbState.coreGlyph || null;
   const activity = orbState.activity || null;
   const isStreaming = Boolean(orbState.streamingText);
-  const shownReplyText = snipResultText || orbState.streamingText || (replyOpen ? orbState.latestReplyText : "");
+  const shownReplyText = snipOutcome?.text || orbState.streamingText || (replyOpen ? orbState.latestReplyText : "");
+  const activeConfirmation = !isStreaming ? (snipOutcome?.confirmationPending || orbState.confirmationPending || null) : null;
   const showReplyCard = Boolean(shownReplyText && replyOpen);
-  const shownDiagram = !isStreaming && !snipResultText ? orbState.latestDiagram : null;
+  const shownDiagram = !isStreaming && !snipOutcome ? orbState.latestDiagram : null;
   const activeAnnotations = !annotationsHidden && Array.isArray(orbState.screenAnnotations) ? orbState.screenAnnotations : [];
   const showActivityBox = Boolean(activity && (!showReplyCard || (activity.phase !== "complete" && !isStreaming)));
   const showThoughtCapsule = Boolean(!showActivityBox && !showReplyCard && (coreState === "thinking" || coreState === "listening"));
@@ -491,7 +534,9 @@ export default function FloatingOrbOverlay() {
             setPassThrough(true);
             snipDragRef.current = { sx: e.clientX, sy: e.clientY };
             setSnipPoints([[e.clientX, e.clientY]]);
-            setSnipRect({ x: e.clientX, y: e.clientY, w: 1, h: 1 });
+            const nextRect = { x: e.clientX, y: e.clientY, w: 1, h: 1 };
+            snipRectRef.current = nextRect;
+            setSnipRect(nextRect);
             setSnipAskOpen(false);
           }}
           onPointerMove={(e) => {
@@ -509,13 +554,19 @@ export default function FloatingOrbOverlay() {
               }
               const x = Math.min(...xs);
               const y = Math.min(...ys);
-              return { x, y, w: Math.max(24, Math.max(...xs) - x), h: Math.max(24, Math.max(...ys) - y) };
+              const updated = { x, y, w: Math.max(24, Math.max(...xs) - x), h: Math.max(24, Math.max(...ys) - y) };
+              snipRectRef.current = updated;
+              return updated;
             });
           }}
           onPointerUp={() => {
             if (!snipDragRef.current) return;
             snipDragRef.current = null;
             setSnipAskOpen(true);
+            const phys = toPhysicalRect(snipRectRef.current);
+            if (phys) {
+              window.vortexDesktop?.sendOrbCommand?.({ type: "snip_region_active", rect: phys });
+            }
             setTimeout(() => snipInputRef.current?.focus(), 40);
           }}
           className="pointer-events-auto fixed inset-0 z-50 cursor-crosshair bg-black/25"
@@ -557,7 +608,7 @@ export default function FloatingOrbOverlay() {
                 ref={snipInputRef}
                 value={snipQuestion}
                 onChange={(e) => setSnipQuestion(e.target.value)}
-                placeholder="Ask about this region..."
+                placeholder="Command or ask ('send him a hy', 'open this')..."
                 className="min-w-0 flex-1 bg-transparent text-xs text-[#e8fffa] caret-[#78ffe2] outline-none placeholder:text-[#8ab8b0]"
               />
               <button
@@ -573,7 +624,9 @@ export default function FloatingOrbOverlay() {
                   setSnipMode(false);
                   setSnipAskOpen(false);
                   setSnipRect(null);
+                  snipRectRef.current = null;
                   setPassThrough(false);
+                  window.vortexDesktop?.sendOrbCommand?.({ type: "snip_region_cleared" });
                 }}
                 className="p-1 text-[#8ab8b0] hover:text-[#ffb4a8]"
               >
@@ -854,7 +907,10 @@ export default function FloatingOrbOverlay() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => setReplyOpen(false)}
+                        onClick={() => {
+                          setReplyOpen(false);
+                          setSnipOutcome(null);
+                        }}
                         title="Close card"
                         className="inline-flex h-5 w-5 items-center justify-center text-[#8ab8b0] hover:bg-[#0d2a2a] hover:text-[#e8fffa]"
                       >
@@ -875,22 +931,28 @@ export default function FloatingOrbOverlay() {
                     ) : null}
                     {shownDiagram ? <VisualDiagramCard diagram={shownDiagram} compact /> : null}
                   </div>
-                  {!isStreaming && orbState.confirmationPending ? (
+                  {activeConfirmation ? (
                     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-dashed border-[#3f2f12] bg-[#1b1407]/95 px-3 py-2 text-[11px]">
                       <span className="truncate text-[#ffd480]">
-                        Confirm {orbState.confirmationPending.tool_name || "action"}?
+                        Confirm {activeConfirmation.tool_name === "circle_to_ask_action" ? "send" : activeConfirmation.tool_name || "action"}?
                       </span>
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
-                          onClick={() => window.vortexDesktop?.sendOrbCommand?.({ type: "submit_prompt", text: "confirm" })}
+                          onClick={() => {
+                            setSnipOutcome(null);
+                            window.vortexDesktop?.sendOrbCommand?.({ type: "submit_prompt", text: "confirm" });
+                          }}
                           className="px px-sm px-btn px-btn-primary px-2.5 py-0.5 text-[10px]"
                         >
                           Approve
                         </button>
                         <button
                           type="button"
-                          onClick={() => window.vortexDesktop?.sendOrbCommand?.({ type: "submit_prompt", text: "cancel" })}
+                          onClick={() => {
+                            setSnipOutcome(null);
+                            window.vortexDesktop?.sendOrbCommand?.({ type: "submit_prompt", text: "cancel" });
+                          }}
                           className="px px-sm px-btn px-btn-danger px-2.5 py-0.5 text-[10px]"
                         >
                           Cancel

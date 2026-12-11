@@ -1137,6 +1137,256 @@ class AdaptiveScreenAgent:
         return None
 
 
+def _parse_circled_send_text(question: str) -> tuple[bool, str]:
+    """Detect send/reply commands for a circled screen region and extract the message text."""
+    raw = " ".join((question or "").strip().split())
+    low = raw.lower()
+    if re.search(r"\b(?:what|why|how|explain|summarize|describe|read|translate)\b", low) and not re.search(
+        r"\b(?:send|reply|message|text)\b", low
+    ):
+        return False, ""
+    if re.match(r"^\s*send\s+me\s+(?:a\s+|the\s+)?(?:summary|details|info|link|explanation)\b", low):
+        return False, ""
+
+    m = re.match(
+        r"^\s*(?:(?:hey|vortex|listen|please|pls|plz|just|now|ok(?:ay)?|can\s+you|could\s+you)[\s,]+)*(?:send|reply(?:\s+back)?|message|text|dm|say)\b(?P<rest>.*)$",
+        raw,
+        re.IGNORECASE,
+    )
+    if not m:
+        return False, ""
+
+    rest = (m.group("rest") or "").strip(" ,.:;!?\"'")
+    if not rest:
+        return True, ""
+
+    # Remove trailing recipient pronoun phrasing ("a hy to him") or leading ("him a hy")
+    rest = re.sub(
+        r"\s+to\s+(?:him|her|them|this(?:\s+(?:chat|person|contact|user))?|that(?:\s+(?:chat|person|contact))?)$",
+        "",
+        rest,
+        flags=re.IGNORECASE,
+    ).strip()
+    rest = re.sub(
+        r"^(?:to\s+)?(?:him|her|them|this(?:\s+(?:chat|person|contact|user))?|that(?:\s+(?:chat|person|contact))?)\b\s*",
+        "",
+        rest,
+        flags=re.IGNORECASE,
+    ).strip()
+    rest = re.sub(
+        r"^(?:a\s+|an\s+|the\s+)?(?:whatsapp\s+|quick\s+|short\s+)?(?:message|msg|text|reply)\s*(?:saying|that|as|:|-)?\s*",
+        "",
+        rest,
+        flags=re.IGNORECASE,
+    ).strip(" ,.:;\"'")
+    rest = re.sub(r"^(?:that|saying)\s+", "", rest, flags=re.IGNORECASE).strip(" ,.:;\"'")
+    # "send him a hy" / "send a hello" -> drop leading indefinite article before short greeting tokens
+    m_art = re.match(r"^a\s+([a-z0-9!?.]{1,18})$", rest, re.IGNORECASE)
+    if m_art and m_art.group(1).lower() not in {"lot", "few", "bit"}:
+        rest = m_art.group(1)
+    if rest.lower() in {"a message", "message", "msg", "reply", "a reply", "text", "a text", "it", "this"}:
+        rest = ""
+    return True, rest
+
+
+def is_circled_region_action_query(question: str) -> bool:
+    """Fast classifier used by Circle-to-Ask to decide whether OCR-only action handling applies."""
+    raw = " ".join((question or "").strip().split())
+    low = raw.lower()
+    if not low:
+        return False
+    is_send, _ = _parse_circled_send_text(raw)
+    if is_send:
+        return True
+    if re.match(
+        r"^\s*(?:(?:hey|vortex|listen|please|pls|plz|just|now|can\s+you|could\s+you)[\s,]+)*(?:click|tap|open|select|press|choose|type|write|enter|copy)\b",
+        low,
+    ):
+        return True
+    return False
+
+
+def execute_circled_region_action(region_action: dict) -> tuple[bool, str]:
+    """Execute a confirmed or safe action targeting the user's circled coordinates (cx, cy)."""
+    from .tools.desktop_input_control import (
+        DesktopInputControlTool,
+        _ensure_dpi_aware,
+        send_hotkey,
+        send_unicode_text,
+        set_clipboard_text,
+    )
+
+    _ensure_dpi_aware()
+    action = str(region_action.get("action") or "click")
+    target_label = str(region_action.get("target_label") or "circled item").strip()
+    app = str(region_action.get("app") or "active window").strip()
+
+    if action == "copy":
+        text = str(region_action.get("text") or "").strip()
+        if not text:
+            return False, "No readable text was found inside the circled area to copy."
+        ok = set_clipboard_text(text)
+        return (ok, f"Copied circled text to clipboard: {text[:220]}" if ok else "Could not access Windows clipboard.")
+
+    cx = int(region_action.get("cx") or 0)
+    cy = int(region_action.get("cy") or 0)
+    hwnd = int(region_action.get("hwnd") or 0)
+    win = get_active_window_context(prefer_non_vortex=True)
+    wL, wT, wR, wB = win.get("rect") or [0, 0, 1920, 1080]
+    wW, wH = max(1, wR - wL), max(1, wB - wT)
+
+    if cy <= wT + 38 or cx < 0 or cy < 0:
+        return False, "Refused to click near the top window caption bar for safety."
+
+    if not hwnd:
+        hwnd = int(win.get("hwnd") or 0)
+    if hwnd:
+        bring_window_to_front(hwnd, maximize=bool(win.get("is_minimized")))
+        time.sleep(0.18)
+
+    input_tool = DesktopInputControlTool()
+    ctypes.windll.user32.SetCursorPos(cx, cy)
+    time.sleep(0.05)
+    input_tool._mouse_click_here("left")
+    invalidate_screen_cache()
+
+    if action == "click":
+        time.sleep(0.15)
+        return True, f"Opened/clicked '{target_label}' in {app}."
+
+    text = str(region_action.get("text") or "").strip()
+    if action == "type_only":
+        time.sleep(0.20)
+        if not text:
+            return True, f"Focused '{target_label}' in {app}."
+        send_unicode_text(text)
+        time.sleep(0.08)
+        return True, f"Typed \"{text}\" into '{target_label}' in {app}."
+
+    # action == "send_message"
+    time.sleep(0.32)
+    if not text:
+        return True, f"Opened '{target_label}' in {app}. Tell me what message you want to send."
+
+    # If a UIA message composer exists on the right content pane (not the left chat list), click it cleanly
+    for box_hint in ("Type a message", "Message"):
+        composer = input_tool._find_uia_element_center(box_hint)
+        if composer and composer[0] > (wL + int(wW * 0.32)) and composer[1] > (wT + int(wH * 0.45)):
+            ctypes.windll.user32.SetCursorPos(composer[0], composer[1])
+            time.sleep(0.04)
+            input_tool._mouse_click_here("left")
+            time.sleep(0.10)
+            break
+
+    send_unicode_text(text)
+    time.sleep(0.10)
+    send_hotkey("enter")
+    invalidate_screen_cache()
+    return True, f"Opened '{target_label}' in {app} and sent \"{text}\"."
+
+
+def plan_circled_region_action(
+    *,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    question: str,
+    region_info: dict,
+) -> dict:
+    """Turn a Circle-to-Ask box + prompt into an immediate action, confirmation request, or QA fallback."""
+    from .policy import Phase1Policy
+
+    raw_q = " ".join((question or "").strip().split())
+    low_q = raw_q.lower()
+    cx = int(x) + max(8, int(w) // 2)
+    cy = int(y) + max(8, int(h) // 2)
+
+    win = get_active_window_context(prefer_non_vortex=True)
+    app = str(win.get("app") or "active_window")
+    hwnd = int(win.get("hwnd") or 0)
+    ocr_lines = [str(ln).strip() for ln in (region_info.get("ocr_lines") or []) if str(ln).strip()]
+    ocr_text = str(region_info.get("ocr_text") or "").strip()
+    target_label = (ocr_lines[0] if ocr_lines else ocr_text.splitlines()[0] if ocr_text else "circled chat")[:48].strip()
+
+    # 1. Copy circled text
+    if re.match(r"^\s*(?:please\s+|just\s+)?(?:copy|extract\s+text)\b", low_q):
+        ok, msg = execute_circled_region_action({"action": "copy", "text": ocr_text})
+        return {"mode": "action_done", "executed": ok, "answer": msg}
+
+    # 2. Send / reply to circled contact or chat
+    is_send, send_body = _parse_circled_send_text(raw_q)
+    if is_send:
+        region_action = {
+            "action": "send_message",
+            "cx": cx,
+            "cy": cy,
+            "hwnd": hwnd,
+            "app": app,
+            "target_label": target_label or "circled chat",
+            "text": send_body,
+        }
+        if not send_body:
+            ok, msg = execute_circled_region_action(region_action)
+            return {"mode": "action_done", "executed": ok, "answer": msg}
+
+        pol = Phase1Policy().evaluate(
+            query=f"send message {send_body} to {target_label or 'circled chat'}",
+            tool_name="desktop_input_control",
+        )
+        if not pol.allowed:
+            return {"mode": "action_done", "executed": False, "answer": "; ".join(pol.reasons)}
+        if pol.requires_confirmation:
+            return {
+                "mode": "needs_confirmation",
+                "region_action": region_action,
+                "query": f"Open '{target_label or 'circled chat'}' and send \"{send_body}\"",
+                "reasons": pol.reasons,
+            }
+        ok, msg = execute_circled_region_action(region_action)
+        return {"mode": "action_done", "executed": ok, "answer": msg}
+
+    # 3. Type into circled input field
+    type_m = re.match(
+        r"^\s*(?:(?:hey|vortex|listen|please|pls|just)[\s,]+)*(?:type|write|enter)\s+(?P<body2>.+)$",
+        raw_q,
+        re.IGNORECASE,
+    )
+    if type_m:
+        body = type_m.group("body2").strip(" \"'")
+        ok, msg = execute_circled_region_action(
+            {
+                "action": "type_only",
+                "cx": cx,
+                "cy": cy,
+                "hwnd": hwnd,
+                "app": app,
+                "target_label": target_label or "circled field",
+                "text": body,
+            }
+        )
+        return {"mode": "action_done", "executed": ok, "answer": msg}
+
+    # 4. Click / open / select circled UI element
+    if re.match(
+        r"^\s*(?:(?:hey|vortex|listen|please|pls|just)[\s,]+)*(?:click|tap|open|select|press|choose)\b",
+        low_q,
+    ):
+        ok, msg = execute_circled_region_action(
+            {
+                "action": "click",
+                "cx": cx,
+                "cy": cy,
+                "hwnd": hwnd,
+                "app": app,
+                "target_label": target_label or "circled item",
+            }
+        )
+        return {"mode": "action_done", "executed": ok, "answer": msg}
+
+    return {"mode": "qa"}
+
+
 _skill_store: AdaptiveSkillStore | None = None
 _agent_lock = threading.Lock()
 

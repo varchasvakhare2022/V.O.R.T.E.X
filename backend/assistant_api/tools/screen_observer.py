@@ -256,7 +256,16 @@ class ScreenObserverTool(BaseTool):
         image.save(target)
         return str(target)
 
-    def observe_region(self, *, x: int, y: int, w: int, h: int, query: str = "") -> dict:
+    def observe_region(
+        self,
+        *,
+        x: int,
+        y: int,
+        w: int,
+        h: int,
+        query: str = "",
+        include_vision: bool = True,
+    ) -> dict:
         """Capture and inspect a user-circled / snipped screen region for Circle-to-Ask."""
         capture_dir = Path(settings.REPO_ROOT) / "data" / "screen_captures"
         capture_dir.mkdir(parents=True, exist_ok=True)
@@ -271,9 +280,13 @@ class ScreenObserverTool(BaseTool):
         image.save(target)
 
         ocr = run_windows_ocr(target, include_words=False)
-        vision = analyze_image_with_ollama_vision(
-            target,
-            query or "Describe and explain what is inside this selected screen region.",
+        vision = (
+            analyze_image_with_ollama_vision(
+                target,
+                query or "Describe and explain what is inside this selected screen region.",
+            )
+            if include_vision
+            else ""
         )
         return {
             "region": {"x": left, "y": top, "w": right - left, "h": bottom - top},

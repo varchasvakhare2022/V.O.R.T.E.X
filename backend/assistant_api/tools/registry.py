@@ -188,10 +188,10 @@ class ToolRegistry:
             for tok in ("send message", "send a message", "send this message", "where do i click", "how do i send", "learn how to")
         ) or bool(
             re.search(
-                r"\b(?:send|reply)\s+(?:a\s+|the\s+|this\s+)?(?:message|msg|text|reply|chat)\b|\bsend\s+(?!me\b).+\s+(?:on|in)\s+(?:whatsapp|telegram|discord|slack|teams|chrome|edge|browser)\b",
+                r"\b(?:send|reply|dm|text|message)\s+(?:to\s+)?(?:him|her|them|this(?:\s+(?:chat|person|contact))?|that(?:\s+(?:chat|person|contact))?)\b|\b(?:send|reply)\s+(?:a\s+|an\s+|the\s+|some\s+)?(?:[a-z]+\s+)?(?:emoji|sticker|gif|hi|hy|hello|hey|message|msg|text|reply|chat)\b|\bsend\s+(?!me\b).+\s+(?:on|in)\s+(?:whatsapp|telegram|discord|slack|teams|chrome|edge|browser)\b",
                 lowered,
             )
-        )
+        ) and not re.match(r"^\s*send\s+me\s+(?:a\s+|the\s+)?(?:summary|details|info|link|explanation)\b", lowered)
         in_app_ui_target = bool(
             not is_feedback_or_meta
             and not matches_catalog_app

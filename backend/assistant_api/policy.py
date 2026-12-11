@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import re
 
 
 BLOCKED_AUTOMATION_PATTERNS = (
@@ -93,6 +94,11 @@ class Phase1Policy:
         if "whatsapp" in lowered and any(tok in lowered for tok in ("send ", "reply ")):
             if "send whatsapp" not in confirmation_reasons:
                 confirmation_reasons.append("send whatsapp message")
+        elif tool_name == "desktop_input_control" and re.search(
+            r"\b(?:send|reply|dm|text|message)\s+(?:to\s+)?(?:him|her|them|this(?:\s+(?:chat|person|contact))?|that(?:\s+(?:chat|person|contact))?)\b|\b(?:send|reply)\s+(?:a\s+|an\s+|the\s+|some\s+)?(?:[a-z]+\s+)?(?:emoji|sticker|gif|hi|hy|hello|hey|message|msg|text|reply)\b",
+            lowered,
+        ) and not re.match(r"^\s*send\s+me\s+(?:a\s+|the\s+)?(?:summary|details|info|link|explanation)\b", lowered):
+            confirmation_reasons.append("send message")
         if confirmation_reasons and not confirmed:
             return PolicyDecision(
                 allowed=True,

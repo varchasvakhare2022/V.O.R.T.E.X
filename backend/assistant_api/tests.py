@@ -142,7 +142,7 @@ class SecurityGuardianAndAPITests(TestCase):
             health = self.client.get("/api/health/")
             self.assertEqual(health.status_code, 200)
             self.assertEqual(health.json()["status"], "ok")
-            self.assertEqual(health.json()["api_version"], 12)
+            self.assertEqual(health.json()["api_version"], 13)
 
             status_res = self.client.get("/api/security/status/")
             self.assertEqual(status_res.status_code, 200)
@@ -1795,7 +1795,7 @@ class AdvancedUpgradeTests(TestCase):
         client = APIClient()
         health = client.get("/api/health/")
         self.assertEqual(health.status_code, 200)
-        self.assertEqual(health.data["api_version"], 12)
+        self.assertEqual(health.data["api_version"], 13)
 
         conv = Conversation.objects.create(title="Teach Session", user_id="local-user")
         with tempfile.TemporaryDirectory() as tmp:
@@ -2081,6 +2081,71 @@ class AdvancedUpgradeTests(TestCase):
             self.assertEqual(res_copy.status_code, 200)
             self.assertTrue(res_copy.data["executed"])
             mk_clip.assert_called_with("Timmo Bua\nCv kaise banae")
+
+    @override_settings(VORTEX_SECURITY_ENABLED=False, VORTEX_TOOLS_ENABLED=True)
+    def test_send_emoji_and_open_chat_message_on_whatsapp(self) -> None:
+        from assistant_api.policy import Phase1Policy
+        from assistant_api.tools.desktop_input_control import send_unicode_text
+
+        reg = ToolRegistry()
+        self.assertEqual(reg.choose_tools("Send him a funny emoji"), ["desktop_input_control"])
+        self.assertEqual(reg.choose_tools("send hi to Papa on WhatsApp"), ["desktop_input_control"])
+
+        pol = Phase1Policy()
+        self.assertTrue(pol.evaluate(query="Send him a funny emoji", tool_name="desktop_input_control").requires_confirmation)
+
+        self.assertEqual(DesktopInputControlTool.resolve_send_payload("a funny emoji"), "😂")
+        self.assertEqual(DesktopInputControlTool.resolve_send_payload("a heart emoji"), "❤️")
+        self.assertEqual(DesktopInputControlTool.resolve_send_payload("hy"), "hy")
+
+        # Non-BMP Unicode emoji ("😂") must paste via CF_UNICODETEXT clipboard instead of truncating 16-bit ScanCode
+        with (
+            patch("assistant_api.tools.desktop_input_control.set_clipboard_text", return_value=True) as mk_clip,
+            patch("assistant_api.tools.desktop_input_control.send_hotkey") as mk_key,
+        ):
+            send_unicode_text("😂")
+            mk_clip.assert_called_once_with("😂")
+            mk_key.assert_called_once_with("ctrl", "v")
+
+        # End-to-end: "Send him a funny emoji" asks confirmation (never unimplemented guardrail), then sends 😂 in open WhatsApp chat
+        svc = AssistantService()
+        svc.provider = None
+        client = APIClient()
+        wa_win = {"hwnd": 555, "title": "WhatsApp", "app": "whatsapp", "rect": [0, 0, 1920, 1032], "is_minimized": False}
+
+        with (
+            patch("assistant_api.views.get_assistant_service", return_value=svc),
+            patch("assistant_api.adaptive_screen_agent.get_active_window_context", return_value=wa_win),
+            patch("assistant_api.tools.desktop_input_control.bring_window_to_front", return_value=(False, False)) as mk_front,
+            patch("assistant_api.tools.desktop_input_control.ctypes.windll.user32.SetCursorPos") as mk_cursor,
+            patch.object(DesktopInputControlTool, "_mouse_click_here") as mk_click,
+            patch.object(DesktopInputControlTool, "_find_uia_element_center", return_value=(1100, 984, "Type a message")),
+            patch("assistant_api.tools.desktop_input_control.send_unicode_text") as mk_type,
+            patch("assistant_api.tools.desktop_input_control.send_hotkey") as mk_send_key,
+        ):
+            res = client.post(
+                "/api/chat/",
+                data={"message": "Send him a funny emoji", "memory_enabled": False},
+                format="json",
+            )
+            self.assertIn(res.status_code, (200, 201))
+            self.assertEqual(res.data["source"], "policy_confirmation")
+            self.assertIsNotNone(res.data["confirmation_pending"])
+            mk_type.assert_not_called()
+
+            conf = client.post(
+                "/api/chat/",
+                data={"message": "confirm", "memory_enabled": False},
+                format="json",
+            )
+            self.assertIn(conf.status_code, (200, 201))
+            self.assertEqual(conf.data["source"], "tool_confirmed")
+            self.assertIn("😂", conf.data["assistant_message"]["content"])
+            mk_front.assert_called_with(555, maximize=False)
+            mk_cursor.assert_called_with(1100, 984)
+            mk_click.assert_called_with("left")
+            mk_type.assert_called_with("😂")
+            mk_send_key.assert_called_with("enter")
 
 
 

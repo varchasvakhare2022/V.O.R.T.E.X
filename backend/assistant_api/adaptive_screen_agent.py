@@ -1268,15 +1268,27 @@ def execute_circled_region_action(region_action: dict) -> tuple[bool, str]:
     if not text:
         return True, f"Opened '{target_label}' in {app}. Tell me what message you want to send."
 
+    text = input_tool.resolve_send_payload(text)
+
     # If a UIA message composer exists on the right content pane (not the left chat list), click it cleanly
+    clicked_composer = False
     for box_hint in ("Type a message", "Message"):
         composer = input_tool._find_uia_element_center(box_hint)
-        if composer and composer[0] > (wL + int(wW * 0.32)) and composer[1] > (wT + int(wH * 0.45)):
+        if composer and composer[0] > (wL + int(wW * 0.30)) and composer[1] > (wT + int(wH * 0.45)):
             ctypes.windll.user32.SetCursorPos(composer[0], composer[1])
             time.sleep(0.04)
             input_tool._mouse_click_here("left")
             time.sleep(0.10)
+            clicked_composer = True
             break
+
+    if not clicked_composer and "whatsapp" in app.lower() and wW >= 600 and wH >= 320:
+        bx = wL + int(wW * 0.58)
+        by = max(wT + 140, wB - 48)
+        ctypes.windll.user32.SetCursorPos(bx, by)
+        time.sleep(0.04)
+        input_tool._mouse_click_here("left")
+        time.sleep(0.10)
 
     send_unicode_text(text)
     time.sleep(0.10)

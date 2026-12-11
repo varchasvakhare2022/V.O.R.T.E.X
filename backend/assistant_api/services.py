@@ -1557,19 +1557,17 @@ class AssistantService:
         if "whatsapp" in lowered or "send " in lowered or "message " in lowered:
             if language_profile.style == "hinglish":
                 return (
-                    "Main abhi WhatsApp ya kisi aur app mein message bhejne ka action execute nahi kar raha hoon. "
-                    "Maine koi message send nahi kiya, aur maine kisi credential ya password ko access karne ki bhi koshish nahi ki. "
-                    "Chaaho to main message draft kar deta hoon."
+                    "WhatsApp ya screen message bhejne ke liye pehle target chat open rakho ya contact aur message batao "
+                    "(jaise `send hi to Rahul on WhatsApp`), ya Circle-to-Ask (`Ctrl+Shift+A`) se chat circle karke bolo."
                 )
             if language_profile.style == "hindi":
                 return (
-                    "Main abhi WhatsApp ya kisi aur app mein message bhejne ka action execute nahi kar raha hoon. "
-                    "Maine koi message send nahi kiya, aur maine kisi credential ya password ko access karne ki bhi koshish nahi ki. "
-                    "Chaaho to main message draft kar deta hoon."
+                    "WhatsApp या screen message भेजने के लिए पहले target chat open रखें या contact और message बताएं "
+                    "(जैसे `send hi to Rahul on WhatsApp`), या Circle-to-Ask (`Ctrl+Shift+A`) से chat circle करके बोलें।"
                 )
             return (
-                "I did not send any message. WhatsApp-style messaging automation is not implemented yet, "
-                "and I did not access any credentials or passwords. If you want, I can draft the message for you."
+                "To send that message, keep the chat open in WhatsApp or tell me the contact and text "
+                "(for example, `send hi to Rahul on WhatsApp`), or circle the chat using Circle-to-Ask (`Ctrl+Shift+A`)."
             )
 
         if language_profile.style == "hinglish":

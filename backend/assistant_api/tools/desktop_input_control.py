@@ -207,7 +207,7 @@ def set_clipboard_text(text: str) -> bool:
 
 
 def send_unicode_text(text: str) -> None:
-    if "\n" in text or len(text) > 55:
+    if "\n" in text or len(text) > 55 or any(ord(ch) > 0xFFFF for ch in text):
         if set_clipboard_text(text):
             time.sleep(0.05)
             send_hotkey("ctrl", "v")
@@ -439,6 +439,11 @@ class DesktopInputControlTool(BaseTool):
             edit_result = self._handle_edit_request(query)
             if edit_result is not None:
                 return edit_result
+
+        # 9. Active open messaging chat send ("Send him a funny emoji", "send hi", "reply ok")
+        active_send_res = self._maybe_handle_active_messaging_send(query)
+        if active_send_res is not None:
+            return active_send_res
 
         if llm_generate_fn is not None or re.search(
             r"\b(?:open|select|choose|tap|hit|check|click|send|reply|chat|message|thread|first|1st|second|2nd|third|3rd|top|unread|teach|where\s+do\s+i)\b",
@@ -893,9 +898,102 @@ if ($bestMatch) {{ $bestMatch | ConvertTo-Json -Compress }}
 
         return contact, msg_text
 
+    @staticmethod
+    def resolve_send_payload(raw_text: str) -> str:
+        """Convert natural emoji phrases ('a funny emoji') to real Unicode emojis while preserving literal text."""
+        txt = " ".join((raw_text or "").strip().split())
+        if not txt:
+            return ""
+        low = re.sub(r"^(?:a|an|the|some|one)\s+", "", txt.lower()).strip()
+        if "emoji" in low or "emoticon" in low or "smiley" in low:
+            emoji_rules = (
+                (("funny", "laugh", "haha", "lol", "hilarious", "comedy", "joke", "rofl"), "😂"),
+                (("heart", "love", "romantic"), "❤️"),
+                (("thumbs up", "like", "approve", "good job", "nice"), "👍"),
+                (("fire", "lit", "hot"), "🔥"),
+                (("sad", "cry", "tears"), "😢"),
+                (("angry", "mad"), "😠"),
+                (("clap", "congrats", "bravo"), "👏"),
+                (("party", "celebrate"), "🎉"),
+                (("wink",), "😉"),
+                (("ok", "okay"), "👌"),
+                (("cool", "sunglasses"), "😎"),
+                (("smile", "happy", "cute", "sweet", "warm"), "😊"),
+            )
+            for keys, sym in emoji_rules:
+                if any(k in low for k in keys):
+                    return sym
+            return "😊"
+        return txt
+
+    def _focus_and_send_in_chat(self, *, message_text: str, win: dict, app_label: str = "WhatsApp") -> ToolResult:
+        _ensure_dpi_aware()
+        hwnd = int(win.get("hwnd") or 0)
+        if hwnd:
+            bring_window_to_front(hwnd, maximize=bool(win.get("is_minimized")))
+            time.sleep(0.18)
+
+        from ..adaptive_screen_agent import get_active_window_context
+
+        win_ctx = get_active_window_context(prefer_non_vortex=True)
+        wL, wT, wR, wB = win_ctx.get("rect") or win.get("rect") or [0, 0, 1920, 1032]
+        wW, wH = max(1, wR - wL), max(1, wB - wT)
+
+        focused_composer = False
+        for hint in ("Type a message", "Message"):
+            box = self._find_uia_element_center(hint)
+            if box and box[0] > (wL + int(wW * 0.30)) and box[1] > (wT + int(wH * 0.45)):
+                ctypes.windll.user32.SetCursorPos(box[0], box[1])
+                time.sleep(0.04)
+                self._mouse_click_here("left")
+                focused_composer = True
+                break
+
+        if not focused_composer and wW >= 600 and wH >= 320:
+            cx = wL + int(wW * 0.58)
+            cy = max(wT + 140, wB - 48)
+            ctypes.windll.user32.SetCursorPos(cx, cy)
+            time.sleep(0.04)
+            self._mouse_click_here("left")
+
+        time.sleep(0.10)
+        send_unicode_text(message_text)
+        time.sleep(0.10)
+        send_hotkey("enter")
+        return ToolResult(
+            name=self.name,
+            success=True,
+            summary=f"Sent \"{message_text}\" in {app_label}.",
+            data=[{"action": "whatsapp_send", "contact": "", "text": message_text, "message_sent": True}],
+        )
+
+    def _maybe_handle_active_messaging_send(self, query: str) -> ToolResult | None:
+        from ..adaptive_screen_agent import _parse_circled_send_text, get_active_window_context
+
+        is_send, send_body = _parse_circled_send_text(query)
+        if not is_send or not send_body:
+            return None
+
+        win = get_active_window_context(prefer_non_vortex=True)
+        app = str(win.get("app") or "").lower()
+        title = str(win.get("title") or "").lower()
+        messaging_apps = {"whatsapp", "telegram", "slack", "discord", "teams"}
+        if app not in messaging_apps and not any(k in title for k in messaging_apps):
+            return None
+
+        resolved_msg = self.resolve_send_payload(send_body)
+        if not resolved_msg:
+            return None
+        return self._focus_and_send_in_chat(
+            message_text=resolved_msg,
+            win=win,
+            app_label=app.title() if app else (win.get("title") or "Chat"),
+        )
+
     def _handle_whatsapp_action(self, query: str) -> ToolResult:
         _ensure_dpi_aware()
-        contact, message_text = self._extract_whatsapp_intent(query)
+        contact, raw_msg_text = self._extract_whatsapp_intent(query)
+        message_text = self.resolve_send_payload(raw_msg_text) if raw_msg_text else ""
 
         # 1. Focus existing WhatsApp window cleanly or launch it without touching caption close controls
         wa_cfg = APP_CATALOG["whatsapp"]
@@ -906,7 +1004,7 @@ if ($bestMatch) {{ $bestMatch | ConvertTo-Json -Compress }}
             target_name="whatsapp",
         )
         if win:
-            bring_window_to_front(win["hwnd"], maximize=True)
+            bring_window_to_front(win["hwnd"], maximize=bool(win.get("is_minimized")))
             time.sleep(0.22)
         else:
             subprocess.Popen(["cmd.exe", "/c", "start", "", "whatsapp:"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, shell=False)
@@ -924,6 +1022,12 @@ if ($bestMatch) {{ $bestMatch | ConvertTo-Json -Compress }}
                     break
 
         if not contact:
+            from ..adaptive_screen_agent import _parse_circled_send_text
+
+            is_send, direct_body = _parse_circled_send_text(query)
+            resolved_direct = self.resolve_send_payload(direct_body) if (is_send and direct_body) else message_text
+            if resolved_direct and win:
+                return self._focus_and_send_in_chat(message_text=resolved_direct, win=win, app_label="WhatsApp")
             send_hotkey("ctrl", "f")
             return ToolResult(
                 name=self.name,
@@ -952,7 +1056,7 @@ if ($bestMatch) {{ $bestMatch | ConvertTo-Json -Compress }}
             send_hotkey("down")
             time.sleep(0.08)
             send_hotkey("enter")
-        time.sleep(0.25)
+        time.sleep(0.28)
 
         if not message_text:
             return ToolResult(
@@ -961,6 +1065,13 @@ if ($bestMatch) {{ $bestMatch | ConvertTo-Json -Compress }}
                 summary=f"Opened WhatsApp chat for '{contact}'. Tell me what message to send when ready.",
                 data=[{"action": "whatsapp_open_chat", "contact": contact, "message_sent": False}],
             )
+
+        composer = self._find_uia_element_center("Type a message")
+        if composer:
+            ctypes.windll.user32.SetCursorPos(composer[0], composer[1])
+            time.sleep(0.04)
+            self._mouse_click_here("left")
+            time.sleep(0.08)
 
         send_unicode_text(message_text)
         time.sleep(0.08)

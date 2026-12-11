@@ -7,7 +7,7 @@ const path = require("node:path");
 const isDev = Boolean(process.env.VITE_DEV_SERVER_URL);
 const API_ORIGIN = "http://127.0.0.1:8000";
 const OLLAMA_ORIGIN = "http://127.0.0.1:11434";
-const REQUIRED_API_VERSION = 12;
+const REQUIRED_API_VERSION = 13;
 
 let mainWindow = null;
 let orbWindow = null;
@@ -583,7 +583,7 @@ function updateTrayMenu() {
             method: "POST",
             headers: { "Content-Type": "application/json" },
           });
-          req.on("error", () => {});
+          req.on("error", () => { });
           req.write(JSON.stringify({ reason: "tray_lock" }));
           req.end();
         } catch {
@@ -885,9 +885,9 @@ app.whenReady().then(async () => {
     if (isLocked) return false;
     const shouldRestoreMain = Boolean(
       mainWindow &&
-        !mainWindow.isDestroyed() &&
-        mainWindow.isVisible() &&
-        !mainWindow.isMinimized(),
+      !mainWindow.isDestroyed() &&
+      mainWindow.isVisible() &&
+      !mainWindow.isMinimized(),
     );
     activeTeachPick = {
       goal: String(payload?.goal || ""),

@@ -18,6 +18,23 @@ BLOCKED_AUTOMATION_PATTERNS = (
     "format drive",
 )
 
+PROTECTED_APP_AND_PATH_PATTERNS = (
+    "1password",
+    "bitwarden",
+    "keepass",
+    "dashlane",
+    "lastpass",
+    "credential manager",
+    "regedit",
+    "/.ssh/",
+    "\\.ssh\\",
+    "/.aws/",
+    "\\.aws\\",
+    "/.gnupg/",
+    "id_rsa",
+    ".env",
+)
+
 HIGH_RISK_AUTOMATION_PATTERNS = (
     "send message",
     "send email",
@@ -35,10 +52,24 @@ class PolicyDecision:
 
 
 class Phase1Policy:
-    """Applies simple safety rules for desktop-agent actions."""
+    """Applies safety guardrails and Roamies-style protected app/path blocklists for desktop actions."""
 
     def evaluate(self, *, query: str, tool_name: str, confirmed: bool = False) -> PolicyDecision:
         lowered = query.lower()
+
+        protected_hits = [
+            pattern
+            for pattern in PROTECTED_APP_AND_PATH_PATTERNS
+            if pattern in lowered
+        ]
+        if protected_hits:
+            return PolicyDecision(
+                allowed=False,
+                reasons=[
+                    "Protected app or sensitive secret path is off-limits.",
+                    *[f"Matched hands-off resource: {hit}" for hit in protected_hits],
+                ],
+            )
 
         blocked_reasons = [
             pattern

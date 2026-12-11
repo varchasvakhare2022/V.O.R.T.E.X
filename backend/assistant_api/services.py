@@ -18,7 +18,7 @@ from django.conf import settings
 from vortex.core.memory import MemoryManager
 from vortex.core.personality import PersonalityProfile
 
-from .proactive import get_proactive_engine, parse_reminder_request
+from .proactive import get_proactive_engine, parse_reminder_request, parse_repeat_from_text
 from .rag import EmbeddingService, RetrievalService, RetrievedMemory
 from .tools import ToolRegistry, ToolResult
 from .tools.desktop_app_control import APP_CATALOG
@@ -354,6 +354,8 @@ ACTION_DIRECT_TOOLS = {
     "screen_observer",
     "meeting_agent",
     "workflow_engine",
+    "visual_sketch",
+    "workspace_agent",
 }
 
 
@@ -947,13 +949,16 @@ class AssistantService:
                 tool_results=[],
             )
 
-        parsed_rem = parse_reminder_request(normalized)
+        skip_reminder_capture = any(tok in lowered for tok in ("schedule job", "schedule routine", "focus mode", "deep focus"))
+        parsed_rem = None if skip_reminder_capture else parse_reminder_request(normalized)
         if parsed_rem is not None:
             subject, trigger_at, due_label = parsed_rem
-            rem = get_proactive_engine().add_reminder(subject, trigger_at, due_label)
-            self.memory.add(f"{subject} (reminder at {due_label})", category="reminder")
+            repeat_rule = parse_repeat_from_text(normalized)
+            rem = get_proactive_engine().add_reminder(subject, trigger_at, due_label, repeat=repeat_rule)
+            self.memory.add(f"{subject} (reminder at {due_label}{' ' + repeat_rule if repeat_rule else ''})", category="reminder")
+            rep_note = f" ({repeat_rule})" if repeat_rule else ""
             return AssistantReply(
-                content=f"Got it — I'll remind you at {due_label} (#{rem.id}): {subject}.",
+                content=f"Got it — I'll remind you at {due_label}{rep_note} (#{rem.id}): {subject}.",
                 source="proactive_reminder_store",
                 retrieved_memories=[],
                 tool_results=[],
@@ -1296,6 +1301,8 @@ class AssistantService:
             return self._compose_browser_tool_reply(primary, language_profile)
         if primary.name == "meeting_agent":
             return self._compose_meeting_tool_reply(primary, language_profile)
+        if primary.name in {"visual_sketch", "workspace_agent"}:
+            return primary.summary if primary.success else (primary.error or primary.summary)
 
         return None
 

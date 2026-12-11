@@ -255,3 +255,30 @@ class ScreenObserverTool(BaseTool):
         image = ImageGrab.grab(all_screens=True)
         image.save(target)
         return str(target)
+
+    def observe_region(self, *, x: int, y: int, w: int, h: int, query: str = "") -> dict:
+        """Capture and inspect a user-circled / snipped screen region for Circle-to-Ask."""
+        capture_dir = Path(settings.REPO_ROOT) / "data" / "screen_captures"
+        capture_dir.mkdir(parents=True, exist_ok=True)
+        left = max(0, int(x))
+        top = max(0, int(y))
+        right = max(left + 16, left + int(w))
+        bottom = max(top + 16, top + int(h))
+
+        image = ImageGrab.grab(bbox=(left, top, right, bottom), all_screens=True)
+        filename = f"region_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+        target = capture_dir / filename
+        image.save(target)
+
+        ocr = run_windows_ocr(target, include_words=False)
+        vision = analyze_image_with_ollama_vision(
+            target,
+            query or "Describe and explain what is inside this selected screen region.",
+        )
+        return {
+            "region": {"x": left, "y": top, "w": right - left, "h": bottom - top},
+            "screenshot_path": str(target),
+            "ocr_text": ocr.get("ocr_text", "")[:2400],
+            "ocr_lines": ocr.get("lines", [])[:25],
+            "vision_analysis": vision,
+        }

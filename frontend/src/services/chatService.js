@@ -340,3 +340,88 @@ export async function deleteReminder(reminderId) {
   const response = await http.delete(`/proactive/reminders/${encodeURIComponent(reminderId)}/`);
   return response.data || {};
 }
+
+export async function snoozeReminder(reminderId, minutes = 10) {
+  const response = await http.post(`/proactive/reminders/${encodeURIComponent(reminderId)}/snooze/`, { minutes });
+  return response.data || {};
+}
+
+export async function fetchFocusStatus() {
+  const response = await http.get("/focus/");
+  return response.data || {};
+}
+
+export async function startFocusMode(payload = {}) {
+  const response = await http.post("/focus/", { action: "start", ...payload });
+  return response.data || {};
+}
+
+export async function stopFocusMode() {
+  const response = await http.post("/focus/", { action: "stop" });
+  return response.data || {};
+}
+
+export async function fetchDailyBriefing() {
+  const response = await http.get("/briefing/");
+  return response.data || {};
+}
+
+export async function fetchSkills() {
+  const response = await http.get("/skills/");
+  return response.data?.skills || [];
+}
+
+export async function saveSkill(payload) {
+  const response = await http.post("/skills/", payload);
+  return response.data || {};
+}
+
+export async function deleteSkill(slug) {
+  const response = await http.delete(`/skills/?slug=${encodeURIComponent(slug)}`);
+  return response.data || {};
+}
+
+export async function fetchBackgroundAgents() {
+  const response = await http.get("/agents/");
+  return response.data?.agents || [];
+}
+
+export async function launchBackgroundAgent(payload) {
+  const response = await http.post("/agents/", payload);
+  return response.data || {};
+}
+
+export async function openAgentArtifact(path) {
+  const response = await http.post("/agents/open/", { path });
+  return response.data || {};
+}
+
+export async function fetchScheduledJobs() {
+  const response = await http.get("/jobs/");
+  return response.data?.jobs || [];
+}
+
+export async function createScheduledJob(payload) {
+  const response = await http.post("/jobs/", payload);
+  return response.data || {};
+}
+
+export async function toggleScheduledJob(id) {
+  const response = await http.post("/jobs/", { action: "toggle", id });
+  return response.data || {};
+}
+
+export async function deleteScheduledJob(id) {
+  const response = await http.delete(`/jobs/?id=${encodeURIComponent(id)}`);
+  return response.data || {};
+}
+
+export async function askScreenRegion({ x, y, w, h, question = "" }) {
+  const response = await http.post("/screen/region-ask/", { x, y, w, h, question }, { timeout: 45000 });
+  return response.data || {};
+}
+
+export async function exportScrubbedDiagnostics() {
+  const response = await http.get("/diagnostics/export/");
+  return response.data || {};
+}

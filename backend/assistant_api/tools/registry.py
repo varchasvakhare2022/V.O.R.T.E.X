@@ -24,10 +24,12 @@ from .screen_observer import ScreenObserverTool
 from .system_control import SystemControlTool
 from .system_health import SystemHealthTool
 from .url_reader import URLReaderTool
+from .visual_sketch import VisualSketchTool
 from .web_search import WebSearchTool
 from .wikipedia import WikipediaTool
 from .window_manager import WindowManagerTool
 from .workflow_tool import WorkflowTool
+from .workspace_agent_tool import WorkspaceAgentTool
 
 
 BLOCKED_TOOL_PATTERNS = (
@@ -54,6 +56,8 @@ ACTION_TOOLS = {
     "screen_observer",
     "meeting_agent",
     "workflow_engine",
+    "visual_sketch",
+    "workspace_agent",
 }
 
 
@@ -77,6 +81,8 @@ class ToolRegistry:
         self.system_health = SystemHealthTool()
         self.meeting_agent = MeetingAgentTool()
         self.workflow_engine = WorkflowTool()
+        self.visual_sketch = VisualSketchTool()
+        self.workspace_agent = WorkspaceAgentTool()
 
     def should_block_tools(self, query: str) -> bool:
         lowered = query.lower()
@@ -276,17 +282,74 @@ class ToolRegistry:
             or any(tok in lowered for tok in ("refresh page", "reload page", "new tab", "close tab", "reopen tab"))
         )
 
-        wants_workflow = any(
+        wants_visual_sketch = any(
             token in lowered
             for token in (
-                "focus mode",
-                "study mode",
-                "morning briefing",
-                "break mode",
-                "list workflow",
-                "show workflow",
-                "workflows",
-                "workflow",
+                "draw ",
+                "sketch ",
+                "diagram",
+                "flowchart",
+                "flow chart",
+                "bar chart",
+                "timeline",
+                "3d model",
+                "molecule",
+                "quiz me",
+                "visualize",
+                "visualise",
+                "point at",
+                "ring ",
+                "highlight ",
+                "spotlight ",
+                "where is the",
+                "draw on screen",
+            )
+        )
+
+        wants_workspace_agent = any(
+            token in lowered
+            for token in (
+                "stop focus",
+                "end focus",
+                "cancel focus",
+                "focus status",
+                "deep focus",
+                "focus session",
+                "morning brief",
+                "daily brief",
+                "what's on today",
+                "snooze",
+                "save skill",
+                "create skill",
+                "learn skill",
+                "list skill",
+                "show skill",
+                "remember how to",
+                "background agent",
+                "send an agent",
+                "launch agent",
+                "spawn agent",
+                "list jobs",
+                "list routines",
+                "scheduled jobs",
+                "schedule job",
+                "schedule routine",
+            )
+        ) or ("focus mode" in lowered and any(k in lowered for k in ("min", "minute", "hour", "hr", " on ")))
+
+        wants_workflow = (
+            not wants_workspace_agent
+            and any(
+                token in lowered
+                for token in (
+                    "focus mode",
+                    "study mode",
+                    "break mode",
+                    "list workflow",
+                    "show workflow",
+                    "workflows",
+                    "workflow",
+                )
             )
         )
 
@@ -309,6 +372,10 @@ class ToolRegistry:
         )
 
         if not is_feedback_or_meta:
+            if wants_visual_sketch:
+                return ["visual_sketch"]
+            if wants_workspace_agent:
+                return ["workspace_agent"]
             if wants_workflow:
                 return ["workflow_engine"]
             if wants_system_control:
@@ -400,11 +467,12 @@ class ToolRegistry:
             return cleaned
         return []
 
-    def _run_tool_guarded(self, tool_name: str, query: str, *, confirmed: bool = False) -> ToolResult:
+    def _run_tool_guarded(self, tool_name: str, query: str, *, confirmed: bool = False, llm_generate_fn=None) -> ToolResult:
         tool = getattr(self, tool_name)
+        runner = (lambda q: tool.run(q, llm_generate_fn=llm_generate_fn)) if tool_name == "visual_sketch" else tool.run
         outcome = self.executor.execute(
             ToolExecutionRequest(tool_name=tool_name, query=query),
-            tool.run,
+            runner,
             confirmed=confirmed,
         )
         return outcome.result
@@ -449,6 +517,8 @@ class ToolRegistry:
         "memory_search": ("Searching memory bank", "search", "memory"),
         "document_reader": ("Reading document", "search", "file"),
         "proactive_reminder": ("Scheduling reminder", "sphere", "memory"),
+        "visual_sketch": ("Drawing visual card", "sphere", "visual"),
+        "workspace_agent": ("Running companion routine", "reticle", "agent"),
     }
 
     @classmethod
@@ -548,7 +618,7 @@ class ToolRegistry:
                 if tool_name == "memory_search" and not compound_clauses:
                     result = MemorySearchTool(memories).run(step_query)
                 else:
-                    result = self._run_tool_guarded(tool_name, step_query)
+                    result = self._run_tool_guarded(tool_name, step_query, llm_generate_fn=llm_generate_fn)
             except Exception as exc:
                 result = ToolResult(
                     name=tool_name,

@@ -14,8 +14,14 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .models import Conversation, Message
-from .proactive import get_proactive_engine, parse_reminder_request
+from .proactive import get_proactive_engine, parse_reminder_request, parse_repeat_from_text
 from .security import get_security_guardian
+from .workspace_features import (
+    build_scrubbed_diagnostics,
+    get_background_agent_manager,
+    get_job_store,
+    get_skill_library,
+)
 from .speech import SpeechTranscriptionService
 from .speech_guard import (
     decode_audio_to_16k_mono,
@@ -118,7 +124,7 @@ class HealthView(APIView):
         return Response(
             {
                 "status": "ok",
-                "api_version": 7,
+                "api_version": 8,
                 "provider": provider,
                 "llm_online": llm_online,
                 "llm_model": llm_model,
@@ -324,6 +330,14 @@ def _finalize_chat_turn(turn: dict, reply) -> dict:
     if confirmation_pending:
         metadata["confirmation_pending"] = confirmation_pending
 
+    for tool in reply.tool_results:
+        for item in tool.data or []:
+            if isinstance(item, dict):
+                if item.get("diagram") and "diagram" not in metadata:
+                    metadata["diagram"] = item["diagram"]
+                if item.get("annotations") and "screen_annotations" not in metadata:
+                    metadata["screen_annotations"] = item["annotations"]
+
     assistant_message = Message.objects.create(
         conversation=conversation,
         user_id=user_id,
@@ -478,6 +492,7 @@ class RemindersView(APIView):
         if locked is not None:
             return locked
         raw_message = str(request.data.get("message") or request.data.get("raw") or "").strip()
+        repeat_rule = str(request.data.get("repeat") or "").strip()
         if raw_message:
             parsed = parse_reminder_request(raw_message)
             if not parsed:
@@ -486,6 +501,8 @@ class RemindersView(APIView):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
             text, trigger_at, due_label = parsed
+            if not repeat_rule:
+                repeat_rule = parse_repeat_from_text(raw_message)
         else:
             text = str(request.data.get("text") or "").strip()
             try:
@@ -496,7 +513,7 @@ class RemindersView(APIView):
             if not text:
                 return Response({"detail": "Reminder text cannot be empty."}, status=status.HTTP_400_BAD_REQUEST)
 
-        item = get_proactive_engine().add_reminder(text=text, trigger_at=trigger_at, due_label=due_label)
+        item = get_proactive_engine().add_reminder(text=text, trigger_at=trigger_at, due_label=due_label, repeat=repeat_rule)
         return Response({"ok": True, "reminder": item.to_dict()}, status=status.HTTP_201_CREATED)
 
     def delete(self, request, reminder_id: str | None = None):
@@ -510,6 +527,238 @@ class RemindersView(APIView):
         if not deleted:
             return Response({"detail": "Reminder not found."}, status=status.HTTP_404_NOT_FOUND)
         return Response({"ok": True, "deleted_id": target_id})
+
+
+class ReminderSnoozeView(APIView):
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request, reminder_id: str):
+        locked = _locked_response()
+        if locked is not None:
+            return locked
+        try:
+            minutes = float(request.data.get("minutes", 10.0) or 10.0)
+        except (TypeError, ValueError):
+            minutes = 10.0
+        updated = get_proactive_engine().snooze_reminder(reminder_id, minutes=minutes)
+        if updated is None:
+            return Response({"detail": "Reminder not found."}, status=status.HTTP_404_NOT_FOUND)
+        return Response({"ok": True, "reminder": updated.to_dict()})
+
+
+class FocusModeView(APIView):
+    authentication_classes = []
+    permission_classes = []
+
+    def get(self, request):
+        locked = _locked_response()
+        if locked is not None:
+            return locked
+        return Response(get_proactive_engine().get_focus_status())
+
+    def post(self, request):
+        locked = _locked_response()
+        if locked is not None:
+            return locked
+        action = str(request.data.get("action") or "start").lower()
+        pe = get_proactive_engine()
+        if action == "stop":
+            return Response({"ok": True, **pe.stop_focus_block()})
+        try:
+            minutes = float(request.data.get("minutes", 25.0) or 25.0)
+        except (TypeError, ValueError):
+            minutes = 25.0
+        task = str(request.data.get("task") or "Focused work").strip()
+        distractions = request.data.get("distractions")
+        dist_list = distractions if isinstance(distractions, list) else None
+        status_obj = pe.start_focus_block(minutes=minutes, task=task, distractions=dist_list)
+        return Response({"ok": True, **status_obj})
+
+
+class DailyBriefingView(APIView):
+    authentication_classes = []
+    permission_classes = []
+
+    def get(self, request):
+        locked = _locked_response()
+        if locked is not None:
+            return locked
+        return Response(get_proactive_engine().build_daily_briefing())
+
+
+class SkillsView(APIView):
+    authentication_classes = []
+    permission_classes = []
+
+    def get(self, request):
+        locked = _locked_response()
+        if locked is not None:
+            return locked
+        return Response({"skills": get_skill_library().list_skills()})
+
+    def post(self, request):
+        locked = _locked_response()
+        if locked is not None:
+            return locked
+        name = str(request.data.get("name") or "").strip()
+        description = str(request.data.get("description") or "").strip()
+        steps = str(request.data.get("steps") or "").strip()
+        try:
+            skill = get_skill_library().save_skill(name=name, description=description, steps=steps)
+            return Response({"ok": True, "skill": skill}, status=status.HTTP_201_CREATED)
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+    def delete(self, request):
+        locked = _locked_response()
+        if locked is not None:
+            return locked
+        slug = str(request.query_params.get("slug") or request.data.get("slug") or "").strip()
+        if not slug or not get_skill_library().delete_skill(slug):
+            return Response({"detail": "Skill not found."}, status=status.HTTP_404_NOT_FOUND)
+        return Response({"ok": True, "deleted": slug})
+
+
+class BackgroundAgentsView(APIView):
+    authentication_classes = []
+    permission_classes = []
+
+    def get(self, request):
+        locked = _locked_response()
+        if locked is not None:
+            return locked
+        return Response({"agents": get_background_agent_manager().list_runs()})
+
+    def post(self, request):
+        locked = _locked_response()
+        if locked is not None:
+            return locked
+        title = str(request.data.get("title") or "").strip()
+        brief = str(request.data.get("brief") or "").strip()
+        agent_type = str(request.data.get("type") or "researcher").strip().lower()
+        try:
+            run = get_background_agent_manager().launch(title=title or brief[:48], brief=brief, agent_type=agent_type)
+            return Response({"ok": True, "agent": run}, status=status.HTTP_201_CREATED)
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+class BackgroundAgentOpenView(APIView):
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request):
+        locked = _locked_response()
+        if locked is not None:
+            return locked
+        target = str(request.data.get("path") or "").strip()
+        if not target or not get_background_agent_manager().open_artifact(target):
+            return Response({"detail": "Agent file or folder not found."}, status=status.HTTP_404_NOT_FOUND)
+        return Response({"ok": True})
+
+
+class ScheduledJobsView(APIView):
+    authentication_classes = []
+    permission_classes = []
+
+    def get(self, request):
+        locked = _locked_response()
+        if locked is not None:
+            return locked
+        return Response({"jobs": get_job_store().list_jobs()})
+
+    def post(self, request):
+        locked = _locked_response()
+        if locked is not None:
+            return locked
+        action = str(request.data.get("action") or "create").lower()
+        store = get_job_store()
+        if action == "toggle":
+            job = store.toggle_pause(str(request.data.get("id") or ""))
+            if not job:
+                return Response({"detail": "Job not found."}, status=status.HTTP_404_NOT_FOUND)
+            return Response({"ok": True, "job": job})
+
+        title = str(request.data.get("title") or "").strip()
+        brief = str(request.data.get("brief") or "").strip()
+        repeat = str(request.data.get("repeat") or "").strip()
+        raw_due = request.data.get("due_ts")
+        if raw_due is not None:
+            try:
+                due_ts = float(raw_due)
+            except (TypeError, ValueError):
+                due_ts = time.time() + 3600.0
+        else:
+            parsed = parse_reminder_request(str(request.data.get("when") or brief or "in 1 hour"))
+            due_ts = parsed[1] if parsed else time.time() + 3600.0
+            if not repeat:
+                repeat = parse_repeat_from_text(str(request.data.get("when") or brief))
+        try:
+            job = store.add_job(title=title, brief=brief, due_ts=due_ts, repeat=repeat)
+            return Response({"ok": True, "job": job}, status=status.HTTP_201_CREATED)
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+    def delete(self, request):
+        locked = _locked_response()
+        if locked is not None:
+            return locked
+        job_id = str(request.query_params.get("id") or request.data.get("id") or "").strip()
+        if not job_id or not get_job_store().remove_job(job_id):
+            return Response({"detail": "Job not found."}, status=status.HTTP_404_NOT_FOUND)
+        return Response({"ok": True, "deleted": job_id})
+
+
+class ScreenRegionAskView(APIView):
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request):
+        locked = _locked_response()
+        if locked is not None:
+            return locked
+        try:
+            x = int(request.data.get("x", 0))
+            y = int(request.data.get("y", 0))
+            w = int(request.data.get("w", 240))
+            h = int(request.data.get("h", 160))
+        except (TypeError, ValueError):
+            return Response({"detail": "Valid x, y, w, h coordinates are required."}, status=status.HTTP_400_BAD_REQUEST)
+        question = str(request.data.get("question") or "Explain what is shown in this selected screen area.").strip()
+
+        from .tools.screen_observer import ScreenObserverTool
+
+        region_info = ScreenObserverTool().observe_region(x=x, y=y, w=w, h=h, query=question)
+        ocr_text = region_info.get("ocr_text") or ""
+        vision_text = region_info.get("vision_analysis") or ""
+        svc = get_assistant_service()
+        answer = vision_text
+        if not answer:
+            context_prompt = (
+                f"User circled screen region ({w}x{h}) at ({x},{y}) and asked: {question}\n"
+                + (f"Extracted visible OCR text:\n{ocr_text}\n" if ocr_text else "No readable text was detected in the box.")
+            )
+            if svc.provider is not None:
+                try:
+                    answer = svc.provider.generate(svc.system_prompt, context_prompt)
+                except Exception:
+                    answer = ""
+            if not answer:
+                answer = f"Captured region text: {ocr_text[:400]}" if ocr_text else "Captured the screen area, though no clear text was readable inside it."
+
+        return Response({"ok": True, "answer": answer, "region": region_info})
+
+
+class DiagnosticsExportView(APIView):
+    authentication_classes = []
+    permission_classes = []
+
+    def get(self, request):
+        locked = _locked_response()
+        if locked is not None:
+            return locked
+        return Response(build_scrubbed_diagnostics())
 
 
 class MemorySearchView(APIView):

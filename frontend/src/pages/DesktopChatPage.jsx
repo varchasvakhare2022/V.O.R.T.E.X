@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import AssistantMessageCard from "@/components/AssistantMessageCard";
 import CommandActivityBox from "@/components/CommandActivityBox";
+import CompanionHubModal from "@/components/CompanionHubModal";
 import InlineNotice from "@/components/InlineNotice";
 import LiveTelemetryRail from "@/components/LiveTelemetryRail";
 import LiveWaveformBars from "@/components/LiveWaveformBars";
@@ -39,6 +40,7 @@ import {
   fetchNotes,
   fetchProactiveEvents,
   fetchSystemTelemetry,
+  snoozeReminder,
 } from "@/services/chatService";
 import { fetchSecurityStatus, lockLaptopNow } from "@/services/securityService";
 import { useChatStore } from "@/store/chatStore";
@@ -145,6 +147,14 @@ export default function DesktopChatPage() {
   const [commandInput, setCommandInput] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [securityPanelOpen, setSecurityPanelOpen] = useState(false);
+  const [hubOpen, setHubOpen] = useState(false);
+  const [companionLook, setCompanionLook] = useState(() => {
+    try {
+      return window.localStorage.getItem("vortex-companion-look") || "jarvis";
+    } catch {
+      return "jarvis";
+    }
+  });
   const [orbPinned, setOrbPinned] = useState(false);
   const [security, setSecurity] = useState(null);
   const [securityError, setSecurityError] = useState("");
@@ -255,6 +265,14 @@ export default function DesktopChatPage() {
       // Ignore telemetry fetch failures
     }
   }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("vortex-companion-look", companionLook);
+    } catch {
+      // Ignore storage failure
+    }
+  }, [companionLook]);
 
   useEffect(() => {
     if (typeof window === "undefined") return undefined;
@@ -397,6 +415,14 @@ export default function DesktopChatPage() {
       setVoiceStatus("Unable to read devices");
     }
   };
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("vortex-companion-look", companionLook);
+    } catch {
+      // Ignore storage failure
+    }
+  }, [companionLook]);
 
   useEffect(() => {
     if (typeof window === "undefined") return undefined;
@@ -725,7 +751,7 @@ export default function DesktopChatPage() {
           const isRecent = nowEpoch - Number(ev.created_at || 0) < 60;
           if (!proactiveInitializedRef.current && !isRecent) continue;
           receiveProactiveEvent(ev);
-          setProactiveToast({ id: ev.id, title: ev.title, message: ev.message, kind: ev.kind });
+          setProactiveToast({ id: ev.id, title: ev.title, message: ev.message, kind: ev.kind, meta: ev.meta || null });
           if (toastTimer) clearTimeout(toastTimer);
           toastTimer = setTimeout(() => setProactiveToast(null), 9000);
           if (voiceEnabled && ev.speech) {
@@ -890,6 +916,7 @@ export default function DesktopChatPage() {
       coreState,
       coreForm,
       coreGlyph,
+      companionLook,
       audioLevel,
       isSpeaking,
       alwaysOnMic,
@@ -903,12 +930,15 @@ export default function DesktopChatPage() {
       latestReplyText:
         latestLiveReply?.content ? latestLiveReply.content.slice(0, 800) : null,
       latestReplyId: latestLiveReply?.id || null,
+      latestDiagram: latestLiveReply?.diagram || null,
+      screenAnnotations: latestLiveReply?.screenAnnotations || [],
     });
   }, [
     isSecurityLocked,
     coreState,
     coreForm,
     coreGlyph,
+    companionLook,
     audioLevel,
     isSpeaking,
     alwaysOnMic,
@@ -920,10 +950,19 @@ export default function DesktopChatPage() {
     streamingReply,
     latestLiveReply?.id,
     latestLiveReply?.content,
+    latestLiveReply?.diagram,
+    latestLiveReply?.screenAnnotations,
   ]);
 
   return (
     <div className="vortex-led-bg relative flex h-screen w-screen flex-col overflow-hidden text-[#e8fffa]">
+      <CompanionHubModal
+        open={hubOpen}
+        onClose={() => setHubOpen(false)}
+        companionLook={companionLook}
+        setCompanionLook={setCompanionLook}
+        onRunPrompt={sendPrompt}
+      />
       <VoiceSettingsPanel
         open={settingsOpen}
         onClose={closeVoiceSettings}
@@ -1058,6 +1097,16 @@ export default function DesktopChatPage() {
 
           <button
             type="button"
+            onClick={() => setHubOpen(true)}
+            className="px px-btn inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] text-[#78ffe2]"
+            title="Companion Looks, Focus Policing, Skills, Agents & Diagnostics"
+          >
+            <Sparkles className="h-3 w-3" />
+            <span className="hidden lg:inline">Abilities</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setSecurityPanelOpen(true)}
             className="px px-btn inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] text-[#78ffe2]"
             title="Face Calibration, PIN & Startup Settings"
@@ -1154,7 +1203,7 @@ export default function DesktopChatPage() {
           {filteredMessages.length > 1 || globalSearchQuery ? (
             <div className="px px-card-hot mx-6 mt-3 flex items-center justify-between gap-3 px-4 py-2">
               <div className="flex min-w-0 items-center gap-3">
-                <VortexCoreCanvas state={coreState} form={coreForm} glyph={coreGlyph} audioLevel={audioLevel} size={40} />
+                <VortexCoreCanvas look={companionLook} state={coreState} form={coreForm} glyph={coreGlyph} audioLevel={audioLevel} size={40} />
                 <div className="min-w-0">
                   <div className="truncate text-xs font-bold text-[#78ffe2]">
                     {livePresenceHeadline}
@@ -1192,13 +1241,39 @@ export default function DesktopChatPage() {
                     <span className="font-bold text-[#78ffe2]">{proactiveToast.title || "VORTEX"}:</span>
                     <span className="truncate text-[#b4d8d1]">{proactiveToast.message}</span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setProactiveToast(null)}
-                    className="px px-btn shrink-0 px-2.5 py-0.5 text-[10px]"
-                  >
-                    Dismiss
-                  </button>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {proactiveToast.meta?.can_snooze && proactiveToast.meta?.reminder_id ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await snoozeReminder(proactiveToast.meta.reminder_id, 10).catch(() => {});
+                            setProactiveToast(null);
+                          }}
+                          className="px px-sm px-btn px-2 py-0.5 text-[10px] text-[#78ffe2]"
+                        >
+                          Snooze 10m
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await snoozeReminder(proactiveToast.meta.reminder_id, 60).catch(() => {});
+                            setProactiveToast(null);
+                          }}
+                          className="px px-sm px-btn px-2 py-0.5 text-[10px] text-[#78ffe2]"
+                        >
+                          +1h
+                        </button>
+                      </>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() => setProactiveToast(null)}
+                      className="px px-btn shrink-0 px-2.5 py-0.5 text-[10px]"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
                 </motion.div>
               ) : null}
             </AnimatePresence>
@@ -1220,7 +1295,7 @@ export default function DesktopChatPage() {
                   <span className="pointer-events-none absolute left-6 top-[1.5px] h-[1px] w-36 bg-white/45" />
                   <div className="flex flex-col items-center gap-5 text-center sm:flex-row sm:items-center sm:text-left">
                     <div className="relative flex shrink-0 flex-col items-center justify-center px-2">
-                      <VortexCoreCanvas state={coreState} form={coreForm} glyph={coreGlyph} audioLevel={audioLevel} size={126} />
+                      <VortexCoreCanvas look={companionLook} state={coreState} form={coreForm} glyph={coreGlyph} audioLevel={audioLevel} size={126} />
                       <div className="mt-1 h-4 w-24 rounded-[50%] border-2 border-dashed border-[#78ffe2]/30 bg-[radial-gradient(closest-side,rgba(120,255,226,0.12),transparent)]" />
                     </div>
                     <div className="min-w-0 flex-1">
@@ -1401,6 +1476,7 @@ export default function DesktopChatPage() {
           coreState={coreState}
           coreForm={coreForm}
           coreGlyph={coreGlyph}
+          companionLook={companionLook}
           audioLevel={audioLevel}
           alwaysOnMic={alwaysOnMic}
           onOpenSecurity={() => setSecurityPanelOpen(true)}

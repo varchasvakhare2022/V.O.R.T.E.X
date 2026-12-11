@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { ArrowUp, Eye, Maximize2, MessageSquarePlus, Mic, MicOff, VolumeX, X } from "lucide-react";
+import { ArrowUp, Crop, Eye, Maximize2, MessageSquarePlus, Mic, MicOff, PanelTop, VolumeX, X } from "lucide-react";
 import CommandActivityBox from "@/components/CommandActivityBox";
 import LiveWaveformBars from "@/components/LiveWaveformBars";
+import VisualDiagramCard from "@/components/VisualDiagramCard";
 import VortexCoreCanvas from "@/components/VortexCoreCanvas";
+import { askScreenRegion } from "@/services/chatService";
 
 const ORB_RADIUS = 38;
 const MARGIN = 24;
@@ -43,11 +45,14 @@ export default function FloatingOrbOverlay() {
     isSpeaking: false,
     alwaysOnMic: true,
     sentinelLabel: "Always listening",
+    companionLook: "jarvis",
+    screenAnnotations: [],
     toast: null,
     activity: null,
     streamingText: null,
     latestReplyText: null,
     latestReplyId: null,
+    latestDiagram: null,
   });
 
   const initialPos = useMemo(() => loadSavedOrbPos(), []);
@@ -59,11 +64,22 @@ export default function FloatingOrbOverlay() {
   const [replyOpen, setReplyOpen] = useState(false);
   const [replyHovered, setReplyHovered] = useState(false);
   const [dockHint, setDockHint] = useState("");
+  const [capsuleMode, setCapsuleMode] = useState(false);
+  const [snipMode, setSnipMode] = useState(false);
+  const [snipRect, setSnipRect] = useState(null);
+  const [snipPoints, setSnipPoints] = useState([]);
+  const [snipAskOpen, setSnipAskOpen] = useState(false);
+  const [snipQuestion, setSnipQuestion] = useState("");
+  const [snipBusy, setSnipBusy] = useState(false);
+  const [snipResultText, setSnipResultText] = useState("");
+  const [annotationsHidden, setAnnotationsHidden] = useState(false);
 
   const anchorRef = useRef(null);
   const orbShellRef = useRef(null);
   const replyScrollRef = useRef(null);
   const askInputRef = useRef(null);
+  const snipInputRef = useRef(null);
+  const snipDragRef = useRef(null);
   const dragRef = useRef(null);
   const lastReplyIdRef = useRef(null);
   const lastInteractiveRef = useRef(null);
@@ -187,19 +203,37 @@ export default function FloatingOrbOverlay() {
       if (e.key === "Escape") {
         setAskOpen(false);
         setReplyOpen(false);
+        setSnipMode(false);
+        setSnipAskOpen(false);
+        setSnipRect(null);
+        setSnipPoints([]);
       }
     };
 
     const unsubState = window.vortexDesktop?.onOrbState?.((payload) => {
       if (payload && typeof payload === "object") {
-        setOrbState((prev) => ({ ...prev, ...payload }));
+        setOrbState((prev) => {
+          if (payload.screenAnnotations && payload.screenAnnotations.length > 0 && payload.latestReplyId !== prev.latestReplyId) {
+            setAnnotationsHidden(false);
+          }
+          return { ...prev, ...payload };
+        });
       }
     });
 
     const unsubAsk = window.vortexDesktop?.onOrbAsk?.(() => {
+      setCapsuleMode(false);
       setAskOpen(true);
       setPassThrough(true);
       setTimeout(() => askInputRef.current?.focus(), 40);
+    });
+
+    const unsubSnip = window.vortexDesktop?.onOrbSnip?.(() => {
+      setSnipMode(true);
+      setSnipAskOpen(false);
+      setSnipRect(null);
+      setSnipPoints([]);
+      setPassThrough(true);
     });
 
     window.addEventListener("resize", onResize);
@@ -209,6 +243,7 @@ export default function FloatingOrbOverlay() {
     return () => {
       unsubState?.();
       unsubAsk?.();
+      unsubSnip?.();
       window.removeEventListener("resize", onResize);
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("keydown", onKeyDown);
@@ -318,6 +353,32 @@ export default function FloatingOrbOverlay() {
     await window.vortexDesktop?.sendOrbCommand?.({ type: "submit_prompt", text: clean });
   };
 
+  const handleSubmitSnip = async (e) => {
+    e?.preventDefault?.();
+    if (!snipRect || snipBusy) return;
+    setSnipBusy(true);
+    setPassThrough(true);
+    try {
+      const res = await askScreenRegion({
+        ...snipRect,
+        question: snipQuestion.trim() || "Explain what is selected in this screen area.",
+      });
+      setSnipResultText(res.answer || "Inspected selected area.");
+      setSnipAskOpen(false);
+      setSnipMode(false);
+      setSnipRect(null);
+      setSnipPoints([]);
+      setSnipQuestion("");
+      setReplyOpen(true);
+    } catch {
+      setSnipAskOpen(false);
+      setSnipMode(false);
+    } finally {
+      setSnipBusy(false);
+      setPassThrough(false);
+    }
+  };
+
   const openLeft = useMemo(() => {
     if (typeof window === "undefined") return true;
     return pos.x > window.innerWidth * 0.45;
@@ -336,13 +397,16 @@ export default function FloatingOrbOverlay() {
   const coreGlyph = orbState.coreGlyph || null;
   const activity = orbState.activity || null;
   const isStreaming = Boolean(orbState.streamingText);
-  const shownReplyText = orbState.streamingText || (replyOpen ? orbState.latestReplyText : "");
+  const shownReplyText = snipResultText || orbState.streamingText || (replyOpen ? orbState.latestReplyText : "");
   const showReplyCard = Boolean(shownReplyText && replyOpen);
+  const shownDiagram = !isStreaming && !snipResultText ? orbState.latestDiagram : null;
+  const activeAnnotations = !annotationsHidden && Array.isArray(orbState.screenAnnotations) ? orbState.screenAnnotations : [];
   const showActivityBox = Boolean(activity && (!showReplyCard || (activity.phase !== "complete" && !isStreaming)));
   const showThoughtCapsule = Boolean(!showActivityBox && !showReplyCard && (coreState === "thinking" || coreState === "listening"));
   const hasAdjacentBox = Boolean(showActivityBox || showThoughtCapsule || showReplyCard);
   const showDock = Boolean((hovered || askOpen) && !dragging);
   const showTag = Boolean((!hasAdjacentBox && !showDock && coreState !== "standby") || (!hasAdjacentBox && !showDock && orbState.toast?.message) || coreState === "warning");
+  const companionLook = orbState.companionLook || "jarvis";
   const tagText =
     orbState.toast?.message ||
     activity?.label ||
@@ -356,11 +420,192 @@ export default function FloatingOrbOverlay() {
 
   useEffect(() => {
     refreshHitAtLastPointer();
-  }, [hovered, askOpen, showReplyCard, showActivityBox, showThoughtCapsule, showTag, refreshHitAtLastPointer]);
+  }, [hovered, askOpen, snipMode, snipAskOpen, activeAnnotations.length, showReplyCard, showActivityBox, showThoughtCapsule, showTag, refreshHitAtLastPointer]);
 
   return (
     <div className="pointer-events-none fixed inset-0 overflow-hidden bg-transparent select-none">
+      {/* Screen Overlay Annotations ("Show Me How" glowing OCR rings & step labels) */}
+      {activeAnnotations.length > 0 ? (
+        <div className="pointer-events-none fixed inset-0 z-40">
+          {activeAnnotations.map((m, idx) => (
+            <div
+              key={m.id || idx}
+              style={{ left: Math.max(4, m.x - 8), top: Math.max(4, m.y - 8), width: m.w + 16, height: m.h + 16 }}
+              className="fixed animate-pulse border-2 border-[#78ffe2] bg-[#78ffe2]/10 shadow-[0_0_18px_rgba(120,255,226,0.55)]"
+            >
+              <span className="absolute -top-6 left-0 whitespace-nowrap border border-[#78ffe2] bg-[#051214]/95 px-2 py-0.5 text-[10px] font-bold uppercase tracking-[0.06em] text-[#78ffe2]">
+                {m.step ? `Step ${m.step}: ` : ""}
+                {m.label}
+              </span>
+            </div>
+          ))}
+          <button
+            type="button"
+            data-vortex-hit="true"
+            onClick={() => setAnnotationsHidden(true)}
+            style={{ "--bc": "#78ffe2", "--fill": "rgba(5, 18, 20, 0.96)" }}
+            className="px px-sm px-btn pointer-events-auto fixed bottom-6 left-1/2 -translate-x-1/2 px-3.5 py-1.5 text-[11px] text-[#78ffe2]"
+          >
+            Clear Screen Guide ({activeAnnotations.length})
+          </button>
+        </div>
+      ) : null}
+
+      {/* Circle-to-Ask Screen Region Snip Overlay (Ctrl+Shift+A) */}
+      {snipMode ? (
+        <div
+          data-vortex-hit="true"
+          onPointerDown={(e) => {
+            setPassThrough(true);
+            snipDragRef.current = { sx: e.clientX, sy: e.clientY };
+            setSnipPoints([[e.clientX, e.clientY]]);
+            setSnipRect({ x: e.clientX, y: e.clientY, w: 1, h: 1 });
+            setSnipAskOpen(false);
+          }}
+          onPointerMove={(e) => {
+            const d = snipDragRef.current;
+            if (!d) return;
+            setSnipPoints((pts) => [...pts.slice(-80), [e.clientX, e.clientY]]);
+            setSnipRect((prev) => {
+              const xs = [d.sx, e.clientX];
+              const ys = [d.sy, e.clientY];
+              if (prev && snipPoints.length > 4) {
+                for (const p of snipPoints) {
+                  xs.push(p[0]);
+                  ys.push(p[1]);
+                }
+              }
+              const x = Math.min(...xs);
+              const y = Math.min(...ys);
+              return { x, y, w: Math.max(24, Math.max(...xs) - x), h: Math.max(24, Math.max(...ys) - y) };
+            });
+          }}
+          onPointerUp={() => {
+            if (!snipDragRef.current) return;
+            snipDragRef.current = null;
+            setSnipAskOpen(true);
+            setTimeout(() => snipInputRef.current?.focus(), 40);
+          }}
+          className="pointer-events-auto fixed inset-0 z-50 cursor-crosshair bg-black/25"
+        >
+          <div className="fixed left-1/2 top-4 -translate-x-1/2 border border-[#78ffe2] bg-[#051214]/95 px-4 py-1.5 text-[11px] uppercase tracking-[0.08em] text-[#78ffe2]">
+            Circle or drag over any screen area · Esc to cancel
+          </div>
+          {snipPoints.length > 1 ? (
+            <svg className="pointer-events-none fixed inset-0 h-full w-full">
+              <polyline
+                fill="rgba(120,255,226,0.08)"
+                stroke="#78ffe2"
+                strokeWidth="3"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                points={snipPoints.map((p) => `${p[0]},${p[1]}`).join(" ")}
+              />
+            </svg>
+          ) : null}
+          {snipRect ? (
+            <div
+              style={{ left: snipRect.x, top: snipRect.y, width: snipRect.w, height: snipRect.h }}
+              className="pointer-events-none fixed border border-dashed border-[#78ffe2]"
+            />
+          ) : null}
+          {snipAskOpen && snipRect ? (
+            <form
+              onSubmit={handleSubmitSnip}
+              onPointerDown={(e) => e.stopPropagation()}
+              style={{
+                left: Math.min(window.innerWidth - 340, Math.max(16, snipRect.x)),
+                top: Math.min(window.innerHeight - 64, snipRect.y + snipRect.h + 10),
+                "--bc": "#78ffe2",
+                "--fill": "rgba(5, 18, 20, 0.98)",
+              }}
+              className="px fixed flex w-[320px] items-center gap-2 p-2 shadow-xl"
+            >
+              <input
+                ref={snipInputRef}
+                value={snipQuestion}
+                onChange={(e) => setSnipQuestion(e.target.value)}
+                placeholder="Ask about this region..."
+                className="min-w-0 flex-1 bg-transparent text-xs text-[#e8fffa] caret-[#78ffe2] outline-none placeholder:text-[#8ab8b0]"
+              />
+              <button
+                type="submit"
+                disabled={snipBusy}
+                className="px px-sm px-btn px-btn-primary px-2.5 py-1 text-[10.5px]"
+              >
+                {snipBusy ? "..." : "Ask"}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSnipMode(false);
+                  setSnipAskOpen(false);
+                  setSnipRect(null);
+                  setPassThrough(false);
+                }}
+                className="p-1 text-[#8ab8b0] hover:text-[#ffb4a8]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </form>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* Top HUD Notch Capsule Mode */}
+      {capsuleMode ? (
+        <div
+          data-vortex-hit="true"
+          onMouseEnter={() => setPassThrough(true)}
+          onMouseLeave={() => setPassThrough(false)}
+          style={{ "--bc": "#78ffe2", "--fill": "rgba(3, 12, 14, 0.96)" }}
+          className="px px-sm pointer-events-auto fixed left-1/2 top-2 z-40 flex -translate-x-1/2 items-center gap-3 px-4 py-1.5 shadow-[0_12px_36px_rgba(0,0,0,0.75)]"
+        >
+          <VortexCoreCanvas look={companionLook} state={coreState} form={coreForm} glyph={coreGlyph} audioLevel={orbState.audioLevel || 0} size={30} interactive={false} />
+          <div className="flex items-center gap-2 text-[11px] text-[#e8fffa]">
+            <span className="px-led on" />
+            <span className="max-w-[190px] truncate">{tagText}</span>
+          </div>
+          <LiveWaveformBars level={orbState.audioLevel || 0} active={orbState.alwaysOnMic} speaking={orbState.isSpeaking} bars={6} />
+          <button
+            type="button"
+            onClick={() => {
+              setCapsuleMode(false);
+              setAskOpen(true);
+              setPassThrough(true);
+              window.vortexDesktop?.focusOrbWindow?.();
+              setTimeout(() => askInputRef.current?.focus(), 40);
+            }}
+            aria-label="Ask from capsule"
+            className="vortex-dock-btn h-6 w-6"
+          >
+            <MessageSquarePlus className="h-3 w-3" />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSnipMode(true);
+              setPassThrough(true);
+              window.vortexDesktop?.focusOrbWindow?.();
+            }}
+            aria-label="Circle to ask"
+            className="vortex-dock-btn h-6 w-6"
+          >
+            <Crop className="h-3 w-3" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setCapsuleMode(false)}
+            aria-label="Undock capsule to floating orb"
+            className="vortex-dock-btn primary h-6 w-6"
+          >
+            <PanelTop className="h-3 w-3" />
+          </button>
+        </div>
+      ) : null}
+
       {/* Floating JARVIS Anchor Container animated via 60fps damped spring translate3d */}
+      {!capsuleMode ? (
       <div
         ref={anchorRef}
         style={{
@@ -524,6 +769,7 @@ export default function FloatingOrbOverlay() {
                         className="ml-1 inline-block h-3.5 w-[7px] animate-pulse bg-[#78ffe2] align-middle"
                       />
                     ) : null}
+                    {shownDiagram ? <VisualDiagramCard diagram={shownDiagram} compact /> : null}
                   </div>
                 </div>
               </motion.section>
@@ -692,6 +938,30 @@ export default function FloatingOrbOverlay() {
                     ) : null}
                     <button
                       type="button"
+                      onClick={() => {
+                        setSnipMode(true);
+                        setPassThrough(true);
+                        window.vortexDesktop?.focusOrbWindow?.();
+                      }}
+                      onMouseEnter={() => setDockHint("Circle-to-Ask (Ctrl+Shift+A)")}
+                      onMouseLeave={() => setDockHint("")}
+                      aria-label="Circle to ask screen region"
+                      className="vortex-dock-btn h-7 w-7"
+                    >
+                      <Crop className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCapsuleMode(true)}
+                      onMouseEnter={() => setDockHint("Dock Top HUD Capsule")}
+                      onMouseLeave={() => setDockHint("")}
+                      aria-label="Dock top capsule"
+                      className="vortex-dock-btn h-7 w-7"
+                    >
+                      <PanelTop className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => window.vortexDesktop?.focusMainWindow?.()}
                       onMouseEnter={() => setDockHint("Open Workspace")}
                       onMouseLeave={() => setDockHint("")}
@@ -724,6 +994,7 @@ export default function FloatingOrbOverlay() {
                 }`}
               />
               <VortexCoreCanvas
+                look={companionLook}
                 state={coreState}
                 form={coreForm}
                 glyph={coreGlyph}
@@ -779,6 +1050,7 @@ export default function FloatingOrbOverlay() {
           </AnimatePresence>
         </div>
       </div>
+      ) : null}
     </div>
   );
 }

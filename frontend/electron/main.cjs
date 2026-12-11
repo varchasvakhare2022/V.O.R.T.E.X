@@ -7,7 +7,7 @@ const path = require("node:path");
 const isDev = Boolean(process.env.VITE_DEV_SERVER_URL);
 const API_ORIGIN = "http://127.0.0.1:8000";
 const OLLAMA_ORIGIN = "http://127.0.0.1:11434";
-const REQUIRED_API_VERSION = 7;
+const REQUIRED_API_VERSION = 8;
 
 let mainWindow = null;
 let orbWindow = null;
@@ -29,6 +29,8 @@ let latestOrbState = {
   isSpeaking: false,
   alwaysOnMic: true,
   sentinelLabel: "Always listening",
+  companionLook: "jarvis",
+  screenAnnotations: [],
   toast: null,
   activity: null,
   streamingText: null,
@@ -498,6 +500,11 @@ function createOrbWindow() {
   });
   orbWindow.setAlwaysOnTop(true, "floating");
   orbWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  try {
+    orbWindow.setContentProtection(true);
+  } catch {
+    // Ignore on platforms that don't support content protection
+  }
   orbIgnoreMouse = true;
   orbWindow.setIgnoreMouseEvents(true, { forward: true });
 
@@ -829,6 +836,15 @@ app.whenReady().then(async () => {
   ipcMain.on("vortex:orb-ignore-mouse", (_event, ignore) => {
     syncOrbMousePassThrough(Boolean(ignore));
   });
+  ipcMain.handle("vortex:set-orb-capture-hidden", (_event, hidden) => {
+    if (!orbWindow || orbWindow.isDestroyed()) return false;
+    try {
+      orbWindow.setContentProtection(Boolean(hidden));
+      return true;
+    } catch {
+      return false;
+    }
+  });
   ipcMain.handle("vortex:orb-focus", () => {
     if (isLocked || !orbWindow || orbWindow.isDestroyed()) return false;
     syncOrbMousePassThrough(false);
@@ -916,6 +932,19 @@ app.whenReady().then(async () => {
         orbWindow.show();
         orbWindow.focus();
         orbWindow.webContents.send("vortex:orb-ask");
+      }
+      updateTrayMenu();
+    });
+    globalShortcut.register("CommandOrControl+Shift+A", () => {
+      if (isLocked) return;
+      orbEnabled = true;
+      orbPinnedAlways = true;
+      syncOrbVisibility();
+      if (orbWindow && !orbWindow.isDestroyed()) {
+        syncOrbMousePassThrough(false);
+        orbWindow.show();
+        orbWindow.focus();
+        orbWindow.webContents.send("vortex:orb-snip");
       }
       updateTrayMenu();
     });

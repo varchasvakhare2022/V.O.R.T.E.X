@@ -120,6 +120,16 @@ class WorkflowTool(BaseTool):
                 )
             except Exception:
                 pass
+        if target_wf.name in {"focus_mode", "study_mode"}:
+            try:
+                from ..proactive import get_proactive_engine
+
+                get_proactive_engine().start_focus_block(
+                    minutes=25.0,
+                    task=target_wf.name.replace("_", " ").title(),
+                )
+            except Exception:
+                pass
 
         return ToolResult(
             name=self.name,

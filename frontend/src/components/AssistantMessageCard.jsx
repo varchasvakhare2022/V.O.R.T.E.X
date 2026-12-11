@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { motion } from "framer-motion";
 import { Check, Copy, ExternalLink, RotateCcw, ShieldAlert, Sparkles, Volume2, Wrench, X } from "lucide-react";
+import VisualDiagramCard from "@/components/VisualDiagramCard";
 import { formatRelativeTime } from "@/lib/utils";
 
 function renderFormattedText(content) {
@@ -39,6 +40,10 @@ export default function AssistantMessageCard({
   const metadataTools = Array.isArray(message.metadata?.tools_used) ? message.metadata.tools_used : [];
   const confirmationPending =
     message.confirmationPending || message.metadata?.confirmation_pending || null;
+  const diagram =
+    message.metadata?.diagram ||
+    toolsUsed.find((t) => Array.isArray(t?.data) && t.data[0]?.diagram)?.data?.[0]?.diagram ||
+    null;
   const memoriesCount =
     (Array.isArray(message.retrievedMemories) && message.retrievedMemories.length) ||
     (Array.isArray(message.metadata?.retrieved_message_ids) && message.metadata.retrieved_message_ids.length) ||
@@ -129,6 +134,8 @@ export default function AssistantMessageCard({
                 <span className="ml-1 inline-block h-[14px] w-[7px] animate-pulse bg-[#78ffe2] align-middle" />
               ) : null}
             </div>
+
+            {!isUser && diagram ? <VisualDiagramCard diagram={diagram} /> : null}
 
             {!isUser && confirmationPending && isLatest && (onConfirmAction || onCancelAction) ? (
               <div

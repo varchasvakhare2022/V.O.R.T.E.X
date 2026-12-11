@@ -142,7 +142,7 @@ class SecurityGuardianAndAPITests(TestCase):
             health = self.client.get("/api/health/")
             self.assertEqual(health.status_code, 200)
             self.assertEqual(health.json()["status"], "ok")
-            self.assertEqual(health.json()["api_version"], 7)
+            self.assertEqual(health.json()["api_version"], 8)
 
             status_res = self.client.get("/api/security/status/")
             self.assertEqual(status_res.status_code, 200)
@@ -1346,6 +1346,101 @@ class AdvancedUpgradeTests(TestCase):
                     guardian.evaluate_frame(frame, now=109.0)
                     self.assertEqual(guardian.state, "LOCKED")
                     self.assertEqual(guardian.lock_reason, "owner_absent")
+
+    @override_settings(VORTEX_SECURITY_ENABLED=False)
+    def test_roamies_parity_focus_skills_jobs_diagrams_snooze_and_region_ask(self) -> None:
+        from assistant_api.policy import Phase1Policy
+        from assistant_api.proactive import ProactiveEngine
+        from assistant_api.tools.visual_sketch import VisualSketchTool
+        from assistant_api.workspace_features import ScheduledJobStore, SkillLibrary
+
+        # 1. Protected apps / sensitive secret path safety blocklist
+        pol = Phase1Policy()
+        self.assertFalse(pol.evaluate(query="open 1password and type master", tool_name="desktop_app_control").allowed)
+        self.assertFalse(pol.evaluate(query="read ~/.ssh/id_rsa", tool_name="document_reader").allowed)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+
+            # 2. Active distraction-policing focus mode + repeat/snooze reminders
+            pe = ProactiveEngine(data_dir=tmp_dir)
+            st = pe.start_focus_block(minutes=25.0, task="Exam revision", now_ts=1000.0)
+            self.assertTrue(st["active"])
+            e1 = pe.tick(now_ts=1020.0, foreground_window={"title": "YouTube - Music", "app": "chrome.exe"})
+            self.assertEqual([e for e in e1 if e.kind == "focus_nudge"], [])  # waits for 2 checks
+            e2 = pe.tick(now_ts=1040.0, foreground_window={"title": "YouTube - Music", "app": "chrome.exe"})
+            self.assertEqual(len([e for e in e2 if e.kind == "focus_nudge"]), 1)
+
+            rem = pe.add_reminder("Drink water", trigger_at=2000.0, due_label="10:00 AM", repeat="daily")
+            fired = pe.tick(now_ts=2001.0)
+            self.assertTrue(any(e.kind == "reminder_due" and e.meta.get("reminder_id") == rem.id for e in fired))
+            # Daily reminder reschedules itself instead of expiring
+            next_items = pe.list_reminders(include_fired=False)
+            self.assertEqual(len(next_items), 1)
+            self.assertGreater(next_items[0].trigger_at, 2001.0)
+            snoozed = pe.snooze_reminder(rem.id, minutes=15.0)
+            self.assertIsNotNone(snoozed)
+
+            # 3. SKILL.md library redacts secrets and blocks destructive steps
+            lib = SkillLibrary(data_dir=tmp_dir)
+            saved = lib.save_skill(
+                name="API Deploy",
+                description="Deploy app with key sk-abcdef1234567890abcdef",
+                steps="Run build then upload using Bearer secret_token_1234567890.",
+            )
+            self.assertIn("[REDACTED_KEY]", saved["description"])
+            self.assertIn("[REDACTED]", saved["steps"])
+            self.assertEqual(len(lib.list_skills()), 1)
+            with self.assertRaises(ValueError):
+                lib.save_skill(name="Bad", description="wipe", steps="rm -rf /")
+
+            # 4. Scheduled routines catch-up tick
+            jobs = ScheduledJobStore(data_dir=tmp_dir)
+            jobs.add_job(title="Daily digest", brief="Summarize AI news", due_ts=500.0, repeat="daily")
+            due = jobs.run_due_jobs(now_ts=1000.0, launch_workers=False)
+            self.assertEqual(len(due), 1)
+            self.assertGreater(jobs.list_jobs()[0]["due_ts"], 1000.0)
+
+        # 5. Visual diagram & live OCR screen annotation ring
+        sketch = VisualSketchTool()
+        model_res = sketch.run("draw a 3D model of an atom")
+        self.assertTrue(model_res.success)
+        self.assertEqual(model_res.data[0]["diagram"]["kind"], "model")
+
+        with (
+            patch("assistant_api.tools.visual_sketch.ScreenObserverTool._capture_screenshot", return_value="dummy.png"),
+            patch(
+                "assistant_api.tools.visual_sketch.run_windows_ocr",
+                return_value={"words": [{"text": "Export", "x": 420, "y": 140, "w": 52, "h": 22}], "lines": ["Export"]},
+            ),
+        ):
+            ring_res = sketch.run("ring Export button on screen")
+            self.assertTrue(ring_res.success)
+            self.assertEqual(ring_res.data[0]["annotations"][0]["label"], "Export")
+            self.assertEqual(ring_res.data[0]["annotations"][0]["x"], 420)
+
+        # 6. API endpoints: focus, briefing, skills, jobs, region-ask, diagnostics
+        client = APIClient()
+        f_res = client.post("/api/focus/", {"task": "Coding", "minutes": 30}, format="json")
+        self.assertEqual(f_res.status_code, 200)
+        self.assertTrue(f_res.json()["active"])
+        client.post("/api/focus/", {"action": "stop"}, format="json")
+
+        b_res = client.get("/api/briefing/")
+        self.assertEqual(b_res.status_code, 200)
+        self.assertIn("summary", b_res.json())
+
+        d_res = client.get("/api/diagnostics/export/")
+        self.assertEqual(d_res.status_code, 200)
+        self.assertIn("system", d_res.json())
+
+        with patch(
+            "assistant_api.tools.screen_observer.ScreenObserverTool.observe_region",
+            return_value={"ocr_text": "Quarter 4 Revenue", "vision_analysis": "Shows Q4 revenue chart.", "region": {"x": 10, "y": 10, "w": 120, "h": 80}},
+        ):
+            r_res = client.post("/api/screen/region-ask/", {"x": 10, "y": 10, "w": 120, "h": 80, "question": "What is this?"}, format="json")
+            self.assertEqual(r_res.status_code, 200)
+            self.assertIn("Q4 revenue chart", r_res.json()["answer"])
 
 
 

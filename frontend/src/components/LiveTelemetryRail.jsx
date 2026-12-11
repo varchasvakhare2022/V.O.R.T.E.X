@@ -32,6 +32,7 @@ export default function LiveTelemetryRail({
   coreState = "standby",
   coreForm = "sphere",
   coreGlyph = null,
+  companionLook = "jarvis",
   audioLevel = 0,
   alwaysOnMic = true,
   onOpenSecurity,
@@ -55,7 +56,7 @@ export default function LiveTelemetryRail({
       <div className="px px-card-hot p-3.5">
         <div className="flex items-center gap-3">
           <div className="relative shrink-0">
-            <VortexCoreCanvas state={coreState} form={coreForm} glyph={coreGlyph} audioLevel={audioLevel} size={62} />
+            <VortexCoreCanvas look={companionLook} state={coreState} form={coreForm} glyph={coreGlyph} audioLevel={audioLevel} size={62} />
           </div>
           <div className="min-w-0 flex-1">
             <div className="flex items-center justify-between gap-2">

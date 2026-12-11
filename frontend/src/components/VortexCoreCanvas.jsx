@@ -70,6 +70,7 @@ const RADAR_PINGS = [
  */
 export default function VortexCoreCanvas({
   state = "standby",
+  look: companionLook = "jarvis",
   form = "sphere",
   glyph = null,
   audioLevel = 0,
@@ -79,8 +80,8 @@ export default function VortexCoreCanvas({
   className = "",
 }) {
   const canvasRef = useRef(null);
-  const propsRef = useRef({ state, form, glyph, audioLevel, hovered });
-  propsRef.current = { state, form, glyph, audioLevel, hovered };
+  const propsRef = useRef({ state, companionLook, form, glyph, audioLevel, hovered });
+  propsRef.current = { state, companionLook, form, glyph, audioLevel, hovered };
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -332,6 +333,96 @@ export default function VortexCoreCanvas({
       put(cx, cy, 5);
     };
 
+    const drawAltLook = (kind, cx, cy, rad, activeState, intensity, openEye) => {
+      if (intensity <= 0.04) return;
+      const sx = 1 + sqPos * 0.095;
+      const sy = 1 - sqPos * 0.075;
+      const gx = look[0] * rad * 0.16;
+      const gy = look[1] * rad * 0.14;
+      const bob = Math.sin(t * (activeState === "speaking" ? 9 : 2.1)) * (activeState === "speaking" ? 0.55 : 0.25);
+
+      if (kind === "roamie") {
+        // Bouncy rounded pixel creature with ears/antennae & expressive blinking eyes
+        const r = rad * (0.9 + 0.04 * Math.sin(t * 2.2) + smoothLevel * 0.08);
+        for (let y = -Math.ceil(r * 1.25); y <= Math.ceil(r); y += 1) {
+          for (let x = -Math.ceil(r); x <= Math.ceil(r); x += 1) {
+            const d = Math.hypot(x / (r * sx), (y - bob) / (r * sy * 0.92));
+            const earL = Math.hypot((x + r * 0.42) / (r * 0.2), (y + r * 0.92 - bob) / (r * 0.28));
+            const earR = Math.hypot((x - r * 0.42) / (r * 0.2), (y + r * 0.92 - bob) / (r * 0.28));
+            const best = Math.min(d, earL, earR);
+            if (best > 1.02) continue;
+            if (best > 0.84) put(cx + x, cy + y, 4);
+            else if (bayerThreshold(Math.floor(cx + x), Math.floor(cy + y)) < 0.72) put(cx + x, cy + y, best < 0.48 ? 3 : 2);
+          }
+        }
+        // Two glowing square eyes + smiling bar when speaking
+        const eyeY = Math.round(cy - r * 0.1 + gy + bob);
+        const eyeH = Math.max(0, Math.round(Math.max(1, r * 0.16) * openEye));
+        for (const side of [-1, 1]) {
+          const ex = Math.round(cx + side * r * 0.34 + gx);
+          for (let dy = -eyeH; dy <= eyeH; dy += 1) {
+            put(ex, eyeY + dy, 5);
+            put(ex + side, eyeY + dy, 4);
+          }
+        }
+        if (activeState === "speaking") {
+          const mw = Math.max(1, Math.round(r * (0.18 + smoothLevel * 0.16)));
+          for (let mx = -mw; mx <= mw; mx += 1) put(cx + mx + gx * 0.5, eyeY + Math.max(2, Math.round(r * 0.3)), 5);
+        }
+        return;
+      }
+
+      if (kind === "glayos") {
+        // Triangular chassis with single sweeping cyan lens eye
+        const r = rad * 0.95;
+        for (let y = -Math.ceil(r); y <= Math.ceil(r * 0.95); y += 1) {
+          const frac = (y + r) / (r * 1.95);
+          const halfW = Math.round(r * (0.35 + frac * 0.65) * sx);
+          for (let x = -halfW; x <= halfW; x += 1) {
+            const onEdge = Math.abs(x) >= halfW - 1 || y <= -r + 1 || y >= r * 0.95 - 1;
+            if (onEdge) put(cx + x, cy + y, 4);
+            else if ((Math.abs(x) + Math.abs(y)) % 2 === 0) put(cx + x, cy + y, 2);
+          }
+        }
+        const ox = Math.round(cx + gx * 1.3);
+        const oy = Math.round(cy + r * 0.08 + gy);
+        const or = Math.max(1.5, r * (0.24 + smoothLevel * 0.08));
+        for (let y = -Math.ceil(or); y <= Math.ceil(or); y += 1) {
+          for (let x = -Math.ceil(or); x <= Math.ceil(or); x += 1) {
+            const d = Math.hypot(x, y / Math.max(0.25, openEye));
+            if (d <= or) put(ox + x, oy + y, d < or * 0.45 ? 5 : 4);
+          }
+        }
+        return;
+      }
+
+      // ultren: Armored dual-visor robot core
+      const r = rad * 0.92;
+      for (let y = -Math.ceil(r * 0.85); y <= Math.ceil(r * 0.85); y += 1) {
+        const w = Math.round(r * (0.92 - Math.abs(y / (r * 2.4))) * sx);
+        for (let x = -w; x <= w; x += 1) {
+          const border = Math.abs(x) >= w - 1 || Math.abs(y) >= r * 0.85 - 1.2;
+          if (border) put(cx + x, cy + y, 4);
+          else if (Math.abs(y) < r * 0.25) put(cx + x, cy + y, 1);
+          else if (bayerThreshold(Math.floor(cx + x), Math.floor(cy + y)) < 0.55) put(cx + x, cy + y, 2);
+        }
+      }
+      const ey = Math.round(cy - r * 0.05 + gy * 0.7);
+      for (const side of [-1, 1]) {
+        const ex = Math.round(cx + side * r * 0.42 + gx);
+        for (let dx = -2; dx <= 2; dx += 1) {
+          put(ex + dx, ey, 5);
+          if (openEye > 0.35 && Math.abs(dx) <= 1) put(ex + dx, ey - 1, 4);
+        }
+      }
+      if (activeState === "speaking") {
+        for (let b = -3; b <= 3; b += 1) {
+          const h = Math.max(0, Math.round(smoothLevel * 2.2 * Math.abs(Math.sin(t * 14 + b))));
+          for (let dy = 0; dy <= h; dy += 1) put(cx + b * 1.4, cy + r * 0.4 + dy, 5);
+        }
+      }
+    };
+
     const drawEqualizerBars = (cx, cy, rad, intensity) => {
       if (intensity <= 0.04) return;
       const bands = 7;
@@ -415,7 +506,7 @@ export default function VortexCoreCanvas({
         canvas.height = targetPx;
       }
 
-      const { state: activeState, form: activeForm, glyph: activeGlyph, audioLevel: rawLevel, hovered: isHovered } = propsRef.current;
+      const { state: activeState, companionLook: activeLook, form: activeForm, glyph: activeGlyph, audioLevel: rawLevel, hovered: isHovered } = propsRef.current;
 
       if (isHovered !== prevHovered) {
         prevHovered = isHovered;
@@ -503,7 +594,11 @@ export default function VortexCoreCanvas({
       const altWeight = clamp(Math.max(morphReticle, morphSearch, morphBars), 0, 1);
       const sphereWeight = clamp(1 - altWeight * 0.9, 0.1, 1);
 
-      drawSphere(cx, cy, rad, activeState, sphereWeight, openEye);
+      if (activeLook && activeLook !== "jarvis" && altWeight < 0.45) {
+        drawAltLook(activeLook, cx, cy, rad, activeState, sphereWeight, openEye);
+      } else {
+        drawSphere(cx, cy, rad, activeState, sphereWeight, openEye);
+      }
       drawReticle(cx, cy, rad, morphReticle, openEye);
       drawSearchRadar(cx, cy, rad, morphSearch);
       drawEqualizerBars(cx, cy, rad, morphBars);

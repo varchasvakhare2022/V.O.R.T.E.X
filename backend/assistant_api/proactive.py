@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, asdict
 from datetime import datetime, timedelta
+import ctypes
 import json
 from pathlib import Path
 import re
@@ -10,6 +11,28 @@ import time
 from typing import Optional
 
 from django.conf import settings
+
+
+DEFAULT_DISTRACTIONS = (
+    "youtube",
+    "reddit",
+    "instagram",
+    "netflix",
+    "twitch",
+    "tiktok",
+    "facebook",
+    "x.com",
+    "twitter",
+    "steam",
+    "epic games",
+    "roblox",
+    "minecraft",
+    "valorant",
+    "counter-strike",
+    "battle.net",
+    "prime video",
+    "disney+",
+)
 
 
 @dataclass
@@ -22,6 +45,7 @@ class ReminderItem:
     fired: bool = False
     pre_warned: bool = False
     source: str = "voice_or_chat"
+    repeat: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -30,14 +54,18 @@ class ReminderItem:
 @dataclass
 class ProactiveEvent:
     id: int
-    kind: str  # reminder_prewarn | reminder_due | battery_low | unlock_briefing | ambient_checkin
+    kind: str  # reminder_prewarn | reminder_due | battery_low | unlock_briefing | ambient_checkin | focus_nudge | focus_complete | agent_update | job_complete
     title: str
     message: str
     speech: str
     created_at: float
+    meta: dict | None = None
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        data = asdict(self)
+        if data.get("meta") is None:
+            data.pop("meta", None)
+        return data
 
 
 DURATION_RE = re.compile(
@@ -86,10 +114,127 @@ def _extract_reminder_subject(cleaned: str, time_span: tuple[int, int]) -> str:
     return subject or cleaned
 
 
+REPEAT_EVERY_RE = re.compile(
+    r"\bevery\s+(?:(?P<num>\d+)\s+)?(?P<unit>minutes?|mins?|hours?|hrs?|days?|weekdays?|daily|weekly)\b",
+    re.IGNORECASE,
+)
+
+
+def normalize_repeat_rule(raw_repeat: str | None) -> str:
+    txt = " ".join((raw_repeat or "").strip().lower().split())
+    if not txt or txt == "none":
+        return ""
+    if txt in {"daily", "every day", "everyday"}:
+        return "daily"
+    if txt in {"weekdays", "every weekday", "mon-fri"}:
+        return "weekdays"
+    if txt in {"weekly", "every week"}:
+        return "weekly"
+    m = re.match(r"^(?:every\s+)?(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$", txt)
+    if m:
+        num = max(1, int(m.group(1)))
+        u = m.group(2)[0]
+        if u == "m":
+            num = max(5, num)
+            return f"every {num} minutes"
+        if u == "h":
+            return f"every {num} hours"
+        return f"every {num} days"
+    return ""
+
+
+def compute_next_occurrence(repeat_rule: str, prev_trigger: float, now_ts: float) -> float | None:
+    rule = normalize_repeat_rule(repeat_rule)
+    if not rule:
+        return None
+    step_sec = 0.0
+    if rule == "daily":
+        step_sec = 86400.0
+    elif rule == "weekly":
+        step_sec = 7 * 86400.0
+    elif rule == "weekdays":
+        dt = datetime.fromtimestamp(max(prev_trigger, now_ts)) + timedelta(days=1)
+        while dt.weekday() >= 5:
+            dt += timedelta(days=1)
+        return dt.timestamp()
+    else:
+        m = re.match(r"^every\s+(\d+)\s+(minutes|hours|days)$", rule)
+        if m:
+            val = int(m.group(1))
+            unit = m.group(2)
+            step_sec = val * (60.0 if unit == "minutes" else 3600.0 if unit == "hours" else 86400.0)
+    if step_sec <= 0:
+        return None
+    nxt = prev_trigger + step_sec
+    while nxt <= now_ts + 5.0:
+        nxt += step_sec
+    return nxt
+
+
+def parse_repeat_from_text(raw_text: str) -> str:
+    cleaned = " ".join((raw_text or "").strip().split()).lower()
+    if not cleaned:
+        return ""
+    if "every weekday" in cleaned or "weekdays" in cleaned:
+        return "weekdays"
+    if "every day" in cleaned or "everyday" in cleaned or " daily" in f" {cleaned}":
+        return "daily"
+    if "every week" in cleaned or " weekly" in f" {cleaned}":
+        return "weekly"
+    m = REPEAT_EVERY_RE.search(cleaned)
+    if m:
+        return normalize_repeat_rule(m.group(0))
+    return ""
+
+
+def get_foreground_window_info() -> dict:
+    """Return active foreground window title & process name on Windows safely."""
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return {"title": "", "app": ""}
+        length = user32.GetWindowTextLengthW(hwnd)
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        title = buf.value.strip()
+        pid = ctypes.c_ulong()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        app_name = ""
+        if pid.value:
+            try:
+                import psutil
+
+                app_name = psutil.Process(pid.value).name()
+            except Exception:
+                app_name = ""
+        return {"title": title, "app": app_name}
+    except Exception:
+        return {"title": "", "app": ""}
+
+
+def match_distraction(front: dict, distractions: tuple[str, ...] | list[str] = DEFAULT_DISTRACTIONS) -> str | None:
+    title = str((front or {}).get("title") or "")
+    app = str((front or {}).get("app") or "").lower()
+    if not title and not app:
+        return None
+    if "vortex" in title.lower() or "electron" == app.replace(".exe", ""):
+        return None
+    title_low = title.lower()
+    for entry in distractions:
+        token = str(entry or "").strip().lower()
+        if not token:
+            continue
+        if token in app or re.search(rf"(?:^|[^a-z0-9]){re.escape(token)}(?:$|[^a-z0-9])", title_low):
+            return entry
+    return None
+
+
 def parse_reminder_request(raw_text: str, *, now_ts: float | None = None) -> tuple[str, float, str] | None:
     """
     Detect a timed reminder or time-tagged note (e.g., "remember I have an exam in 2 hours"
-    or "remind me at 8:30 pm to revise notes"). Returns (clean_text, trigger_ts, due_label) or None.
+    or "remind me at 8:30 pm to revise notes" or "every weekday at 9 am check tasks").
+    Returns (clean_text, trigger_ts, due_label) or None.
     """
     cleaned = " ".join((raw_text or "").strip().split())
     lowered = cleaned.lower()
@@ -98,7 +243,7 @@ def parse_reminder_request(raw_text: str, *, now_ts: float | None = None) -> tup
 
     has_intent = any(
         lowered.startswith(prefix) or f" {prefix}" in lowered
-        for prefix in ("remind me", "set reminder", "set a reminder", "remember", "note that", "alarm", "schedule")
+        for prefix in ("remind me", "set reminder", "set a reminder", "remember", "note that", "alarm", "schedule", "every ")
     )
     now = time.time() if now_ts is None else float(now_ts)
 
@@ -160,7 +305,7 @@ class ProactiveEngine:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.reminders_file = self.data_dir / "reminders.json"
 
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._reminders: list[ReminderItem] = self._load_reminders()
         self._events: list[ProactiveEvent] = []
         self._next_event_id: int = 1
@@ -168,6 +313,8 @@ class ProactiveEngine:
         self._last_ambient_at: float = 0.0
         self._last_unlock_briefing_at: float = 0.0
         self._last_user_activity_at: float = time.time()
+        self._focus_block: dict | None = None
+        self._focus_distractions: list[str] = list(DEFAULT_DISTRACTIONS)
         self._running: bool = False
         self._thread: Optional[threading.Thread] = None
 
@@ -188,6 +335,7 @@ class ProactiveEngine:
                         fired=bool(row.get("fired", False)),
                         pre_warned=bool(row.get("pre_warned", False)),
                         source=str(row.get("source", "voice_or_chat")),
+                        repeat=str(row.get("repeat", "")),
                     )
                 )
             return items
@@ -217,7 +365,16 @@ class ProactiveEngine:
     def note_user_activity(self) -> None:
         self._last_user_activity_at = time.time()
 
-    def _emit_event(self, kind: str, title: str, message: str, speech: str, now_ts: float) -> ProactiveEvent:
+    def _emit_event(
+        self,
+        kind: str,
+        title: str,
+        message: str,
+        speech: str,
+        now_ts: float,
+        *,
+        meta: dict | None = None,
+    ) -> ProactiveEvent:
         ev = ProactiveEvent(
             id=self._next_event_id,
             kind=kind,
@@ -225,15 +382,37 @@ class ProactiveEngine:
             message=message,
             speech=speech,
             created_at=now_ts,
+            meta=meta,
         )
         self._next_event_id += 1
         self._events.append(ev)
-        if len(self._events) > 60:
-            self._events = self._events[-60:]
+        if len(self._events) > 80:
+            self._events = self._events[-80:]
         return ev
 
-    def add_reminder(self, text: str, trigger_at: float, due_label: str, *, source: str = "voice_or_chat") -> ReminderItem:
+    def emit_external_event(
+        self,
+        kind: str,
+        title: str,
+        message: str,
+        speech: str = "",
+        *,
+        meta: dict | None = None,
+    ) -> ProactiveEvent:
+        with self._lock:
+            return self._emit_event(kind, title, message, speech, time.time(), meta=meta)
+
+    def add_reminder(
+        self,
+        text: str,
+        trigger_at: float,
+        due_label: str,
+        *,
+        source: str = "voice_or_chat",
+        repeat: str = "",
+    ) -> ReminderItem:
         now = time.time()
+        norm_repeat = normalize_repeat_rule(repeat)
         with self._lock:
             next_id = max((r.id for r in self._reminders), default=0) + 1
             item = ReminderItem(
@@ -245,10 +424,123 @@ class ProactiveEngine:
                 fired=False,
                 pre_warned=False,
                 source=source,
+                repeat=norm_repeat,
             )
             self._reminders.append(item)
             self._save_reminders()
             return item
+
+    def snooze_reminder(self, reminder_id: int | str, *, minutes: float = 10.0) -> ReminderItem | None:
+        try:
+            target = int(reminder_id)
+        except (TypeError, ValueError):
+            return None
+        snooze_mins = max(1.0, min(1440.0, float(minutes or 10.0)))
+        now = time.time()
+        new_trigger = now + snooze_mins * 60.0
+        new_label = datetime.fromtimestamp(new_trigger).strftime("%I:%M %p").lstrip("0")
+        with self._lock:
+            for item in self._reminders:
+                if item.id == target:
+                    item.trigger_at = new_trigger
+                    item.due_label = new_label
+                    item.fired = False
+                    item.pre_warned = False
+                    self._save_reminders()
+                    return item
+        return None
+
+    def start_focus_block(
+        self,
+        *,
+        minutes: float = 25.0,
+        task: str = "",
+        distractions: list[str] | None = None,
+        now_ts: float | None = None,
+    ) -> dict:
+        now = time.time() if now_ts is None else float(now_ts)
+        mins = max(5.0, min(240.0, float(minutes or 25.0)))
+        with self._lock:
+            if distractions:
+                self._focus_distractions = [str(d).strip() for d in distractions if str(d).strip()]
+            self._focus_block = {
+                "active": True,
+                "task": str(task or "").strip()[:120] or "Deep focus session",
+                "minutes": round(mins, 1),
+                "started_at": now,
+                "until": now + mins * 60.0,
+                "streak": 0,
+                "drifts": 0,
+                "nudged_at": 0.0,
+                "on": None,
+            }
+            return self.get_focus_status(now_ts=now)
+
+    def stop_focus_block(self) -> dict:
+        with self._lock:
+            prev = dict(self._focus_block) if self._focus_block else None
+            self._focus_block = None
+            return {
+                "active": False,
+                "task": prev.get("task", "") if prev else "",
+                "drifts": prev.get("drifts", 0) if prev else 0,
+                "distractions": list(self._focus_distractions),
+            }
+
+    def get_focus_status(self, *, now_ts: float | None = None) -> dict:
+        now = time.time() if now_ts is None else float(now_ts)
+        with self._lock:
+            blk = self._focus_block
+            if not blk or not blk.get("active"):
+                return {
+                    "active": False,
+                    "task": "",
+                    "minutes_remaining": 0,
+                    "seconds_remaining": 0,
+                    "drifts": 0,
+                    "on_distraction": None,
+                    "distractions": list(self._focus_distractions),
+                }
+            rem_sec = max(0, int(round(blk["until"] - now)))
+            return {
+                "active": rem_sec > 0,
+                "task": blk["task"],
+                "minutes": blk["minutes"],
+                "minutes_remaining": max(0, round(rem_sec / 60.0, 1)),
+                "seconds_remaining": rem_sec,
+                "drifts": blk["drifts"],
+                "on_distraction": blk.get("on"),
+                "distractions": list(self._focus_distractions),
+            }
+
+    def build_daily_briefing(self, *, owner_name: str | None = None, now_ts: float | None = None) -> dict:
+        now = time.time() if now_ts is None else float(now_ts)
+        name = owner_name or getattr(settings, "VORTEX_OWNER_NAME", "Varchasva")
+        pending = self.list_reminders(include_fired=False)
+        upcoming = [r for r in pending if r.trigger_at - now <= 24 * 3600]
+        from vortex.core.memory import MemoryManager
+
+        mem = MemoryManager(data_dir=self.data_dir, logger=None)
+        notes = mem.list_recent(limit=5)
+        focus = self.get_focus_status(now_ts=now)
+
+        lines = [f"Good day, {name}. Here is your daily brief:"]
+        if upcoming:
+            top = ", ".join(f"{r.text} ({r.due_label})" for r in upcoming[:4])
+            lines.append(f"Upcoming reminders ({len(upcoming)}): {top}.")
+        else:
+            lines.append("No reminders due in the next 24 hours.")
+        if notes:
+            lines.append(f"Pinned memory notes ({len(notes)}): {'; '.join(n.text[:60] for n in notes[:3])}.")
+        if focus["active"]:
+            lines.append(f"Focus block active: {focus['task']} ({focus['minutes_remaining']}m left).")
+        summary = " ".join(lines)
+        return {
+            "summary": summary,
+            "upcoming_reminders": [r.to_dict() for r in upcoming[:8]],
+            "notes": [{"id": n.id, "text": n.text, "category": n.category} for n in notes],
+            "focus": focus,
+        }
 
     def list_reminders(self, *, include_fired: bool = False) -> list[ReminderItem]:
         with self._lock:
@@ -289,7 +581,14 @@ class ProactiveEngine:
         with self._lock:
             return self._emit_event("unlock_briefing", "Welcome Briefing", msg, msg, now)
 
-    def tick(self, *, now_ts: float | None = None, battery_percent: float | None = None, ac_plugged: bool | None = None) -> list[ProactiveEvent]:
+    def tick(
+        self,
+        *,
+        now_ts: float | None = None,
+        battery_percent: float | None = None,
+        ac_plugged: bool | None = None,
+        foreground_window: dict | None = None,
+    ) -> list[ProactiveEvent]:
         now = time.time() if now_ts is None else float(now_ts)
         emitted: list[ProactiveEvent] = []
         changed = False
@@ -302,17 +601,27 @@ class ProactiveEngine:
                 remaining = item.trigger_at - now
 
                 if remaining <= 0:
-                    item.fired = True
-                    changed = True
+                    repeat_label = f" [{item.repeat}]" if item.repeat else ""
                     emitted.append(
                         self._emit_event(
                             "reminder_due",
                             "Reminder Due",
-                            f"Heads up: '{item.text}' (scheduled for {item.due_label}).",
+                            f"Heads up: '{item.text}' (scheduled for {item.due_label}{repeat_label}).",
                             f"Heads up. Reminder due now: {item.text}.",
                             now,
+                            meta={"reminder_id": item.id, "repeat": item.repeat, "can_snooze": True},
                         )
                     )
+                    nxt = compute_next_occurrence(item.repeat, item.trigger_at, now)
+                    if nxt is not None:
+                        item.created_at = now
+                        item.trigger_at = nxt
+                        item.due_label = datetime.fromtimestamp(nxt).strftime("%I:%M %p").lstrip("0")
+                        item.fired = False
+                        item.pre_warned = False
+                    else:
+                        item.fired = True
+                    changed = True
                 elif total_wait >= 35 * 60 and not item.pre_warned and 0 < remaining <= 15 * 60:
                     item.pre_warned = True
                     changed = True
@@ -324,11 +633,53 @@ class ProactiveEngine:
                             f"Coming up in {mins} minutes: '{item.text}' ({item.due_label}).",
                             f"Quick heads up. In {mins} minutes: {item.text}.",
                             now,
+                            meta={"reminder_id": item.id, "repeat": item.repeat, "can_snooze": True},
                         )
                     )
 
             if changed:
                 self._save_reminders()
+
+            # Active Distraction-Policing Focus Mode check
+            blk = self._focus_block
+            if blk and blk.get("active"):
+                if now >= blk["until"]:
+                    task_name = blk["task"]
+                    drifts = blk["drifts"]
+                    self._focus_block = None
+                    msg = f"Focus block finished for '{task_name}' (drifts: {drifts}). Nice work."
+                    emitted.append(
+                        self._emit_event(
+                            "focus_complete",
+                            "Focus Block Complete",
+                            msg,
+                            f"Focus session complete for {task_name}.",
+                            now,
+                        )
+                    )
+                elif foreground_window is not None:
+                    hit = match_distraction(foreground_window, self._focus_distractions)
+                    if not hit:
+                        blk["streak"] = 0
+                        blk["on"] = None
+                    else:
+                        if blk["on"] != hit:
+                            blk["drifts"] += 1
+                        blk["on"] = hit
+                        blk["streak"] += 1
+                        if blk["streak"] >= 2 and (now - blk["nudged_at"]) >= 180.0:
+                            blk["nudged_at"] = now
+                            nudge_msg = f"Focus check: you drifted to {hit}. Back to '{blk['task']}'?"
+                            emitted.append(
+                                self._emit_event(
+                                    "focus_nudge",
+                                    "Focus Nudge",
+                                    nudge_msg,
+                                    f"Hey, focus check. Looks like you're on {hit} instead of {blk['task']}.",
+                                    now,
+                                    meta={"distraction": hit, "task": blk["task"]},
+                                )
+                            )
 
             if (
                 battery_percent is not None
@@ -367,12 +718,15 @@ class ProactiveEngine:
         from .tools.system_health import SystemHealthTool
 
         last_health_check = 0.0
+        last_focus_check = 0.0
+        last_job_check = 0.0
         batt_pct = None
         ac_plugged = None
         health_tool = SystemHealthTool()
 
         while self._running:
             now = time.time()
+            fg_info = None
             if (now - last_health_check) >= 30.0:
                 last_health_check = now
                 try:
@@ -382,8 +736,19 @@ class ProactiveEngine:
                         ac_plugged = res.data[0].get("ac_plugged_in")
                 except Exception:
                     pass
+            if self._focus_block and (now - last_focus_check) >= 15.0:
+                last_focus_check = now
+                fg_info = get_foreground_window_info()
+            if (now - last_job_check) >= 20.0:
+                last_job_check = now
+                try:
+                    from .workspace_features import get_job_store
+
+                    get_job_store().run_due_jobs(now_ts=now)
+                except Exception:
+                    pass
             try:
-                self.tick(now_ts=now, battery_percent=batt_pct, ac_plugged=ac_plugged)
+                self.tick(now_ts=now, battery_percent=batt_pct, ac_plugged=ac_plugged, foreground_window=fg_info)
             except Exception:
                 pass
             time.sleep(3.0)

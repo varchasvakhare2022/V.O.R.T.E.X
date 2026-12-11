@@ -503,6 +503,8 @@ export const useChatStore = create(
                 id: finalAssistant.id,
                 content: finalAssistant.content,
                 streamedViaId: streamInserted ? streamKey : null,
+                diagram: finalAssistant.metadata?.diagram || null,
+                screenAnnotations: finalAssistant.metadata?.screen_annotations || [],
               },
               sessions: state.sessions.map((session) =>
                 session.id === activeSessionId

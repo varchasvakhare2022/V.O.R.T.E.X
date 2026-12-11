@@ -29,6 +29,12 @@ contextBridge.exposeInMainWorld("vortexDesktop", {
     ipcRenderer.on("vortex:orb-ask", handler);
     return () => ipcRenderer.removeListener("vortex:orb-ask", handler);
   },
+  onOrbSnip: (callback) => {
+    const handler = () => callback();
+    ipcRenderer.on("vortex:orb-snip", handler);
+    return () => ipcRenderer.removeListener("vortex:orb-snip", handler);
+  },
+  setOrbCaptureHidden: (hidden) => ipcRenderer.invoke("vortex:set-orb-capture-hidden", Boolean(hidden)),
   sendOrbCommand: (action) => ipcRenderer.invoke("vortex:orb-command", action),
   onOrbCommand: (callback) => {
     const handler = (_event, action) => callback(action);

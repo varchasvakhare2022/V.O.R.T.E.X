@@ -62,6 +62,7 @@ export function useAlwaysOnMic({
     let speechChunks = [];
     let speechSamples = 0;
     let speechPeakRms = 0;
+    let voicedChunks = 0;
     let voiceStreak = 0;
     let bargeStreak = 0;
     let wasSynthSpeaking = false;
@@ -74,6 +75,7 @@ export function useAlwaysOnMic({
       speechChunks = [];
       speechSamples = 0;
       speechPeakRms = 0;
+      voicedChunks = 0;
       voiceStreak = 0;
     };
 
@@ -279,7 +281,7 @@ export function useAlwaysOnMic({
           }
 
           bargeStreak = 0;
-          const speechThresh = Math.max(0.0038, noiseFloor * 2.6);
+          const speechThresh = Math.max(0.0052, noiseFloor * 3.0);
 
           if (now - lastUiLevelAt >= 55) {
             lastUiLevelAt = now;
@@ -299,12 +301,14 @@ export function useAlwaysOnMic({
             }
 
             if (rms > speechThresh) {
-              voiceStreak += rms > speechThresh * 1.4 ? 2 : 1;
+              // Require 3 sustained frames (~250ms) so single mouse/keyboard clicks never trigger Whisper
+              voiceStreak += 1;
               if (voiceStreak >= 3) {
                 isRecordingSpeech = true;
                 speechChunks = [...preRollChunks];
                 speechSamples = preRollSamples;
                 speechPeakRms = rms;
+                voicedChunks = 3;
                 lastVoiceAt = now;
                 callbacksRef.current.onStatus?.({ state: "hearing", label: "Hearing voice..." });
               }
@@ -318,14 +322,16 @@ export function useAlwaysOnMic({
           speechChunks.push(copy);
           speechSamples += copy.length;
           if (rms > speechPeakRms) speechPeakRms = rms;
-          if (rms > Math.max(0.0028, speechThresh * 0.85)) {
+          if (rms > speechThresh) voicedChunks += 1;
+          if (rms > Math.max(0.0036, speechThresh * 0.85)) {
             lastVoiceAt = now;
           }
 
           const silenceElapsed = now - lastVoiceAt;
           if (silenceElapsed >= 560 || speechSamples >= 16000 * 7.5) {
             const payload = speechChunks;
-            const peakWasSpeech = speechPeakRms >= Math.max(0.0048, noiseFloor * 2.8);
+            const peakWasSpeech =
+              speechPeakRms >= Math.max(0.0072, noiseFloor * 3.2) && voicedChunks >= 2;
             resetSegment();
             if (peakWasSpeech) {
               flushSegment(payload);

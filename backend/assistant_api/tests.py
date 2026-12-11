@@ -1442,6 +1442,62 @@ class AdvancedUpgradeTests(TestCase):
             self.assertEqual(r_res.status_code, 200)
             self.assertIn("Q4 revenue chart", r_res.json()["answer"])
 
+    def test_phantom_hotword_and_ambient_noise_rejection(self) -> None:
+        import io
+        import wave
+        from assistant_api.speech_guard import AlwaysOnSpeechService, is_whisper_hallucination, parse_directed_utterance
+
+        # Bare app/hotword phantoms must NEVER execute — even while the post-reply follow-up window is open
+        for phantom in ("Antigravity", "Antigravity.", "Chrome", "Google Chrome", "Spotify", "YouTube"):
+            self.assertTrue(is_whisper_hallucination(phantom), phantom)
+            self.assertFalse(parse_directed_utterance(phantom, in_followup_window=True).accepted, phantom)
+            self.assertFalse(parse_directed_utterance(phantom, in_followup_window=False, allow_direct_commands=True).accepted, phantom)
+
+        # Unknown single words in follow-up window should also be ignored
+        self.assertFalse(parse_directed_utterance("Banana", in_followup_window=True).accepted)
+        # Real commands and multi-word follow-ups stay accepted
+        self.assertTrue(parse_directed_utterance("Open Antigravity", in_followup_window=False, allow_direct_commands=True).accepted)
+        self.assertTrue(parse_directed_utterance("summarize that", in_followup_window=True).accepted)
+
+        # Verify stationary room hum / low-confidence 1-word phantom decode is rejected without invoking rescue hotwords
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            t = np.linspace(0, 0.9, 14400, endpoint=False, dtype=np.float32)
+            hum = (0.004 * np.sin(2 * np.pi * 60 * t) * 32767).astype(np.int16)
+            wf.writeframes(hum.tobytes())
+
+        class LowConfPhantomSeg:
+            text = "Antigravity"
+            no_speech_prob = 0.52
+            avg_logprob = -0.82
+
+        class FakeInfo:
+            language = "en"
+            duration = 0.9
+
+        class PhantomModel:
+            def transcribe(self, *args, **kwargs):
+                return [LowConfPhantomSeg()], FakeInfo()
+
+        svc = AlwaysOnSpeechService()
+        svc._model = PhantomModel()
+        svc._rescue_model = PhantomModel()
+        svc.extend_followup(22.0)
+
+        with patch.object(svc.voice_id, "verify_speaker", return_value=(True, 0.9)):
+            out = svc.process_passive_audio(
+                audio_bytes=buf.getvalue(),
+                language_hint="hinglish",
+                listen_mode="smart",
+                camera_presence="owner",
+            )
+            self.assertFalse(out["accepted"])
+            self.assertEqual(out["command"], "")
+
+
 
 
 

@@ -99,6 +99,14 @@ HOTWORD_ECHO_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Standalone bare app/brand names without any action verb or question (classic Whisper hotword phantom)
+BARE_PHANTOM_APP_RE = re.compile(
+    r"^(?:antigravity(?:\s+ide)?|anti[\s-]+gravity|chrome|google\s+chrome|shrome|crome|brave(?:\s+browser)?|"
+    r"edge|microsoft\s+edge|firefox|vs\s*code|visual\s+studio\s+code|notepad|spotify|discord|whatsapp|"
+    r"telegram|youtube|settings|windows|google|calculator|terminal|powershell|cmd)$",
+    re.IGNORECASE,
+)
+
 
 def is_whisper_hallucination(text: str) -> bool:
     """Detect common Whisper silence/outro/hotword hallucinations before routing or follow-up acceptance."""
@@ -108,6 +116,8 @@ def is_whisper_hallucination(text: str) -> bool:
     if any(sub in lowered for sub in HALLUCINATION_SUBSTRINGS):
         return True
     if HOTWORD_ECHO_RE.match(lowered):
+        return True
+    if BARE_PHANTOM_APP_RE.match(lowered):
         return True
     words = lowered.split()
     if len(words) >= 6 and len(set(words)) <= 2:
@@ -227,6 +237,15 @@ DIRECT_STANDALONE_COMMANDS = {
     "whats on screen",
     "what's on my screen",
     "read screen",
+}
+
+FOLLOWUP_SINGLE_WORD_ALLOW = DIRECT_STANDALONE_COMMANDS | {
+    "confirm",
+    "approve",
+    "cancel",
+    "abort",
+    "retry",
+    "stop",
 }
 
 DIRECT_ACTION_VERB_RE = re.compile(
@@ -567,7 +586,7 @@ def normalize_quiet_speech(
     audio_16k: np.ndarray,
     *,
     target_rms: float = 0.08,
-    max_gain: float = 18.0,
+    max_gain: float = 12.0,
 ) -> np.ndarray:
     """Boost clean low-gain laptop mic speech gently before WebRTC VAD / Whisper / Resemblyzer."""
     if audio_16k is None or audio_16k.size == 0:
@@ -576,7 +595,7 @@ def normalize_quiet_speech(
     arr = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
     arr = arr - float(np.mean(arr))
     metrics = analyze_speech_energy(arr)
-    if metrics["peak"] < 0.001 or metrics["active_rms"] < 0.0006:
+    if metrics["peak"] < 0.0012 or metrics["active_rms"] < 0.0008:
         return arr
 
     if metrics["active_rms"] < target_rms:
@@ -693,7 +712,17 @@ def parse_directed_utterance(
             lowered in CONVERSATION_FILLERS
             or HUMAN_ADDRESSED_RE.match(lowered)
             or SOCIAL_CONVO_RE.search(lowered)
+            or (PHYSICAL_WORLD_NOUN_RE.search(lowered) and "windows" not in lowered)
+            or BARE_PHANTOM_APP_RE.match(lowered)
         ):
+            return DirectedParseResult(
+                accepted=False,
+                action="ignored",
+                command="",
+                reason="followup_filler",
+                wake_detected=False,
+            )
+        if len(lowered.split()) == 1 and lowered not in FOLLOWUP_SINGLE_WORD_ALLOW:
             return DirectedParseResult(
                 accepted=False,
                 action="ignored",
@@ -1076,23 +1105,34 @@ class AlwaysOnSpeechService:
                         return None
         return self._rescue_model
 
-    def _decode_segments(self, model, audio_16k: np.ndarray, transcribe_kwargs: dict) -> tuple[str, float]:
+    def _decode_segments(self, model, audio_16k: np.ndarray, transcribe_kwargs: dict) -> tuple[str, float, float]:
         segments, _info = model.transcribe(audio_16k, **transcribe_kwargs)
         segments_list = list(segments)
         kept_texts: list[str] = []
         logprobs: list[float] = []
+        no_speech_probs: list[float] = []
         for seg in segments_list:
-            if getattr(seg, "no_speech_prob", 0.0) > 0.72:
+            nsp = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
+            if nsp > 0.55:
                 continue
             avg_lp = float(getattr(seg, "avg_logprob", -0.3) or -0.3)
-            if avg_lp < -1.35:
+            if avg_lp < -1.05:
+                continue
+            comp_ratio = float(getattr(seg, "compression_ratio", 1.0) or 1.0)
+            if comp_ratio > 2.4:
                 continue
             txt = seg.text.strip()
             if txt:
                 kept_texts.append(txt)
                 logprobs.append(avg_lp)
+                no_speech_probs.append(nsp)
+        text = " ".join(kept_texts).strip()
         mean_lp = float(sum(logprobs) / len(logprobs)) if logprobs else -2.0
-        return " ".join(kept_texts).strip(), mean_lp
+        max_nsp = float(max(no_speech_probs)) if no_speech_probs else 1.0
+        # Reject suspiciously low-confidence 1-2 word artifacts that often come from clicks/breaths
+        if text and len(text.split()) <= 2 and (mean_lp < -0.68 or max_nsp > 0.45):
+            return "", mean_lp, max_nsp
+        return text, mean_lp, max_nsp
 
     def is_followup_active(self) -> bool:
         return time.time() < self._followup_until
@@ -1117,11 +1157,13 @@ class AlwaysOnSpeechService:
         audio_16k, duration = decode_audio_to_16k_mono(audio_bytes)
         metrics = analyze_speech_energy(audio_16k)
 
+        is_stationary_hum = metrics["active_rms"] < 0.006 and metrics["active_rms"] < metrics["noise_floor"] * 1.9
         if (
-            duration < 0.28
-            or metrics["peak"] < 0.0012
-            or metrics["active_rms"] < 0.0005
-            or metrics["active_seconds"] < 0.12
+            duration < 0.32
+            or metrics["peak"] < 0.0025
+            or metrics["active_rms"] < 0.0012
+            or metrics["active_seconds"] < 0.16
+            or is_stationary_hum
         ):
             return {
                 "accepted": False,
@@ -1167,11 +1209,11 @@ class AlwaysOnSpeechService:
 
         try:
             model = self._get_wake_model()
-            transcript, mean_logprob = self._decode_segments(model, norm_audio, transcribe_kwargs)
+            transcript, mean_logprob, max_nsp = self._decode_segments(model, norm_audio, transcribe_kwargs)
         except Exception as exc:
             if is_cuda_runtime_error(exc):
                 model = self._get_wake_model(force_cpu=True)
-                transcript, mean_logprob = self._decode_segments(model, norm_audio, transcribe_kwargs)
+                transcript, mean_logprob, max_nsp = self._decode_segments(model, norm_audio, transcribe_kwargs)
             else:
                 raise
 
@@ -1198,11 +1240,15 @@ class AlwaysOnSpeechService:
             else DirectedParseResult(False, "ignored", "", "low_speech_confidence", False)
         )
 
-        # Two-stage adaptive rescue using cached small Whisper when fast pass was blank/hallucinated on active speech,
+        # Two-stage adaptive rescue using cached small Whisper when fast pass was blank/hallucinated on strong speech,
         # had very low confidence, or returned an unrecognized app target (e.g. "open and dig it...")
+        has_strong_active_speech = metrics["active_rms"] >= 0.0085 and metrics["active_seconds"] >= 0.42
+        tiny_heard_real_attempt = bool(transcript) and (
+            _is_unresolved_app_command(parsed.command) or len(transcript.split()) >= 2
+        )
         needs_rescue = (
-            ((not transcript or is_whisper_hallucination(transcript)) and metrics["active_rms"] >= 0.0025 and metrics["active_seconds"] >= 0.25)
-            or (transcript and mean_logprob < -0.78)
+            ((not transcript or is_whisper_hallucination(transcript)) and has_strong_active_speech)
+            or (transcript and mean_logprob < -0.78 and has_strong_active_speech)
             or (parsed.accepted and parsed.action == "command" and _is_unresolved_app_command(parsed.command))
         )
         if needs_rescue:
@@ -1214,11 +1260,13 @@ class AlwaysOnSpeechService:
                     "language": rescue_lang,
                     "beam_size": 1,
                     "best_of": 1,
-                    "vad_filter": False,
-                    "hotwords": rescue_hotwords,
+                    "vad_filter": True,
+                    "vad_parameters": {"min_silence_duration_ms": 220, "speech_pad_ms": 240},
                 }
+                if tiny_heard_real_attempt or (metrics["active_rms"] >= 0.012 and metrics["active_seconds"] >= 0.50):
+                    rescue_kwargs["hotwords"] = rescue_hotwords
                 try:
-                    rescue_txt, rescue_lp = self._decode_segments(rescue_model, norm_audio, rescue_kwargs)
+                    rescue_txt, rescue_lp, rescue_nsp = self._decode_segments(rescue_model, norm_audio, rescue_kwargs)
                     rescue_txt = _normalize_spoken_command(rescue_txt) if rescue_txt else ""
                     if rescue_txt and not is_whisper_hallucination(rescue_txt):
                         rescue_parsed = parse_directed_utterance(
@@ -1233,13 +1281,20 @@ class AlwaysOnSpeechService:
                             and rescue_parsed.accepted
                             and not _is_unresolved_app_command(rescue_parsed.command)
                         )
-                        if (
+                        # Reject rescue single-word solo wake if tiny heard nothing and confidence isn't high
+                        weak_wake_rescue = (
+                            not transcript
+                            and rescue_parsed.action == "wake_only"
+                            and (rescue_lp < -0.58 or rescue_nsp > 0.35)
+                        )
+                        if not weak_wake_rescue and (
                             rescue_resolved_better
                             or (not parsed.accepted and rescue_parsed.accepted)
                             or rescue_lp > mean_logprob + 0.08
                         ):
                             transcript = rescue_txt
                             mean_logprob = rescue_lp
+                            max_nsp = rescue_nsp
                             parsed = rescue_parsed
                 except Exception:
                     pass

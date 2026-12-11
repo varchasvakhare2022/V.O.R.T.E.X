@@ -522,7 +522,7 @@ export default function DesktopChatPage() {
           startUtterance(nextQueued);
           return;
         }
-        ttsCooldownUntilRef.current = Date.now() + 550;
+        ttsCooldownUntilRef.current = Date.now() + 1150;
         isSpeakingRef.current = false;
         setIsSpeaking(false);
         setVoiceStatus("Voice ready");
@@ -575,7 +575,7 @@ export default function DesktopChatPage() {
       isSpeakingRef.current = true;
       setIsSpeaking(true);
       setVoiceStatus("Speaking");
-      ttsCooldownUntilRef.current = Date.now() + 2400;
+      ttsCooldownUntilRef.current = Date.now() + maxExpectedMs + 800;
       synth.speak(utterance);
       ttsSafetyTimerRef.current = setTimeout(() => {
         if (seq === speechSeqRef.current && !synth.speaking && !synth.pending) {

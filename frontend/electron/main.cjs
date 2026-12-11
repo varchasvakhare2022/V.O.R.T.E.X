@@ -7,7 +7,7 @@ const path = require("node:path");
 const isDev = Boolean(process.env.VITE_DEV_SERVER_URL);
 const API_ORIGIN = "http://127.0.0.1:8000";
 const OLLAMA_ORIGIN = "http://127.0.0.1:11434";
-const REQUIRED_API_VERSION = 6;
+const REQUIRED_API_VERSION = 7;
 
 let mainWindow = null;
 let orbWindow = null;

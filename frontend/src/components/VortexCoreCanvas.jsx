@@ -73,13 +73,14 @@ export default function VortexCoreCanvas({
   form = "sphere",
   glyph = null,
   audioLevel = 0,
+  hovered = false,
   size = 132,
   interactive = true,
   className = "",
 }) {
   const canvasRef = useRef(null);
-  const propsRef = useRef({ state, form, glyph, audioLevel });
-  propsRef.current = { state, form, glyph, audioLevel };
+  const propsRef = useRef({ state, form, glyph, audioLevel, hovered });
+  propsRef.current = { state, form, glyph, audioLevel, hovered };
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -91,6 +92,7 @@ export default function VortexCoreCanvas({
     let spin = 0;
     let t = 0;
     let smoothLevel = 0;
+    let hoverBoost = 0;
     let morphReticle = form === "reticle" ? 1 : 0;
     let morphSearch = form === "search" ? 1 : 0;
     let morphBars = form === "bars" ? 1 : 0;
@@ -103,6 +105,7 @@ export default function VortexCoreCanvas({
     let prevState = state;
     let prevForm = form;
     let prevGlyph = glyph;
+    let prevHovered = hovered;
     let glyphAge = glyph ? 0.25 : 0;
 
     // Cursor gaze tracking [-1..1]
@@ -412,7 +415,13 @@ export default function VortexCoreCanvas({
         canvas.height = targetPx;
       }
 
-      const { state: activeState, form: activeForm, glyph: activeGlyph, audioLevel: rawLevel } = propsRef.current;
+      const { state: activeState, form: activeForm, glyph: activeGlyph, audioLevel: rawLevel, hovered: isHovered } = propsRef.current;
+
+      if (isHovered !== prevHovered) {
+        prevHovered = isHovered;
+        if (isHovered) triggerImpulse(0.45, false);
+      }
+      hoverBoost = damp(hoverBoost, isHovered ? 1 : 0, 12, dt);
 
       if (activeState !== prevState) {
         prevState = activeState;
@@ -471,18 +480,18 @@ export default function VortexCoreCanvas({
           ? 0.42 + 0.34 * Math.abs(Math.sin(t * 11.3)) * Math.abs(Math.sin(t * 2.9 + 1)) + 0.18 * Math.sin(t * 21)
           : activeState === "listening"
             ? 0.25 + 0.2 * Math.abs(Math.sin(t * 4.5))
-            : 0;
+            : hoverBoost * 0.18;
       const targetLevel = clamp(Math.max(rawLevel || 0, speechWave), 0, 1);
       smoothLevel = damp(smoothLevel, targetLevel, 16, dt);
 
       const spinRate =
-        activeState === "thinking"
+        (activeState === "thinking"
           ? 1.85
           : activeState === "warning"
             ? 1.15
             : activeState === "speaking"
               ? 0.68
-              : 0.34;
+              : 0.34) + hoverBoost * 0.28;
       spin += spinRate * dt;
 
       buffer.fill(0);
@@ -509,10 +518,10 @@ export default function VortexCoreCanvas({
 
       // Single fast ambient radial phosphor aura behind LED matrix (replaces expensive 500x shadowBlur calls!)
       const centerPx = size * 0.5;
-      const glowRadius = size * (0.44 + smoothLevel * 0.1);
+      const glowRadius = size * (0.44 + smoothLevel * 0.1 + hoverBoost * 0.06);
       const aura = ctx.createRadialGradient(centerPx, centerPx, size * 0.05, centerPx, centerPx, glowRadius);
-      aura.addColorStop(0, `${palette[3]}30`);
-      aura.addColorStop(0.55, `${palette[2]}14`);
+      aura.addColorStop(0, `${palette[3]}${hoverBoost > 0.3 ? "42" : "30"}`);
+      aura.addColorStop(0.55, `${palette[2]}${hoverBoost > 0.3 ? "20" : "14"}`);
       aura.addColorStop(1, "transparent");
       ctx.fillStyle = aura;
       ctx.fillRect(0, 0, size, size);

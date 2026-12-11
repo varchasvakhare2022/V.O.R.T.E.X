@@ -118,7 +118,7 @@ class HealthView(APIView):
         return Response(
             {
                 "status": "ok",
-                "api_version": 6,
+                "api_version": 7,
                 "provider": provider,
                 "llm_online": llm_online,
                 "llm_model": llm_model,
@@ -614,6 +614,31 @@ class AlwaysOnListenView(APIView):
             return Response(result)
         except Exception as exc:
             return Response({"detail": f"always-on listen failed: {exc}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+class SpeechFollowupView(APIView):
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request):
+        locked = _locked_response()
+        if locked is not None:
+            return locked
+
+        raw_seconds = request.data.get("seconds")
+        try:
+            seconds = max(5.0, min(45.0, float(raw_seconds))) if raw_seconds is not None else None
+        except (TypeError, ValueError):
+            seconds = None
+        svc = get_always_on_speech_service()
+        duration = svc.extend_followup(seconds)
+        return Response(
+            {
+                "ok": True,
+                "followup_active": svc.is_followup_active(),
+                "followup_seconds_remaining": round(duration, 1),
+            }
+        )
 
 
 class VoiceProfileStatusView(APIView):

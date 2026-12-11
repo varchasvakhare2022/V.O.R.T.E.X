@@ -64,6 +64,8 @@ export function useAlwaysOnMic({
     let speechPeakRms = 0;
     let voiceStreak = 0;
     let bargeStreak = 0;
+    let wasSynthSpeaking = false;
+    let ttsStartedAt = 0;
     let lastVoiceAt = 0;
     let noiseFloor = 0.0018;
 
@@ -237,20 +239,28 @@ export function useAlwaysOnMic({
           const rms = computeRms(copy);
 
           const synthSpeaking = Boolean(window.speechSynthesis?.speaking);
+          if (synthSpeaking && !wasSynthSpeaking) {
+            ttsStartedAt = now;
+          }
+          wasSynthSpeaking = synthSpeaking;
           const inCooldown = now < (ttsCooldownUntilRef?.current || 0);
 
           if (synthSpeaking || inCooldown) {
-            if (synthSpeaking && callbacksRef.current.onBargeIn) {
-              const bargeThresh = Math.min(0.065, Math.max(0.022, noiseFloor * 5.0));
+            // Allow browser WebRTC echo cancellation ~900ms to lock onto TTS output and require
+            // clearly loud close-mic speech so VORTEX's own speakers never self-cancel mid-sentence.
+            const pastAecWarmup = synthSpeaking && now - ttsStartedAt >= 900;
+            if (pastAecWarmup && callbacksRef.current.onBargeIn) {
+              const bargeThresh = Math.min(0.16, Math.max(0.08, noiseFloor * 14.0));
               if (rms > bargeThresh) {
                 bargeStreak += 1;
-                if (bargeStreak >= 3) {
+                if (bargeStreak >= 5) {
                   bargeStreak = 0;
                   if (ttsCooldownUntilRef) ttsCooldownUntilRef.current = 0;
                   callbacksRef.current.onBargeIn();
                   isRecordingSpeech = true;
                   speechChunks = [copy];
                   speechSamples = copy.length;
+                  speechPeakRms = rms;
                   lastVoiceAt = now;
                   callbacksRef.current.onStatus?.({ state: "hearing", label: "Interrupted · listening..." });
                   return;

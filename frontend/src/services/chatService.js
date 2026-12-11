@@ -270,6 +270,11 @@ export async function sendPassiveListenAudio(
   return response.data || {};
 }
 
+export async function extendSpeechFollowup(seconds = 24) {
+  const response = await http.post("/speech/followup/", { seconds });
+  return response.data || {};
+}
+
 export async function fetchVoiceProfileStatus() {
   const response = await http.get("/speech/voice/status/");
   return response.data || {};

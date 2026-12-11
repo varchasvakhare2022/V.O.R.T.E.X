@@ -126,7 +126,12 @@ body {
   isolation: isolate;
   background: var(--bc);
   clip-path: var(--notch);
-  transition: --bc 0.2s var(--ease), --fill 0.2s var(--ease), color 0.18s var(--ease), transform 0.16s var(--ease);
+  transition: --bc 0.22s var(--ease), --fill 0.22s var(--ease), color 0.18s var(--ease), transform 0.22s var(--ease), filter 0.22s var(--ease);
+}
+
+.px-sm {
+  --s: 1px;
+  --bw: 1.5px;
 }
 
 .px::before {
@@ -136,7 +141,7 @@ body {
   z-index: -1;
   background: var(--fill);
   clip-path: var(--notch);
-  transition: --fill 0.2s var(--ease);
+  transition: --fill 0.22s var(--ease);
 }
 
 .px:focus-visible,
@@ -156,7 +161,16 @@ body {
 }
 
 .px-card:hover {
-  --bc: var(--line-hi);
+  --bc: var(--line-hot);
+  --fill: rgba(10, 38, 40, 0.96);
+}
+
+.px-card-interactive:hover {
+  transform: translateY(-2px);
+}
+
+.px-card-interactive:active {
+  transform: translateY(0px) scale(0.99);
 }
 
 .px-card-hot {
@@ -178,12 +192,72 @@ body {
 
 .px-btn:hover:not(:disabled) {
   --bc: var(--line-hot);
-  --fill: #0b2628;
+  --fill: #0d2d2f;
+  transform: translateY(-1px);
 }
 
 .px-btn:active:not(:disabled) {
-  --fill: #0e3232;
+  --fill: #0e3434;
   transform: translateY(1px) scale(0.985);
+}
+
+.vortex-dock-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(47, 124, 116, 0.65);
+  background: rgba(8, 28, 30, 0.92);
+  color: #b4d8d1;
+  transition:
+    transform 0.2s var(--ease),
+    background-color 0.2s var(--ease),
+    border-color 0.2s var(--ease),
+    color 0.18s var(--ease),
+    box-shadow 0.22s var(--ease);
+}
+
+.vortex-dock-btn:hover:not(:disabled) {
+  transform: translateY(-1.5px) scale(1.06);
+  border-color: var(--accent);
+  background: rgba(14, 52, 50, 0.98);
+  color: var(--accent-hi);
+  box-shadow: 0 4px 12px rgba(120, 255, 226, 0.22);
+}
+
+.vortex-dock-btn:active:not(:disabled) {
+  transform: translateY(0px) scale(0.95);
+}
+
+.vortex-dock-btn.active {
+  border-color: rgba(120, 255, 226, 0.85);
+  background: rgba(12, 48, 46, 0.96);
+  color: var(--accent);
+}
+
+.vortex-dock-btn.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.vortex-dock-btn.primary:hover:not(:disabled) {
+  border-color: var(--accent-hi);
+  background: var(--accent-hi);
+  color: var(--accent-ink);
+  box-shadow: 0 4px 14px rgba(120, 255, 226, 0.38);
+}
+
+.vortex-dock-btn.danger {
+  border-color: rgba(255, 180, 168, 0.7);
+  background: rgba(42, 16, 15, 0.94);
+  color: var(--danger);
+}
+
+.vortex-dock-btn.danger:hover:not(:disabled) {
+  border-color: var(--danger);
+  background: rgba(66, 24, 22, 0.98);
+  color: #ffe2dc;
+  box-shadow: 0 4px 12px rgba(255, 180, 168, 0.24);
 }
 
 .px-btn:disabled {

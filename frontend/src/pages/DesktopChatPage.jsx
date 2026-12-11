@@ -35,6 +35,7 @@ import { useAlwaysOnMic } from "@/hooks/useAlwaysOnMic";
 import {
   addNote,
   deleteNote,
+  extendSpeechFollowup,
   fetchNotes,
   fetchProactiveEvents,
   fetchSystemTelemetry,
@@ -468,14 +469,15 @@ export default function DesktopChatPage() {
       const seq = (speechSeqRef.current += 1);
       clearSpeechTimers();
 
+      const liveVoices = voices.length ? voices : synth.getVoices?.() || [];
       const utterance = new SpeechSynthesisUtterance(text);
       const preferredVoice =
-        voices.find((voice) => voice.voiceURI === selectedVoiceURI) ||
-        voices.find((voice) => /natural|neural|online/i.test(voice.name) && /en-in|india/i.test(`${voice.lang} ${voice.name}`)) ||
-        voices.find((voice) => /natural|neural|online/i.test(voice.name) && /en/i.test(voice.lang)) ||
-        voices.find((voice) => /mark|aria|jenny|neerja|prabhat/i.test(voice.name) && /en/i.test(voice.lang)) ||
-        voices.find((voice) => /en-in|india/i.test(`${voice.lang} ${voice.name}`)) ||
-        voices.find((voice) => /en/i.test(voice.lang)) ||
+        liveVoices.find((voice) => voice.voiceURI === selectedVoiceURI) ||
+        liveVoices.find((voice) => /natural|neural|online/i.test(voice.name) && /en-in|india/i.test(`${voice.lang} ${voice.name}`)) ||
+        liveVoices.find((voice) => /natural|neural|online/i.test(voice.name) && /en/i.test(voice.lang)) ||
+        liveVoices.find((voice) => /mark|aria|jenny|neerja|prabhat/i.test(voice.name) && /en/i.test(voice.lang)) ||
+        liveVoices.find((voice) => /en-in|india/i.test(`${voice.lang} ${voice.name}`)) ||
+        liveVoices.find((voice) => /en/i.test(voice.lang)) ||
         null;
       if (preferredVoice) {
         utterance.voice = preferredVoice;
@@ -494,21 +496,42 @@ export default function DesktopChatPage() {
           startUtterance(nextQueued);
           return;
         }
-        ttsCooldownUntilRef.current = Date.now() + 450;
+        ttsCooldownUntilRef.current = Date.now() + 550;
         isSpeakingRef.current = false;
         setIsSpeaking(false);
         setVoiceStatus("Voice ready");
+        if (alwaysOnMic && !isSecurityLocked && listenMode !== "strict") {
+          extendSpeechFollowup(22)
+            .then((res) => {
+              if (res?.followup_active) {
+                setSentinelStatus((prev) =>
+                  prev.state === "muted" || prev.state === "error"
+                    ? prev
+                    : {
+                        state: "followup",
+                        label: `Listening window (${Math.ceil(res.followup_seconds_remaining || 22)}s)`,
+                        followupActive: true,
+                      },
+                );
+              }
+            })
+            .catch(() => {});
+        }
       };
 
-      const maxExpectedMs = Math.min(11000, Math.max(2000, text.length * 80));
+      const maxExpectedMs = Math.min(18000, Math.max(2600, text.length * 85));
       utterance.onstart = () => {
         if (seq !== speechSeqRef.current) return;
+        if (ttsSafetyTimerRef.current) {
+          clearTimeout(ttsSafetyTimerRef.current);
+          ttsSafetyTimerRef.current = null;
+        }
         ttsCooldownUntilRef.current = Date.now() + maxExpectedMs;
         isSpeakingRef.current = true;
         setIsSpeaking(true);
         setVoiceStatus("Speaking");
         ttsSafetyTimerRef.current = setTimeout(() => {
-          if (seq === speechSeqRef.current && !synth.speaking) {
+          if (seq === speechSeqRef.current && !synth.speaking && !synth.pending) {
             finishOrAdvance();
           }
         }, maxExpectedMs);
@@ -526,15 +549,15 @@ export default function DesktopChatPage() {
       isSpeakingRef.current = true;
       setIsSpeaking(true);
       setVoiceStatus("Speaking");
-      ttsCooldownUntilRef.current = Date.now() + 1800;
+      ttsCooldownUntilRef.current = Date.now() + 2400;
       synth.speak(utterance);
       ttsSafetyTimerRef.current = setTimeout(() => {
-        if (seq === speechSeqRef.current && !synth.speaking) {
+        if (seq === speechSeqRef.current && !synth.speaking && !synth.pending) {
           finishOrAdvance();
         }
-      }, 2400);
+      }, 3600);
     },
-    [clearSpeechTimers, speechSupported, voices, selectedVoiceURI, speechLanguage, speechRate, speechPitch],
+    [clearSpeechTimers, speechSupported, voices, selectedVoiceURI, speechLanguage, speechRate, speechPitch, alwaysOnMic, isSecurityLocked, listenMode],
   );
 
   const speakText = useCallback(
@@ -549,7 +572,7 @@ export default function DesktopChatPage() {
         clearSpeechTimers();
         if (synth.speaking || synth.pending) {
           synth.cancel();
-          speechStartTimerRef.current = setTimeout(() => startUtterance(clean), 45);
+          speechStartTimerRef.current = setTimeout(() => startUtterance(clean), 95);
           return;
         }
         startUtterance(clean);
@@ -610,7 +633,7 @@ export default function DesktopChatPage() {
     onWakeOnly: (res) => {
       setSentinelStatus({
         state: "followup",
-        label: `Listening window (${Math.ceil(res.followup_seconds_remaining || 12)}s)`,
+        label: `Listening window (${Math.ceil(res.followup_seconds_remaining || 24)}s)`,
       });
       if (voiceEnabled) {
         vortexCues.wake();
@@ -1239,9 +1262,9 @@ export default function DesktopChatPage() {
                           type="button"
                           style={{ "--i": cardIdx }}
                           onClick={() => sendPrompt(card.prompt)}
-                          className="px px-card vortex-stagger group p-3.5 text-left transition hover:-translate-y-0.5"
+                          className="px px-card px-card-interactive vortex-stagger group p-3.5 text-left"
                         >
-                          <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-[0.06em] text-[#78ffe2] group-hover:text-[#a8ffed]">
+                          <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-[0.06em] text-[#78ffe2] transition-colors duration-200 group-hover:text-[#a8ffed]">
                             <Icon className="h-3.5 w-3.5" />
                             <span>{card.title}</span>
                           </div>

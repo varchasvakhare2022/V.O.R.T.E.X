@@ -233,26 +233,32 @@ DIRECT_ACTION_VERB_RE = re.compile(
     r"^(?:open|launch|start|run|close|quit|exit|kill|shut\s+down|shutdown|restart|reboot|lock|unlock|sleep|hibernate|"
     r"minimize|maximize|restore|focus|switch\s+to|snap|list|show|click|double\s+click|right\s+click|tap|press|hit|"
     r"type|write|scroll|swipe|drag|copy|paste|cut|undo|redo|select|save|search|google|find|look\s+up|check|"
-    r"inspect|read|summarize|explain|calculate|play|pause|resume|stop|next|previous|skip|mute|unmute|"
+    r"inspect|read|summarize|explain|calculate|define|translate|describe|tell|answer|reply|respond|speak|talk|say|"
+    r"play|pause|resume|stop|next|previous|skip|mute|unmute|"
     r"increase|decrease|raise|lower|turn\s+up|turn\s+down|turn\s+on|turn\s+off|adjust|set|take|capture|screenshot|"
-    r"remember|remind|note|join|connect|disconnect|refresh|reload|zoom|kholo|band\s+karo)\b(?:\s+\S+|$)",
+    r"remember|remind|note|join|connect|disconnect|refresh|reload|zoom|kholo|band\s+karo|batao)\b(?:\s+\S+|$)",
     re.IGNORECASE,
 )
 
 DIRECT_INFO_QUERY_RE = re.compile(
-    r"^(?:what(?:'s| is)\s+(?:the\s+)?(?:time|date|day|weather|battery|ram|memory|cpu|disk|storage|network|ip|wifi|volume|brightness|on\s+(?:my\s+)?screen)\b|"
-    r"(?:how\s+are\s+you|how(?:'s|\s+is)\s+it\s+going|what(?:'s|\s+is)\s+up|are\s+you\s+(?:there|awake|listening|alive|ready))\b|"
-    r"(?:tell\s+me\s+(?:a\s+joke|about\s+yourself|something|\S+)|can\s+we\s+talk|let(?:'s|\s+us)\s+talk|talk\s+to\s+me)\b|"
-    r"(?:who|what)\s+are\s+you\b|"
-    r"(?:do\s+you\s+have|are\s+you\s+using|does\s+(?:this|vortex)\s+have)\s+(?:an?\s+)?(?:llm|ai|brain|model|ollama|gpt)\b|"
-    r"(?:what(?:'s|\s+is)\s+(?:your|the)\s+(?:llm|model|ai))\b|"
-    r"(?:why\s+(?:is|are|did|do|does|would|can't|aren't|isn't)\s+|how\s+(?:do|does|did|can|could|should|to)\s+|what\s+(?:do\s+you\s+think|should\s+i|does\s+.+\s+mean|causes)\b)|"
+    r"^(?:"
+    r"what(?:'s| is| are| can| could| do| does| did| would| will| should)\s+\S+.*|"
+    r"who(?:'s| is| are| made| built| created| invented| wrote| founded)\s+\S+.*|"
+    r"where(?:'s| is| are| can| do)\s+\S+.*|"
+    r"when(?:'s| is| are| was| were| did| do| does| will)\s+\S+.*|"
+    r"which\s+\S+\s+\S+.*|"
+    r"why\s+(?:is|are|aren't|isn't|did|didn't|do|don't|does|doesn't|would|can't|won't)\s+\S+.*|"
+    r"how\s+(?:are\s+you|is\s+it\s+going|do|does|did|can|could|should|would|to|many|much|long|far|fast|old|tall|big|smart|is|are)\b.*|"
+    r"(?:can|could|would|will|do|did|are|have)\s+you\s+(?:help|talk|speak|hear|understand|listen|answer|reply|respond|work|explain|tell|show|do|know|think|remember|see|read|open|close|search|find|make|write|create|fix|check)\b.*|"
+    r"are\s+you\s+(?:there|awake|listening|alive|ready|online|working|here|sure)\b.*|"
+    r"(?:tell\s+me|speak\s+to\s+me|talk\s+to\s+me|answer\s+me|can\s+we\s+talk|let(?:'s|\s+us)\s+talk|introduce\s+yourself)\b.*|"
     r"what\s+time\s+is\s+it\b|"
     r"(?:battery|ram|memory|cpu|disk|system)\s+(?:status|health|telemetry|usage|level|percentage)\b|"
     r"(?:awaaz|volume)\s+(?:badhao|kam\s+karo|mute|band)\b|"
     r"(?:battery|ram|cpu|time|date|weather)\s+(?:check\s+karo|batao)\b|"
     r"(?:chrome|notepad|settings|youtube|laptop|calculator|terminal)\s+(?:kholo|band\s+karo|lock\s+karo)\b|"
-    r"kya\s+time\s+hua\b)",
+    r"kya\s+(?:time|hua|hal|haai|chal|kar\s+sakte)\b.*"
+    r")$",
     re.IGNORECASE,
 )
 
@@ -314,6 +320,8 @@ def classify_direct_command(transcript: str) -> Optional[str]:
         # Single ambiguous words like "open" or "check" with no object shouldn't fire alone
         if len(cand_low.split()) >= 2 or cand_low in DIRECT_STANDALONE_COMMANDS:
             return candidate
+    if DIRECT_INFO_QUERY_RE.match(low) and not FIRST_OR_THIRD_PERSON_NARRATIVE_RE.match(low):
+        return stripped
     return None
 
 
@@ -660,6 +668,18 @@ def parse_directed_utterance(
             )
 
     if ANY_WAKE_RE.search(cleaned):
+        # Allow genuine questions/commands addressed about VORTEX directly (e.g. "What can Vortex do?",
+        # "Why isn't Vortex talking?") while keeping third-party narratives as casual_mention.
+        if allow_direct_commands:
+            direct_with_name = classify_direct_command(cleaned)
+            if direct_with_name:
+                return DirectedParseResult(
+                    accepted=True,
+                    action="command",
+                    command=direct_with_name,
+                    reason="direct_command",
+                    wake_detected=True,
+                )
         return DirectedParseResult(
             accepted=False,
             action="ignored",
@@ -1078,7 +1098,7 @@ class AlwaysOnSpeechService:
         return time.time() < self._followup_until
 
     def extend_followup(self, seconds: float | None = None) -> float:
-        dur = float(seconds or getattr(settings, "VORTEX_WAKE_FOLLOWUP_SECONDS", 22.0))
+        dur = float(seconds or getattr(settings, "VORTEX_WAKE_FOLLOWUP_SECONDS", 24.0))
         self._followup_until = time.time() + dur
         return dur
 

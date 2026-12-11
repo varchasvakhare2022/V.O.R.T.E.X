@@ -142,7 +142,7 @@ class SecurityGuardianAndAPITests(TestCase):
             health = self.client.get("/api/health/")
             self.assertEqual(health.status_code, 200)
             self.assertEqual(health.json()["status"], "ok")
-            self.assertEqual(health.json()["api_version"], 6)
+            self.assertEqual(health.json()["api_version"], 7)
 
             status_res = self.client.get("/api/security/status/")
             self.assertEqual(status_res.status_code, 200)
@@ -1191,6 +1191,26 @@ class AdvancedUpgradeTests(TestCase):
         self.assertTrue(human_q.accepted)
         human_q2 = parse_directed_utterance("Tell me how quantum computers work", in_followup_window=False)
         self.assertTrue(human_q2.accepted)
+        for direct_q in [
+            "What can you do?",
+            "Who made you?",
+            "Can you help me?",
+            "Can you hear me?",
+            "Are you listening?",
+            "Why isn't Vortex talking?",
+            "What can Vortex do?",
+            "What is Python?",
+        ]:
+            parsed_q = parse_directed_utterance(direct_q, in_followup_window=False, allow_direct_commands=True)
+            self.assertTrue(parsed_q.accepted, f"Should accept conversational question: {direct_q}")
+
+        with override_settings(VORTEX_SECURITY_ENABLED=False):
+            client = APIClient()
+            fu = client.post("/api/speech/followup/", {"seconds": 22}, format="json")
+            self.assertEqual(fu.status_code, 200)
+            self.assertTrue(fu.json()["ok"])
+            self.assertTrue(fu.json()["followup_active"])
+            self.assertGreaterEqual(fu.json()["followup_seconds_remaining"], 18.0)
 
         tool = DesktopAppControlTool()
         self.assertEqual(tool._detect_app("open shrome"), "chrome")

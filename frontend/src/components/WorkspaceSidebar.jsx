@@ -101,12 +101,12 @@ export default function WorkspaceSidebar({
           {ENVIRONMENT_DIRECTIVES.map((item) => {
             const Icon = item.icon;
             return (
-              <button
-                key={item.label}
-                type="button"
-                onClick={() => (onRunPrompt ? onRunPrompt(item.prompt) : onUsePrompt(item.prompt))}
-                className="px px-btn flex items-center gap-1.5 px-2.5 py-2 text-left text-[10.5px] text-[#b4d8d1] hover:text-[#78ffe2]"
-              >
+                <button
+                  key={item.label}
+                  type="button"
+                  onClick={() => (onRunPrompt ? onRunPrompt(item.prompt) : onUsePrompt(item.prompt))}
+                  className="px px-sm px-btn flex items-center gap-1.5 px-2.5 py-2 text-left text-[10.5px] text-[#b4d8d1] hover:text-[#78ffe2]"
+                >
                 <Icon className="h-3 w-3 shrink-0 text-[#78ffe2]" />
                 <span className="truncate">{item.label}</span>
               </button>
@@ -155,11 +155,11 @@ export default function WorkspaceSidebar({
                 key={note.id}
                 className="group flex items-start justify-between gap-2 border-b border-dashed border-[#12302e] py-1.5 text-[11.5px] text-[#b4d8d1] last:border-b-0"
               >
-                <span className="mt-1.5 h-1.5 w-1.5 shrink-0 bg-[#1e3f3d] group-hover:bg-[#78ffe2]" />
+                <span className="mt-1.5 h-1.5 w-1.5 shrink-0 bg-[#1e3f3d] transition-colors duration-200 group-hover:bg-[#78ffe2]" />
                 <button
                   type="button"
                   onClick={() => onUsePrompt(`Using my saved note "${note.text}", help me with this:`)}
-                  className="min-w-0 flex-1 text-left leading-4 hover:text-[#78ffe2]"
+                  className="min-w-0 flex-1 text-left leading-4 transition-colors duration-200 hover:text-[#78ffe2]"
                   title="Click to use in command"
                 >
                   {note.text}
@@ -167,7 +167,7 @@ export default function WorkspaceSidebar({
                 <button
                   type="button"
                   onClick={() => onDeleteNote(note.id)}
-                  className="shrink-0 text-[#8ab8b0] opacity-0 transition hover:text-[#ffb4a8] group-hover:opacity-100"
+                  className="shrink-0 text-[#8ab8b0] opacity-0 transition-all duration-200 hover:text-[#ffb4a8] group-hover:opacity-100"
                   title="Delete note"
                 >
                   <Trash2 className="h-3 w-3" />

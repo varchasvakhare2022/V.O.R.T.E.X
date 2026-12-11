@@ -288,7 +288,7 @@ class DesktopInputControlTool(BaseTool):
     def __init__(self) -> None:
         self.policy = Phase1Policy()
 
-    def run(self, query: str) -> ToolResult:
+    def run(self, query: str, *, llm_generate_fn=None) -> ToolResult:
         if not getattr(settings, "VORTEX_DESKTOP_INPUT_ENABLED", True):
             return ToolResult(
                 name=self.name,
@@ -338,7 +338,7 @@ class DesktopInputControlTool(BaseTool):
 
         # 2. Mouse clicks (coordinates, named UI element, or in-place)
         if re.search(r"\b(?:double[\s-]?click|right[\s-]?click|middle[\s-]?click|left[\s-]?click|click)\b", lowered):
-            return self._handle_click(query, lowered)
+            return self._handle_click(query, lowered, llm_generate_fn=llm_generate_fn)
 
         # 3. Scrolling
         scroll_match = re.search(r"\bscroll\s+(down|up|left|right)(?:\s+(\d+))?\b", lowered)
@@ -440,6 +440,9 @@ class DesktopInputControlTool(BaseTool):
             if edit_result is not None:
                 return edit_result
 
+        if llm_generate_fn is not None or any(tok in lowered for tok in ("send ", "reply", "open chat", "teach", "where do i click")):
+            return self._run_adaptive_fallback(query, llm_generate_fn=llm_generate_fn)
+
         return ToolResult(
             name=self.name,
             success=False,
@@ -447,7 +450,26 @@ class DesktopInputControlTool(BaseTool):
             error="Supported input actions: click (at coords or button label), double/right click, scroll, type/write text, copy/paste, and keyboard shortcuts.",
         )
 
-    def _handle_click(self, query: str, lowered: str) -> ToolResult:
+    def _run_adaptive_fallback(self, query: str, *, llm_generate_fn=None) -> ToolResult:
+        from ..adaptive_screen_agent import AdaptiveScreenAgent
+
+        res = AdaptiveScreenAgent().try_autonomous_resolve(goal=query, llm_generate_fn=llm_generate_fn)
+        if res.get("status") == "done":
+            return ToolResult(
+                name=self.name,
+                success=True,
+                summary=res.get("summary") or "Completed screen task using adaptive vision.",
+                data=[{"action": "adaptive_ui", "steps": res.get("steps") or []}],
+            )
+        teach = res.get("teach_pending") or {}
+        return ToolResult(
+            name=self.name,
+            success=False,
+            summary=res.get("summary") or "Show me where to click or how to do this task.",
+            data=[{"needs_learning": True, "teach_pending": teach, "annotations": teach.get("annotations") or []}],
+        )
+
+    def _handle_click(self, query: str, lowered: str, *, llm_generate_fn=None) -> ToolResult:
         _ensure_dpi_aware()
         click_type = "double" if re.search(r"\bdouble[\s-]?click\b", lowered) else (
             "right" if re.search(r"\bright[\s-]?click\b", lowered) else (
@@ -479,6 +501,8 @@ class DesktopInputControlTool(BaseTool):
         target = re.sub(r"\b(?:button|link|icon|menu|please|here|now)\b", "", raw_target, flags=re.IGNORECASE).strip()
 
         if raw_target and (target.lower() in VAGUE_CLICK_PRONOUNS or raw_target.lower() in VAGUE_CLICK_PRONOUNS):
+            if llm_generate_fn is not None:
+                return self._run_adaptive_fallback(query, llm_generate_fn=llm_generate_fn)
             return ToolResult(
                 name=self.name,
                 success=False,
@@ -501,6 +525,8 @@ class DesktopInputControlTool(BaseTool):
             found = self._find_ocr_target_center(target)
             click_source = "ocr"
         if found is None:
+            if llm_generate_fn is not None:
+                return self._run_adaptive_fallback(query, llm_generate_fn=llm_generate_fn)
             return ToolResult(
                 name=self.name,
                 success=False,

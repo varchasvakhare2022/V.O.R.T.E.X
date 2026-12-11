@@ -7,7 +7,7 @@ const path = require("node:path");
 const isDev = Boolean(process.env.VITE_DEV_SERVER_URL);
 const API_ORIGIN = "http://127.0.0.1:8000";
 const OLLAMA_ORIGIN = "http://127.0.0.1:11434";
-const REQUIRED_API_VERSION = 8;
+const REQUIRED_API_VERSION = 9;
 
 let mainWindow = null;
 let orbWindow = null;
@@ -38,6 +38,7 @@ let latestOrbState = {
   latestReplyId: null,
 };
 let orbIgnoreMouse = true;
+let activeTeachPick = null;
 let pollTimer = null;
 let blurRefocusTimer = null;
 const coverWindows = new Map();
@@ -442,6 +443,7 @@ function focusMainWindowHelper() {
 function syncOrbVisibility() {
   if (!orbWindow || orbWindow.isDestroyed()) return;
   if (isLocked || !orbEnabled) {
+    if (isLocked) activeTeachPick = null;
     if (orbWindow.isVisible()) orbWindow.hide();
     return;
   }
@@ -451,7 +453,7 @@ function syncOrbVisibility() {
     !mainWindow.isVisible() ||
     mainWindow.isMinimized() ||
     !mainWindow.isFocused();
-  const shouldShow = Boolean(orbPinnedAlways || mainHiddenOrUnfocused);
+  const shouldShow = Boolean(activeTeachPick || orbPinnedAlways || mainHiddenOrUnfocused);
   if (shouldShow) {
     orbWindow.setAlwaysOnTop(true, "floating");
     if (!orbWindow.isVisible()) {
@@ -877,6 +879,83 @@ app.whenReady().then(async () => {
     syncOrbVisibility();
     updateTrayMenu();
     return { orbEnabled, orbPinnedAlways };
+  });
+
+  ipcMain.handle("vortex:start-teach-pick", (_event, payload) => {
+    if (isLocked) return false;
+    const shouldRestoreMain = Boolean(
+      mainWindow &&
+        !mainWindow.isDestroyed() &&
+        mainWindow.isVisible() &&
+        !mainWindow.isMinimized(),
+    );
+    activeTeachPick = {
+      goal: String(payload?.goal || ""),
+      shouldRestoreMain,
+    };
+    if (shouldRestoreMain && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.minimize();
+    }
+    orbEnabled = true;
+    createOrbWindow();
+    if (orbWindow && !orbWindow.isDestroyed()) {
+      orbWindow.setBounds(screen.getPrimaryDisplay().workArea);
+      orbWindow.setAlwaysOnTop(true, "screen-saver");
+      syncOrbMousePassThrough(false);
+      orbWindow.show();
+      orbWindow.focus();
+      orbWindow.webContents.send("vortex:orb-teach-pick", {
+        goal: activeTeachPick.goal,
+        candidates: Array.isArray(payload?.candidates) ? payload.candidates : [],
+      });
+    }
+    return true;
+  });
+
+  ipcMain.handle("vortex:complete-teach-pick", (_event, payload) => {
+    const prevPick = activeTeachPick;
+    activeTeachPick = null;
+    const cancelled = Boolean(payload?.cancelled);
+
+    let physPoint = { x: 0, y: 0 };
+    if (!cancelled) {
+      let dipPoint = screen.getCursorScreenPoint();
+      if (
+        typeof payload?.clientX === "number" &&
+        typeof payload?.clientY === "number" &&
+        orbWindow &&
+        !orbWindow.isDestroyed()
+      ) {
+        const bounds = orbWindow.getBounds();
+        dipPoint = {
+          x: Math.round(bounds.x + payload.clientX),
+          y: Math.round(bounds.y + payload.clientY),
+        };
+      }
+      physPoint = screen.dipToScreenPoint(dipPoint);
+    }
+
+    syncOrbMousePassThrough(true);
+    if (orbWindow && !orbWindow.isDestroyed()) {
+      orbWindow.setAlwaysOnTop(true, "floating");
+    }
+    if (prevPick?.shouldRestoreMain && mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+    syncOrbVisibility();
+
+    const resultPayload = {
+      cancelled,
+      x: physPoint.x,
+      y: physPoint.y,
+      goal: String(payload?.goal || prevPick?.goal || ""),
+    };
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("vortex:teach-click-result", resultPayload);
+    }
+    return resultPayload;
   });
 
   isLocked = getInitialStartupLockHint();

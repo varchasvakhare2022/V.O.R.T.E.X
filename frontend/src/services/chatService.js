@@ -37,6 +37,7 @@ function normalizeMessage(item, roleOverride, extras = {}) {
     toolResults: extras.toolResults || [],
     retrievedMemories: extras.retrievedMemories || [],
     confirmationPending: extras.confirmationPending ?? item?.metadata?.confirmation_pending ?? null,
+    teachPending: extras.teachPending ?? item?.metadata?.teach_pending ?? null,
     streaming: Boolean(extras.streaming),
   };
 }
@@ -94,9 +95,11 @@ function formatChatPayload(data, fallbackTitle = "New conversation") {
         toolResults: Array.isArray(payload.tool_results) ? payload.tool_results : [],
         retrievedMemories: Array.isArray(payload.retrieved_memories) ? payload.retrieved_memories : [],
         confirmationPending: payload.confirmation_pending || null,
+        teachPending: payload.teach_pending || null,
       },
     ),
     confirmationPending: payload.confirmation_pending || null,
+    teachPending: payload.teach_pending || null,
   };
 }
 
@@ -423,5 +426,40 @@ export async function askScreenRegion({ x, y, w, h, question = "" }) {
 
 export async function exportScrubbedDiagnostics() {
   const response = await http.get("/diagnostics/export/");
+  return response.data || {};
+}
+
+export async function teachByScreenClick({
+  x,
+  y,
+  goal = "",
+  label = "",
+  conversationId = null,
+  executeNow = true,
+  userId = "local-user",
+}) {
+  const response = await http.post("/screen/teach-click/", {
+    x,
+    y,
+    goal,
+    label,
+    conversation_id: conversationId,
+    execute_now: executeNow,
+    user_id: userId,
+  });
+  const data = response.data || {};
+  return {
+    ...data,
+    assistantMessage: data.assistant_message ? normalizeMessage(data.assistant_message, "assistant") : null,
+  };
+}
+
+export async function fetchLearnedProcedures() {
+  const response = await http.get("/procedures/");
+  return response.data?.procedures || [];
+}
+
+export async function deleteLearnedProcedure(id) {
+  const response = await http.delete(`/procedures/?id=${encodeURIComponent(id)}`);
   return response.data || {};
 }

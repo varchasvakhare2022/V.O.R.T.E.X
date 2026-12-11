@@ -8,6 +8,7 @@ import {
   ExternalLink,
   Flame,
   FolderOpen,
+  GraduationCap,
   Play,
   Plus,
   Sparkles,
@@ -21,10 +22,12 @@ import {
   createScheduledJob,
   deleteScheduledJob,
   deleteSkill,
+  deleteLearnedProcedure,
   exportScrubbedDiagnostics,
   fetchBackgroundAgents,
   fetchDailyBriefing,
   fetchFocusStatus,
+  fetchLearnedProcedures,
   fetchScheduledJobs,
   fetchSkills,
   launchBackgroundAgent,
@@ -46,6 +49,7 @@ const TABS = [
   { id: "looks", label: "Looks", icon: Sparkles },
   { id: "focus", label: "Focus & Brief", icon: Timer },
   { id: "skills", label: "Skills", icon: Flame },
+  { id: "learned", label: "Learned", icon: GraduationCap },
   { id: "agents", label: "Agents", icon: Bot },
   { id: "jobs", label: "Routines", icon: CalendarClock },
   { id: "diag", label: "Diagnostics", icon: Activity },
@@ -76,20 +80,23 @@ export default function CompanionHubModal({
   const [jobBrief, setJobBrief] = useState("");
   const [jobRepeat, setJobRepeat] = useState("daily");
   const [diagText, setDiagText] = useState("");
+  const [procedures, setProcedures] = useState([]);
   const [notice, setNotice] = useState("");
 
   const loadAll = useCallback(async () => {
     try {
-      const [f, b, sk, ag, jb] = await Promise.all([
+      const [f, b, sk, pr, ag, jb] = await Promise.all([
         fetchFocusStatus().catch(() => null),
         fetchDailyBriefing().catch(() => null),
         fetchSkills().catch(() => []),
+        fetchLearnedProcedures().catch(() => []),
         fetchBackgroundAgents().catch(() => []),
         fetchScheduledJobs().catch(() => []),
       ]);
       if (f) setFocusState(f);
       if (b) setBriefing(b);
       setSkills(sk);
+      setProcedures(pr);
       setAgents(ag);
       setJobs(jb);
     } catch {
@@ -529,6 +536,70 @@ export default function CompanionHubModal({
                       </div>
                     ))}
                   </div>
+                </div>
+              ) : null}
+
+              {tab === "learned" ? (
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs font-bold uppercase tracking-[0.1em] text-[#78ffe2]">
+                        Self-Learned UI Playbooks ({procedures.length})
+                      </h3>
+                      <p className="mt-0.5 text-[11px] text-[#8ab8b0]">
+                        Procedures VORTEX discovered on screen or learned from your clicks and explanations.
+                      </p>
+                    </div>
+                  </div>
+                  {procedures.length === 0 ? (
+                    <div className="px px-card p-4 text-xs text-[#8ab8b0]">
+                      No learned screen playbooks yet. Ask VORTEX to perform a screen click or send action, and it will learn automatically as you use it.
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {procedures.map((proc) => (
+                        <div key={proc.id} className="px px-card p-3 text-xs">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="font-bold text-[#78ffe2]">
+                              {proc.app || "Any App"} · <span className="text-[#e8fffa]">{proc.trigger || proc.goal}</span>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <span className="text-[10px] text-[#8ab8b0]">
+                                {proc.source || "user_taught"} · {proc.success_count ?? proc.hits ?? 1}x
+                              </span>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await deleteLearnedProcedure(proc.id);
+                                  setNotice(`Removed learned procedure "${proc.trigger || proc.goal}".`);
+                                  loadAll();
+                                }}
+                                className="text-[#8ab8b0] hover:text-[#ffb4a8]"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                          {Array.isArray(proc.steps) && proc.steps.length > 0 ? (
+                            <div className="mt-1.5 flex flex-wrap gap-1.5 text-[10.5px] text-[#b4d8d1]">
+                              {proc.steps.map((st, sIdx) => (
+                                <span
+                                  key={sIdx}
+                                  className="border border-[#1d4a48] bg-[#030d0f] px-2 py-0.5"
+                                >
+                                  {st.type === "hotkey" || st.type === "key"
+                                    ? `keys: ${Array.isArray(st.keys) ? st.keys.join("+") : st.keys}`
+                                    : st.type === "type" || st.type === "type_text"
+                                      ? `type: "${st.text || "{message}"}"`
+                                      : `click: ${st.name || st.fallback_ocr || st.target_label || "point"}`}
+                                </span>
+                              ))}
+                            </div>
+                          ) : null}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               ) : null}
 

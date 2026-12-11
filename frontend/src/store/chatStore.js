@@ -7,6 +7,7 @@ import {
   fetchHealthStatus,
   fetchMessages,
   sendMessageStream,
+  teachByScreenClick,
 } from "@/services/chatService";
 import { slugTitle } from "@/lib/utils";
 
@@ -608,6 +609,49 @@ export const useChatStore = create(
 
       clearError: () => set({ error: null }),
       dismissActivity: () => set({ liveActivity: null }),
+
+      submitTeachScreenClick: async ({ x, y, goal = "", label = "", executeNow = true }) => {
+        const { activeSessionId, sessions } = get();
+        const currentSession = sessions.find((s) => s.id === activeSessionId);
+        const res = await teachByScreenClick({
+          x,
+          y,
+          goal,
+          label,
+          conversationId: currentSession?.conversationId || null,
+          executeNow,
+        });
+        const nextAssistant =
+          res.assistantMessage || {
+            id: `teach-${Date.now()}`,
+            role: "assistant",
+            content: res.summary || "Learned the clicked screen target.",
+            createdAt: new Date().toISOString(),
+            status: "sent",
+            source: "teach_click",
+            metadata: {
+              reply_source: "teach_click",
+              learned_procedure: res.procedure?.id || null,
+            },
+            toolResults: [],
+            retrievedMemories: [],
+            teachPending: null,
+          };
+        set((state) => ({
+          latestLiveReply: {
+            id: nextAssistant.id,
+            content: nextAssistant.content,
+            streamedViaId: null,
+            diagram: null,
+            screenAnnotations: [],
+          },
+          messagesBySession: {
+            ...state.messagesBySession,
+            [activeSessionId]: [...(state.messagesBySession[activeSessionId] || []), nextAssistant],
+          },
+        }));
+        return res;
+      },
     }),
     {
       name: "vortex-desktop-store",

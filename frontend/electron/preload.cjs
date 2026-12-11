@@ -43,4 +43,16 @@ contextBridge.exposeInMainWorld("vortexDesktop", {
   },
   focusMainWindow: () => ipcRenderer.invoke("vortex:focus-main"),
   toggleOrbWindow: (visible) => ipcRenderer.invoke("vortex:toggle-orb", visible),
+  startTeachPick: (payload) => ipcRenderer.invoke("vortex:start-teach-pick", payload),
+  onTeachPick: (callback) => {
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on("vortex:orb-teach-pick", handler);
+    return () => ipcRenderer.removeListener("vortex:orb-teach-pick", handler);
+  },
+  completeTeachPick: (payload) => ipcRenderer.invoke("vortex:complete-teach-pick", payload),
+  onTeachClickResult: (callback) => {
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on("vortex:teach-click-result", handler);
+    return () => ipcRenderer.removeListener("vortex:teach-click-result", handler);
+  },
 });

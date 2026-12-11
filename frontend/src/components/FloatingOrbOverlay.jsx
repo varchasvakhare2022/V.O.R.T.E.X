@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { ArrowUp, Crop, Eye, Maximize2, MessageSquarePlus, Mic, MicOff, PanelTop, VolumeX, X } from "lucide-react";
+import { ArrowUp, Crop, Crosshair, Eye, Maximize2, MessageSquarePlus, Mic, MicOff, PanelTop, VolumeX, X } from "lucide-react";
 import CommandActivityBox from "@/components/CommandActivityBox";
 import LiveWaveformBars from "@/components/LiveWaveformBars";
 import VisualDiagramCard from "@/components/VisualDiagramCard";
@@ -73,6 +73,7 @@ export default function FloatingOrbOverlay() {
   const [snipBusy, setSnipBusy] = useState(false);
   const [snipResultText, setSnipResultText] = useState("");
   const [annotationsHidden, setAnnotationsHidden] = useState(false);
+  const [teachPick, setTeachPick] = useState(null);
 
   const anchorRef = useRef(null);
   const orbShellRef = useRef(null);
@@ -80,6 +81,8 @@ export default function FloatingOrbOverlay() {
   const askInputRef = useRef(null);
   const snipInputRef = useRef(null);
   const snipDragRef = useRef(null);
+  const teachPickRef = useRef(null);
+  teachPickRef.current = teachPick;
   const dragRef = useRef(null);
   const lastReplyIdRef = useRef(null);
   const lastInteractiveRef = useRef(null);
@@ -102,7 +105,7 @@ export default function FloatingOrbOverlay() {
   }, []);
 
   const refreshHitAtLastPointer = useCallback(() => {
-    if (dragRef.current?.moved || askOpenRef.current) {
+    if (dragRef.current?.moved || askOpenRef.current || teachPickRef.current) {
       setPassThrough(true);
       return;
     }
@@ -191,7 +194,7 @@ export default function FloatingOrbOverlay() {
 
     const onPointerMove = (e) => {
       lastPointerRef.current = { x: e.clientX, y: e.clientY };
-      if (dragRef.current?.moved || askOpenRef.current) {
+      if (dragRef.current?.moved || askOpenRef.current || teachPickRef.current) {
         setPassThrough(true);
         return;
       }
@@ -207,6 +210,11 @@ export default function FloatingOrbOverlay() {
         setSnipAskOpen(false);
         setSnipRect(null);
         setSnipPoints([]);
+        if (teachPickRef.current) {
+          setTeachPick(null);
+          setPassThrough(false);
+          window.vortexDesktop?.completeTeachPick?.({ cancelled: true });
+        }
       }
     };
 
@@ -236,6 +244,11 @@ export default function FloatingOrbOverlay() {
       setPassThrough(true);
     });
 
+    const unsubTeachPick = window.vortexDesktop?.onTeachPick?.((payload) => {
+      setTeachPick(payload || { goal: "", candidates: [] });
+      setPassThrough(true);
+    });
+
     window.addEventListener("resize", onResize);
     window.addEventListener("pointermove", onPointerMove, { passive: true });
     window.addEventListener("keydown", onKeyDown);
@@ -244,6 +257,7 @@ export default function FloatingOrbOverlay() {
       unsubState?.();
       unsubAsk?.();
       unsubSnip?.();
+      unsubTeachPick?.();
       window.removeEventListener("resize", onResize);
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("keydown", onKeyDown);
@@ -420,25 +434,32 @@ export default function FloatingOrbOverlay() {
 
   useEffect(() => {
     refreshHitAtLastPointer();
-  }, [hovered, askOpen, snipMode, snipAskOpen, activeAnnotations.length, showReplyCard, showActivityBox, showThoughtCapsule, showTag, refreshHitAtLastPointer]);
+  }, [hovered, askOpen, snipMode, snipAskOpen, Boolean(teachPick), activeAnnotations.length, showReplyCard, showActivityBox, showThoughtCapsule, showTag, refreshHitAtLastPointer]);
 
   return (
     <div className="pointer-events-none fixed inset-0 overflow-hidden bg-transparent select-none">
       {/* Screen Overlay Annotations ("Show Me How" glowing OCR rings & step labels) */}
       {activeAnnotations.length > 0 ? (
         <div className="pointer-events-none fixed inset-0 z-40">
-          {activeAnnotations.map((m, idx) => (
-            <div
-              key={m.id || idx}
-              style={{ left: Math.max(4, m.x - 8), top: Math.max(4, m.y - 8), width: m.w + 16, height: m.h + 16 }}
-              className="fixed animate-pulse border-2 border-[#78ffe2] bg-[#78ffe2]/10 shadow-[0_0_18px_rgba(120,255,226,0.55)]"
-            >
-              <span className="absolute -top-6 left-0 whitespace-nowrap border border-[#78ffe2] bg-[#051214]/95 px-2 py-0.5 text-[10px] font-bold uppercase tracking-[0.06em] text-[#78ffe2]">
-                {m.step ? `Step ${m.step}: ` : ""}
-                {m.label}
-              </span>
-            </div>
-          ))}
+          {activeAnnotations.map((m, idx) => {
+            const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+            const left = Math.max(4, Math.round((m.x || 0) / dpr) - 6);
+            const top = Math.max(4, Math.round((m.y || 0) / dpr) - 6);
+            const width = Math.max(18, Math.round((m.w || 24) / dpr) + 12);
+            const height = Math.max(18, Math.round((m.h || 20) / dpr) + 12);
+            return (
+              <div
+                key={m.id || idx}
+                style={{ left, top, width, height }}
+                className="fixed animate-pulse border-2 border-[#78ffe2] bg-[#78ffe2]/10 shadow-[0_0_18px_rgba(120,255,226,0.55)]"
+              >
+                <span className="absolute -top-6 left-0 whitespace-nowrap border border-[#78ffe2] bg-[#051214]/95 px-2 py-0.5 text-[10px] font-bold uppercase tracking-[0.06em] text-[#78ffe2]">
+                  {m.step ? `Step ${m.step}: ` : ""}
+                  {m.label}
+                </span>
+              </div>
+            );
+          })}
           <button
             type="button"
             data-vortex-hit="true"
@@ -549,6 +570,78 @@ export default function FloatingOrbOverlay() {
               </button>
             </form>
           ) : null}
+        </div>
+      ) : null}
+
+      {/* Teach-by-Clicking Transparent Crosshair Picker */}
+      {teachPick ? (
+        <div
+          data-vortex-hit="true"
+          onClick={(e) => {
+            const goal = teachPick.goal || "";
+            const clientX = e.clientX;
+            const clientY = e.clientY;
+            setTeachPick(null);
+            setPassThrough(false);
+            window.vortexDesktop?.completeTeachPick?.({
+              cancelled: false,
+              clientX,
+              clientY,
+              goal,
+            });
+          }}
+          className="pointer-events-auto fixed inset-0 z-50 cursor-crosshair bg-black/15"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="fixed left-1/2 top-4 flex -translate-x-1/2 items-center gap-3 border border-[#78ffe2] bg-[#051214]/95 px-4 py-2 text-[11px] uppercase tracking-[0.08em] text-[#78ffe2] shadow-xl"
+          >
+            <Crosshair className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              Click the target on screen to teach VORTEX
+              {teachPick.goal ? `: "${teachPick.goal}"` : ""}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setTeachPick(null);
+                setPassThrough(false);
+                window.vortexDesktop?.completeTeachPick?.({ cancelled: true });
+              }}
+              className="px px-sm px-btn px-btn-danger px-2 py-0.5 text-[10px]"
+            >
+              Esc · Cancel
+            </button>
+          </div>
+          {(teachPick.candidates || []).slice(0, 6).map((c, idx) => {
+            const box =
+              c?.box ||
+              (typeof c?.x === "number" && typeof c?.y === "number"
+                ? {
+                    x: Math.max(0, c.x - (c.w || 40) / 2),
+                    y: Math.max(0, c.y - (c.h || 24) / 2),
+                    w: c.w || 40,
+                    h: c.h || 24,
+                  }
+                : null);
+            if (!box) return null;
+            const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+            const left = Math.max(4, Math.round((box.x || 0) / dpr) - 4);
+            const top = Math.max(4, Math.round((box.y || 0) / dpr) - 4);
+            const width = Math.max(18, Math.round((box.w || 24) / dpr) + 8);
+            const height = Math.max(18, Math.round((box.h || 20) / dpr) + 8);
+            return (
+              <div
+                key={idx}
+                style={{ left, top, width, height }}
+                className="pointer-events-none fixed border border-dashed border-[#ffd480] bg-[#ffd480]/10"
+              >
+                <span className="absolute -top-5 left-0 whitespace-nowrap bg-[#051214]/90 px-1.5 py-0.5 text-[9.5px] font-bold text-[#ffd480]">
+                  #{idx + 1} {c.label || c.name || "Element"}
+                </span>
+              </div>
+            );
+          })}
         </div>
       ) : null}
 

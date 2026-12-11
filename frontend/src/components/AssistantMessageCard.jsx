@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { motion } from "framer-motion";
-import { Check, Copy, ExternalLink, RotateCcw, ShieldAlert, Sparkles, Volume2, Wrench, X } from "lucide-react";
+import { Check, Copy, Crosshair, ExternalLink, GraduationCap, RotateCcw, ShieldAlert, Sparkles, Volume2, Wrench, X } from "lucide-react";
 import VisualDiagramCard from "@/components/VisualDiagramCard";
 import { formatRelativeTime } from "@/lib/utils";
 
@@ -31,6 +31,8 @@ export default function AssistantMessageCard({
   onSpeak,
   onConfirmAction,
   onCancelAction,
+  onSelectTeachOption,
+  onStartScreenTeach,
   isLatest = false,
 }) {
   const isUser = message.role === "user";
@@ -40,6 +42,8 @@ export default function AssistantMessageCard({
   const metadataTools = Array.isArray(message.metadata?.tools_used) ? message.metadata.tools_used : [];
   const confirmationPending =
     message.confirmationPending || message.metadata?.confirmation_pending || null;
+  const teachPending =
+    message.teachPending || message.metadata?.teach_pending || null;
   const diagram =
     message.metadata?.diagram ||
     toolsUsed.find((t) => Array.isArray(t?.data) && t.data[0]?.diagram)?.data?.[0]?.diagram ||
@@ -166,6 +170,53 @@ export default function AssistantMessageCard({
                     Cancel
                   </button>
                 </div>
+              </div>
+            ) : null}
+
+            {!isUser && teachPending && isLatest && (onSelectTeachOption || onStartScreenTeach || onCancelAction) ? (
+              <div
+                style={{ "--bc": "#78ffe2", "--fill": "rgba(6, 26, 28, 0.95)" }}
+                className="px mt-3 space-y-2.5 px-3.5 py-3"
+              >
+                <div className="flex items-center justify-between gap-2 text-xs text-[#78ffe2]">
+                  <div className="flex items-center gap-2 font-bold uppercase tracking-[0.06em]">
+                    <GraduationCap className="h-4 w-4 shrink-0" />
+                    <span>Teach VORTEX · {teachPending.app || "Active Screen"}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onCancelAction?.()}
+                    className="text-[10.5px] text-[#8ab8b0] hover:text-[#ffb4a8]"
+                  >
+                    Skip
+                  </button>
+                </div>
+                {Array.isArray(teachPending.candidates) && teachPending.candidates.length > 0 ? (
+                  <div className="flex flex-wrap gap-1.5">
+                    {teachPending.candidates.slice(0, 4).map((cand, idx) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        onClick={() => onSelectTeachOption?.(String(idx + 1), cand)}
+                        className="px px-sm px-btn px-2.5 py-1 text-[10.5px] text-[#e8fffa]"
+                      >
+                        #{idx + 1} {cand.label || cand.name || "Element"}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+                {onStartScreenTeach ? (
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => onStartScreenTeach(teachPending)}
+                      className="px px-sm px-btn px-btn-primary inline-flex items-center gap-1.5 px-3 py-1 text-[11px]"
+                    >
+                      <Crosshair className="h-3.5 w-3.5" />
+                      Teach by Clicking on Screen
+                    </button>
+                  </div>
+                ) : null}
               </div>
             ) : null}
 

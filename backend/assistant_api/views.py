@@ -124,7 +124,7 @@ class HealthView(APIView):
         return Response(
             {
                 "status": "ok",
-                "api_version": 8,
+                "api_version": 9,
                 "provider": provider,
                 "llm_online": llm_online,
                 "llm_model": llm_model,
@@ -330,6 +330,13 @@ def _finalize_chat_turn(turn: dict, reply) -> dict:
     if confirmation_pending:
         metadata["confirmation_pending"] = confirmation_pending
 
+    raw_teach = getattr(reply, "teach_pending", None)
+    teach_pending = raw_teach if isinstance(raw_teach, dict) else None
+    if teach_pending:
+        metadata["teach_pending"] = teach_pending
+        if teach_pending.get("annotations") and "screen_annotations" not in metadata:
+            metadata["screen_annotations"] = teach_pending["annotations"]
+
     for tool in reply.tool_results:
         for item in tool.data or []:
             if isinstance(item, dict):
@@ -374,6 +381,7 @@ def _finalize_chat_turn(turn: dict, reply) -> dict:
         ],
         "tool_results": [tool.to_dict() for tool in reply.tool_results],
         "confirmation_pending": confirmation_pending,
+        "teach_pending": teach_pending,
     }
 
 
@@ -748,6 +756,94 @@ class ScreenRegionAskView(APIView):
                 answer = f"Captured region text: {ocr_text[:400]}" if ocr_text else "Captured the screen area, though no clear text was readable inside it."
 
         return Response({"ok": True, "answer": answer, "region": region_info})
+
+
+class TeachByClickView(APIView):
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request):
+        locked = _locked_response()
+        if locked is not None:
+            return locked
+        try:
+            x = int(request.data.get("x"))
+            y = int(request.data.get("y"))
+        except (TypeError, ValueError):
+            return Response({"detail": "Valid physical x and y coordinates are required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        goal = str(request.data.get("goal") or "").strip()
+        label = str(request.data.get("label") or "").strip()
+        user_id = str(request.data.get("user_id") or "local-user")
+        execute_now = bool(request.data.get("execute_now", True))
+        conv_id = request.data.get("conversation_id")
+
+        from .adaptive_screen_agent import AdaptiveScreenAgent
+
+        svc = get_assistant_service()
+        pending = svc.clear_pending_teach(user_id)
+        if not goal and isinstance(pending, dict):
+            goal = str(pending.get("goal") or "")
+
+        pol = svc.tool_registry.executor.policy.evaluate(query=goal or label or "click", tool_name="desktop_input_control")
+        if not pol.allowed:
+            return Response({"detail": "; ".join(pol.reasons)}, status=status.HTTP_403_FORBIDDEN)
+
+        res = AdaptiveScreenAgent().apply_teach_click(
+            x=x,
+            y=y,
+            goal=goal or "screen action",
+            label=label,
+            execute_now=execute_now and not pol.requires_confirmation,
+            confirmed=False,
+        )
+
+        assistant_msg_data = None
+        if conv_id:
+            try:
+                conv = Conversation.objects.filter(pk=int(conv_id), user_id=user_id).first()
+                if conv is not None:
+                    msg = Message.objects.create(
+                        conversation=conv,
+                        user_id=user_id,
+                        session_id=str(conv.id),
+                        role=Message.ROLE_ASSISTANT,
+                        content=res["summary"],
+                        embedding=None,
+                        metadata={"reply_source": "teach_click", "learned_procedure": res["procedure"]["id"]},
+                    )
+                    assistant_msg_data = MessageSerializer(msg).data
+            except Exception:
+                assistant_msg_data = None
+
+        return Response({**res, "assistant_message": assistant_msg_data})
+
+
+class LearnedProceduresView(APIView):
+    authentication_classes = []
+    permission_classes = []
+
+    def get(self, request):
+        locked = _locked_response()
+        if locked is not None:
+            return locked
+        from .adaptive_screen_agent import get_learned_skill_store
+
+        return Response({"procedures": get_learned_skill_store().list_procedures()})
+
+    def delete(self, request):
+        locked = _locked_response()
+        if locked is not None:
+            return locked
+        proc_id = str(request.query_params.get("id") or request.data.get("id") or "").strip()
+        if not proc_id:
+            return Response({"detail": "Procedure id is required."}, status=status.HTTP_400_BAD_REQUEST)
+        from .adaptive_screen_agent import get_learned_skill_store
+
+        deleted = get_learned_skill_store().delete_procedure(proc_id)
+        if not deleted:
+            return Response({"detail": "Procedure not found."}, status=status.HTTP_404_NOT_FOUND)
+        return Response({"ok": True, "deleted": proc_id})
 
 
 class DiagnosticsExportView(APIView):

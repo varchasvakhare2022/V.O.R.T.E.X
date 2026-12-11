@@ -1,0 +1,887 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field, asdict
+import ctypes
+from ctypes import wintypes
+import json
+from pathlib import Path
+import re
+import subprocess
+import threading
+import time
+from typing import Callable, Optional
+import uuid
+
+from django.conf import settings
+
+from .tools.base import ToolResult
+from .tools.desktop_app_control import APP_CATALOG, bring_window_to_front, enumerate_app_windows, find_matching_window
+from .tools.screen_observer import ScreenObserverTool, analyze_image_with_ollama_vision, run_windows_ocr
+from .workspace_features import UNSAFE_SKILL_PATTERNS, get_skill_library, redact_secrets
+
+
+@dataclass
+class LearnedProcedure:
+    id: str
+    app: str
+    trigger: str
+    description: str
+    steps: list[dict] = field(default_factory=list)
+    source: str = "self_discovered"  # self_discovered | user_taught_text | user_taught_click
+    success_count: int = 1
+    failure_count: int = 0
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def _normalize_app_key(exe_name: str, window_title: str) -> str:
+    combined = f"{exe_name} {window_title}".lower()
+    for app_key, cfg in APP_CATALOG.items():
+        for proc in cfg.get("process_names", []):
+            if proc.lower() == (exe_name or "").lower():
+                return app_key
+        for ft in cfg.get("focus_titles", []):
+            if ft.lower() in combined:
+                return app_key
+    stem = Path(exe_name).stem.lower() if exe_name else ""
+    return re.sub(r"[^a-z0-9]+", "_", stem).strip("_") or "active_window"
+
+
+def get_active_window_context(*, prefer_non_vortex: bool = True) -> dict:
+    """
+    Fast (<2ms) foreground & top non-VORTEX window inspector.
+    When VORTEX Desktop itself holds focus (e.g. typing in chat), resolves the visible window right behind it.
+    """
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = int(user32.GetForegroundWindow() or 0)
+        title = ""
+        exe = ""
+        rect = [0, 0, 1920, 1080]
+        if hwnd:
+            length = user32.GetWindowTextLengthW(hwnd)
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value.strip()
+            r = wintypes.RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(r)):
+                rect = [int(r.left), int(r.top), int(r.right), int(r.bottom)]
+
+        if prefer_non_vortex and (not hwnd or "vortex" in title.lower()):
+            wins = enumerate_app_windows()
+            for win in wins:
+                wtitle = str(win.get("title") or "")
+                if win.get("is_minimized"):
+                    continue
+                if "vortex" in wtitle.lower() or wtitle in {"Program Manager", "Windows Input Experience"}:
+                    continue
+                hwnd = int(win["hwnd"])
+                title = wtitle
+                exe = str(win.get("exe") or "")
+                wr = wintypes.RECT()
+                if user32.GetWindowRect(hwnd, ctypes.byref(wr)):
+                    rect = [int(wr.left), int(wr.top), int(wr.right), int(wr.bottom)]
+                break
+
+        if hwnd and not exe:
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value:
+                try:
+                    import psutil
+
+                    exe = psutil.Process(pid.value).name()
+                except Exception:
+                    exe = ""
+
+        app = _normalize_app_key(exe, title)
+        return {
+            "hwnd": hwnd,
+            "title": title,
+            "exe": exe,
+            "app": app,
+            "rect": rect,
+        }
+    except Exception:
+        return {"hwnd": 0, "title": "", "exe": "", "app": "active_window", "rect": [0, 0, 1920, 1080]}
+
+
+def _scan_uia_boxes(target_hwnd: int = 0, limit: int = 40) -> list[dict]:
+    """Read visible non-chrome UIA controls with exact physical bounding boxes and window-relative ratios."""
+    ps_script = rf"""
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$code = @'
+using System;
+using System.Runtime.InteropServices;
+public class WinScan {{
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+}}
+'@
+Add-Type -TypeDefinition $code -ErrorAction SilentlyContinue
+[WinScan]::SetProcessDPIAware() | Out-Null
+$target = [IntPtr]::new({int(target_hwnd or 0)})
+if ($target -eq [IntPtr]::Zero) {{ $target = [WinScan]::GetForegroundWindow() }}
+if ($target -eq [IntPtr]::Zero) {{ '[]'; exit 0 }}
+try {{
+  $root = [System.Windows.Automation.AutomationElement]::FromHandle($target)
+  $wr = $root.Current.BoundingRectangle
+  $wL = if ([double]::IsInfinity($wr.Left)) {{ 0.0 }} else {{ $wr.Left }}
+  $wT = if ([double]::IsInfinity($wr.Top)) {{ 0.0 }} else {{ $wr.Top }}
+  $wW = [Math]::Max(1.0, if ([double]::IsInfinity($wr.Width)) {{ 1920.0 }} else {{ $wr.Width }})
+  $wH = [Math]::Max(1.0, if ([double]::IsInfinity($wr.Height)) {{ 1080.0 }} else {{ $wr.Height }})
+  $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+  $out = New-Object System.Collections.Generic.List[object]
+  $seen = @{{}}
+  $cap = [Math]::Min($all.Count, 520)
+  for ($i = 0; $i -lt $cap; $i++) {{
+    $el = $all.Item($i)
+    $name = ($el.Current.Name | Out-String).Trim()
+    if ([string]::IsNullOrWhiteSpace($name) -or $name.Length -lt 2 -or $name.Length -gt 70) {{ continue }}
+    $nlow = $name.ToLower()
+    if ($nlow -match 'title\s*bar|appwindow|chrome legacy window|^close$|^minimize$|^minimise$|^maximize$|^maximise$|^restore$|^system$') {{ continue }}
+    $r = $el.Current.BoundingRectangle
+    if ($r.Width -lt 8 -or $r.Height -lt 8 -or [double]::IsInfinity($r.Left) -or [double]::IsInfinity($r.Top)) {{ continue }}
+    $cx = [int]($r.Left + $r.Width / 2)
+    $cy = [int]($r.Top + $r.Height / 2)
+    if ($cx -lt 0 -or $cy -lt 0 -or $cy -le ($wT + 36)) {{ continue }}
+    $ctype = $el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', ''
+    $key = "$nlow|$ctype|$([int]($cx/16))|$([int]($cy/16))"
+    if (-not $seen.ContainsKey($key)) {{
+      $seen[$key] = $true
+      $out.Add(@{{
+        name = $name
+        type = $ctype
+        x = $cx
+        y = $cy
+        w = [int]$r.Width
+        h = [int]$r.Height
+        rel_x = [Math]::Round(($cx - $wL) / $wW, 4)
+        rel_y = [Math]::Round(($cy - $wT) / $wH, 4)
+      }})
+      if ($out.Count -ge {int(limit)}) {{ break }}
+    }}
+  }}
+  $out | ConvertTo-Json -Compress
+}} catch {{
+  '[]'
+}}
+"""
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        raw = (proc.stdout or "").strip()
+        if not raw:
+            return []
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            return [data]
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def describe_element_at_point(x: int, y: int, target_hwnd: int = 0) -> dict:
+    """Inspect the interactive UI control & OCR label directly underneath screen coordinates (x, y)."""
+    win = get_active_window_context(prefer_non_vortex=True)
+    hwnd = int(target_hwnd or win.get("hwnd") or 0)
+    l, t, r, b = win.get("rect") or [0, 0, 1920, 1080]
+    ww = max(1, r - l)
+    wh = max(1, b - t)
+    rel_x = round((int(x) - l) / ww, 4)
+    rel_y = round((int(y) - t) / wh, 4)
+
+    ps_script = rf"""
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName System.Windows.Forms
+$code = @'
+using System;
+using System.Runtime.InteropServices;
+public class WinPt {{
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+}}
+'@
+Add-Type -TypeDefinition $code -ErrorAction SilentlyContinue
+[WinPt]::SetProcessDPIAware() | Out-Null
+try {{
+  $pt = New-Object System.Windows.Point({int(x)}, {int(y)})
+  $el = [System.Windows.Automation.AutomationElement]::FromPoint($pt)
+  if ($el) {{
+    $name = ($el.Current.Name | Out-String).Trim()
+    $ctype = $el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', ''
+    $bb = $el.Current.BoundingRectangle
+    @{{
+      name = $name
+      type = $ctype
+      x = [int]{int(x)}
+      y = [int]{int(y)}
+      w = if ([double]::IsInfinity($bb.Width)) {{ 48 }} else {{ [int][Math]::Max(16, $bb.Width) }}
+      h = if ([double]::IsInfinity($bb.Height)) {{ 28 }} else {{ [int][Math]::Max(16, $bb.Height) }}
+    }} | ConvertTo-Json -Compress
+  }}
+}} catch {{ '' }}
+"""
+    el_info = {"name": "", "type": "Control", "x": int(x), "y": int(y), "w": 48, "h": 28}
+    try:
+        proc = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps_script], capture_output=True, text=True, timeout=4, check=False)
+        raw = (proc.stdout or "").strip()
+        if raw:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                el_info.update(parsed)
+    except Exception:
+        pass
+
+    return {
+        "hwnd": hwnd,
+        "app": win.get("app") or "active_window",
+        "window_title": win.get("title") or "",
+        "control_name": str(el_info.get("name") or "").strip(),
+        "control_type": str(el_info.get("type") or "Control"),
+        "x": int(x),
+        "y": int(y),
+        "w": int(el_info.get("w") or 48),
+        "h": int(el_info.get("h") or 28),
+        "rel_x": rel_x,
+        "rel_y": rel_y,
+    }
+
+
+_SCREEN_CACHE_LOCK = threading.Lock()
+_SCREEN_CACHE: dict | None = None
+_SCREEN_CACHE_AT: float = 0.0
+
+
+def invalidate_screen_cache() -> None:
+    global _SCREEN_CACHE, _SCREEN_CACHE_AT
+    with _SCREEN_CACHE_LOCK:
+        _SCREEN_CACHE = None
+        _SCREEN_CACHE_AT = 0.0
+
+
+def scan_actionable_screen(
+    *,
+    target_hwnd: int = 0,
+    include_ocr: bool = True,
+    include_vision: bool = False,
+    query: str = "",
+    max_age_sec: float = 2.5,
+) -> dict:
+    """Capture a structured snapshot of the active screen: window metadata, UIA controls, OCR boxes, and optional Vision."""
+    global _SCREEN_CACHE, _SCREEN_CACHE_AT
+    now = time.time()
+    with _SCREEN_CACHE_LOCK:
+        if _SCREEN_CACHE is not None and not include_vision and (now - _SCREEN_CACHE_AT) < max_age_sec and not target_hwnd:
+            return dict(_SCREEN_CACHE)
+
+    win = get_active_window_context(prefer_non_vortex=True)
+    hwnd = int(target_hwnd or win.get("hwnd") or 0)
+    controls = _scan_uia_boxes(hwnd, limit=36) if hwnd else []
+
+    ocr_text = ""
+    ocr_words: list[dict] = []
+    screenshot_path = ""
+    vision_notes = ""
+
+    if include_ocr or include_vision:
+        try:
+            screenshot_path = ScreenObserverTool()._capture_screenshot()
+        except Exception:
+            screenshot_path = ""
+        if screenshot_path and include_ocr:
+            try:
+                ocr = run_windows_ocr(screenshot_path, include_words=True)
+                ocr_text = (ocr.get("ocr_text") or "")[:2400]
+                ocr_words = list(ocr.get("words") or [])[:120]
+            except Exception:
+                pass
+        if screenshot_path and include_vision:
+            try:
+                vision_notes = analyze_image_with_ollama_vision(screenshot_path, query or "Identify clickable UI controls and screen state.")
+            except Exception:
+                vision_notes = ""
+
+    snap = {
+        "window": win,
+        "controls": controls,
+        "ocr_text": ocr_text,
+        "ocr_words": ocr_words,
+        "vision_notes": vision_notes,
+        "screenshot_path": screenshot_path,
+        "captured_at": now,
+    }
+    if not include_vision and not target_hwnd:
+        with _SCREEN_CACHE_LOCK:
+            _SCREEN_CACHE = dict(snap)
+            _SCREEN_CACHE_AT = now
+    return snap
+
+
+class AdaptiveSkillStore:
+    """Self-growing persistent playbook memory stored locally per app & intent (plus synced to SKILL.md)."""
+
+    def __init__(self, *, data_dir: Path | None = None) -> None:
+        base = Path(data_dir) if data_dir else Path(settings.REPO_ROOT) / "data"
+        base.mkdir(parents=True, exist_ok=True)
+        self.store_file = base / "learned_procedures.json"
+        self._lock = threading.RLock()
+        self._items: list[LearnedProcedure] = self._load()
+
+    def _load(self) -> list[LearnedProcedure]:
+        if not self.store_file.is_file():
+            return []
+        try:
+            raw = json.loads(self.store_file.read_text(encoding="utf-8"))
+            out: list[LearnedProcedure] = []
+            for row in raw if isinstance(raw, list) else []:
+                out.append(
+                    LearnedProcedure(
+                        id=str(row.get("id") or f"proc-{uuid.uuid4().hex[:6]}"),
+                        app=str(row.get("app") or "active_window"),
+                        trigger=str(row.get("trigger") or ""),
+                        description=str(row.get("description") or ""),
+                        steps=list(row.get("steps") or []),
+                        source=str(row.get("source") or "self_discovered"),
+                        success_count=int(row.get("success_count") or 1),
+                        failure_count=int(row.get("failure_count") or 0),
+                        created_at=float(row.get("created_at") or time.time()),
+                        updated_at=float(row.get("updated_at") or time.time()),
+                    )
+                )
+            return out
+        except Exception:
+            return []
+
+    def _save(self) -> None:
+        self.store_file.write_text(json.dumps([p.to_dict() for p in self._items[-80:]], indent=2), encoding="utf-8")
+
+    def list_procedures(self) -> list[dict]:
+        with self._lock:
+            ordered = sorted(self._items, key=lambda p: (p.success_count - p.failure_count, p.updated_at), reverse=True)
+            return [p.to_dict() for p in ordered]
+
+    def save_procedure(
+        self,
+        *,
+        app: str,
+        trigger: str,
+        description: str,
+        steps: list[dict],
+        source: str = "user_taught_click",
+    ) -> LearnedProcedure:
+        clean_trigger = redact_secrets(" ".join((trigger or "").strip().split()))[:120]
+        clean_desc = redact_secrets(" ".join((description or "").strip().split()))[:200]
+        joined = json.dumps(steps).lower() + " " + clean_trigger.lower()
+        for pat in UNSAFE_SKILL_PATTERNS:
+            if pat in joined:
+                raise ValueError(f"Blocked unsafe procedure content: {pat}")
+
+        norm_app = (app or "active_window").strip().lower() or "active_window"
+        now = time.time()
+
+        with self._lock:
+            # Update existing matching procedure for the same app & trigger
+            for existing in self._items:
+                if existing.app == norm_app and existing.trigger.lower() == clean_trigger.lower():
+                    existing.description = clean_desc or existing.description
+                    existing.steps = list(steps)
+                    existing.source = source
+                    existing.success_count += 1
+                    existing.updated_at = now
+                    self._save()
+                    self._sync_to_skill_md(existing)
+                    return existing
+
+            proc = LearnedProcedure(
+                id=f"proc-{uuid.uuid4().hex[:6]}",
+                app=norm_app,
+                trigger=clean_trigger,
+                description=clean_desc or clean_trigger,
+                steps=list(steps),
+                source=source,
+                success_count=1,
+                failure_count=0,
+                created_at=now,
+                updated_at=now,
+            )
+            self._items.append(proc)
+            self._save()
+            self._sync_to_skill_md(proc)
+            return proc
+
+    @staticmethod
+    def _sync_to_skill_md(proc: LearnedProcedure) -> None:
+        try:
+            lines = [f"App: {proc.app}", f"Trigger: {proc.trigger}", f"Description: {proc.description}", "Steps:"]
+            for idx, st in enumerate(proc.steps, start=1):
+                lines.append(f"{idx}. {json.dumps(st)}")
+            get_skill_library().save_skill(
+                name=f"{proc.app} {proc.trigger}"[:60],
+                description=proc.description[:120],
+                steps="\n".join(lines),
+            )
+        except Exception:
+            pass
+
+    def find_best_match(self, query: str, app_hint: str = "") -> Optional[LearnedProcedure]:
+        q_low = " ".join((query or "").lower().split())
+        q_tokens = {tok for tok in re.findall(r"[a-z0-9_]+", q_low) if len(tok) >= 3 and tok not in {"please", "can", "you", "the", "this", "that"}}
+        if not q_tokens:
+            return None
+
+        best_score = 0.0
+        best_proc: Optional[LearnedProcedure] = None
+        with self._lock:
+            for proc in self._items:
+                if proc.failure_count > proc.success_count + 2:
+                    continue
+                if app_hint and proc.app not in {"active_window", app_hint.lower()} and proc.app not in q_low:
+                    continue
+                t_low = proc.trigger.lower()
+                t_tokens = {tok for tok in re.findall(r"[a-z0-9_]+", t_low) if len(tok) >= 3}
+                if not t_tokens:
+                    continue
+                overlap = len(q_tokens & t_tokens)
+                score = overlap / max(1, min(len(q_tokens), len(t_tokens)))
+                if t_low in q_low:
+                    score += 0.6
+                if app_hint and proc.app == app_hint.lower():
+                    score += 0.35
+                elif proc.app in q_low:
+                    score += 0.35
+                if score >= 0.85 and score > best_score:
+                    best_score = score
+                    best_proc = proc
+        return best_proc
+
+    def record_outcome(self, proc_id: str, *, succeeded: bool) -> None:
+        with self._lock:
+            for proc in self._items:
+                if proc.id == proc_id:
+                    if succeeded:
+                        proc.success_count += 1
+                    else:
+                        proc.failure_count += 1
+                    proc.updated_at = time.time()
+                    self._save()
+                    break
+
+    def delete_procedure(self, proc_id: str) -> bool:
+        with self._lock:
+            before = len(self._items)
+            self._items = [p for p in self._items if p.id != proc_id]
+            changed = len(self._items) != before
+            if changed:
+                self._save()
+            return changed
+
+
+class AdaptiveScreenAgent:
+    """
+    Self-planning & interactive self-learning UI agent.
+    1) Checks learned procedures for the active app first.
+    2) Scans live UIA controls + OCR + optional Vision to plan steps autonomously & auto-learn successes.
+    3) When uncertain, highlights candidates with screen rings & asks the user to click or explain how to do it.
+    """
+
+    def __init__(self, store: AdaptiveSkillStore | None = None) -> None:
+        self.store = store or get_learned_skill_store()
+
+    def build_teach_prompt(
+        self,
+        *,
+        goal: str,
+        tool_name: str = "desktop_input_control",
+        snap: dict | None = None,
+    ) -> dict:
+        snapshot = snap or scan_actionable_screen(include_ocr=True, include_vision=False)
+        win = snapshot.get("window") or {}
+        app = win.get("app") or "active_window"
+        win_title = win.get("title") or app
+        controls = snapshot.get("controls") or []
+        ocr_words = snapshot.get("ocr_words") or []
+
+        candidates: list[dict] = []
+        annotations: list[dict] = []
+
+        # Prioritize meaningful named interactive UI controls (Button/Edit/ListItem/MenuItem)
+        for ctrl in controls:
+            cname = str(ctrl.get("name") or "").strip()
+            if not cname:
+                continue
+            candidates.append(
+                {
+                    "index": len(candidates) + 1,
+                    "label": cname,
+                    "type": ctrl.get("type") or "Control",
+                    "x": int(ctrl["x"]),
+                    "y": int(ctrl["y"]),
+                    "w": max(24, int(ctrl.get("w") or 48)),
+                    "h": max(20, int(ctrl.get("h") or 24)),
+                    "rel_x": float(ctrl.get("rel_x") or 0.5),
+                    "rel_y": float(ctrl.get("rel_y") or 0.5),
+                }
+            )
+            if len(candidates) >= 4:
+                break
+
+        # Top up with distinct OCR text tokens if fewer UIA controls exposed
+        if len(candidates) < 4:
+            seen_labels = {c["label"].lower() for c in candidates}
+            for w in ocr_words:
+                txt = str(w.get("text") or "").strip()
+                if len(txt) < 3 or txt.lower() in seen_labels or int(w.get("y", 0)) <= 40:
+                    continue
+                seen_labels.add(txt.lower())
+                wx, wy = int(w["x"]), int(w["y"])
+                ww, wh = max(24, int(w.get("w") or 40)), max(18, int(w.get("h") or 20))
+                candidates.append(
+                    {
+                        "index": len(candidates) + 1,
+                        "label": txt,
+                        "type": "OCRText",
+                        "x": wx + ww // 2,
+                        "y": wy + wh // 2,
+                        "w": ww,
+                        "h": wh,
+                        "rel_x": 0.5,
+                        "rel_y": 0.5,
+                    }
+                )
+                if len(candidates) >= 4:
+                    break
+
+        for cand in candidates:
+            annotations.append(
+                {
+                    "id": f"teach-{cand['index']}",
+                    "kind": "ring",
+                    "x": max(0, cand["x"] - cand["w"] // 2),
+                    "y": max(0, cand["y"] - cand["h"] // 2),
+                    "w": cand["w"],
+                    "h": cand["h"],
+                    "label": f"#{cand['index']} {cand['label'][:24]}",
+                    "step": cand["index"],
+                    "tone": "amber" if cand["index"] == 1 else "sky",
+                }
+            )
+
+        return {
+            "goal": goal,
+            "app": app,
+            "window_title": win_title,
+            "hwnd": int(win.get("hwnd") or 0),
+            "tool_name": tool_name,
+            "candidates": candidates,
+            "annotations": annotations,
+            "created_at": time.time(),
+        }
+
+    def execute_steps(
+        self,
+        steps: list[dict],
+        *,
+        app_hint: str = "",
+        confirmed: bool = False,
+    ) -> tuple[bool, str, list[str]]:
+        """Execute grounded UI steps safely via Win32 helpers without touching caption chrome."""
+        from .tools.desktop_input_control import (
+            DesktopInputControlTool,
+            _ensure_dpi_aware,
+            send_hotkey,
+            send_unicode_text,
+        )
+
+        _ensure_dpi_aware()
+        input_tool = DesktopInputControlTool()
+        trace: list[str] = []
+
+        target_app = app_hint
+        if target_app and target_app in APP_CATALOG:
+            cfg = APP_CATALOG[target_app]
+            win = find_matching_window(
+                aliases=cfg.get("aliases", []),
+                focus_titles=cfg.get("focus_titles", []),
+                process_names=cfg.get("process_names", []),
+                target_name=target_app,
+            )
+            if win:
+                bring_window_to_front(win["hwnd"], maximize=bool(win.get("is_minimized")))
+                time.sleep(0.18)
+
+        win_ctx = get_active_window_context(prefer_non_vortex=True)
+        wL, wT, wR, wB = win_ctx.get("rect") or [0, 0, 1920, 1080]
+        wW = max(1, wR - wL)
+        wH = max(1, wB - wT)
+
+        for step in steps:
+            stype = str(step.get("type") or "").lower()
+            if stype == "focus_app":
+                app_name = str(step.get("app") or target_app).lower()
+                if app_name in APP_CATALOG:
+                    cfg = APP_CATALOG[app_name]
+                    w = find_matching_window(
+                        aliases=cfg.get("aliases", []),
+                        focus_titles=cfg.get("focus_titles", []),
+                        process_names=cfg.get("process_names", []),
+                        target_name=app_name,
+                    )
+                    if w:
+                        bring_window_to_front(w["hwnd"], maximize=bool(w.get("is_minimized")))
+                        time.sleep(0.20)
+                        trace.append(f"focused {app_name}")
+            elif stype in {"click_control", "click_point"}:
+                name = str(step.get("name") or step.get("label") or "").strip()
+                hit = input_tool._find_uia_element_center(name) if name else None
+                if hit is None and step.get("fallback_ocr"):
+                    hit = input_tool._find_ocr_target_center(str(step["fallback_ocr"]))
+                if hit is not None:
+                    cx, cy, el_lbl = hit
+                elif "rel_x" in step and "rel_y" in step:
+                    cx = int(wL + float(step["rel_x"]) * wW)
+                    cy = int(wT + float(step["rel_y"]) * wH)
+                    el_lbl = name or "learned point"
+                    if cy <= wT + 38:
+                        return False, "Skipped clicking top window title bar for safety.", trace
+                elif "x" in step and "y" in step:
+                    cx, cy = int(step["x"]), int(step["y"])
+                    el_lbl = name or f"({cx},{cy})"
+                    if cy <= wT + 38:
+                        return False, "Skipped clicking top window title bar for safety.", trace
+                else:
+                    return False, f"Could not locate UI target '{name}' on screen.", trace
+                ctypes.windll.user32.SetCursorPos(cx, cy)
+                time.sleep(0.04)
+                input_tool._mouse_click_here("left")
+                time.sleep(0.15)
+                trace.append(f"clicked '{el_lbl}' at ({cx}, {cy})")
+            elif stype in {"hotkey", "key"}:
+                keys = [str(k).lower() for k in (step.get("keys") or []) if str(k).strip()]
+                if keys:
+                    if keys == ["enter"] and not confirmed:
+                        trace.append("skipped Enter (confirmation required)")
+                        continue
+                    send_hotkey(*keys)
+                    time.sleep(0.12)
+                    trace.append(f"pressed {'+'.join(keys)}")
+            elif stype in {"type_text", "type"}:
+                txt = str(step.get("text") or "")
+                if txt:
+                    send_unicode_text(txt)
+                    time.sleep(0.08)
+                    trace.append(f"typed '{txt[:30]}'")
+            elif stype == "wait":
+                time.sleep(max(0.05, min(1.2, float(step.get("seconds") or 0.2))))
+
+        invalidate_screen_cache()
+        return True, ("; ".join(trace) if trace else "Executed learned workflow."), trace
+
+    def try_autonomous_resolve(
+        self,
+        *,
+        goal: str,
+        llm_generate_fn: Callable[[str, str], str] | None = None,
+    ) -> dict:
+        """
+        Try (1) saved learned procedure, then (2) live full-screen scan + LLM/heuristic resolution.
+        Returns {'status': 'done'|'teach'|'skip', 'summary': ..., 'steps': ..., 'snap': ..., 'teach_pending': ...}
+        """
+        snap = scan_actionable_screen(include_ocr=True, include_vision=bool(getattr(settings, "VORTEX_VISION_MODEL", "")))
+        win = snap.get("window") or {}
+        app = win.get("app") or "active_window"
+
+        # 1. Check self-learned playbooks first
+        learned = self.store.find_best_match(goal, app_hint=app)
+        if learned:
+            ok, msg, _trace = self.execute_steps(learned.steps, app_hint=learned.app, confirmed=False)
+            self.store.record_outcome(learned.id, succeeded=ok)
+            if ok:
+                return {
+                    "status": "done",
+                    "summary": f"Used learned procedure '{learned.trigger}' on {learned.app}: {msg}.",
+                    "steps": learned.steps,
+                    "snap": snap,
+                    "learned_used": learned.to_dict(),
+                }
+
+        # 2. Ask LLM Planner to ground action directly in scanned UIA boxes + OCR
+        controls = snap.get("controls") or []
+        if llm_generate_fn is not None and (controls or snap.get("ocr_text")):
+            ctrl_lines = "\n".join(
+                f"{idx + 1}. [{c['type']}] \"{c['name']}\" at ({c['x']},{c['y']})"
+                for idx, c in enumerate(controls[:25])
+            )
+            sys_p = (
+                "You are VORTEX's screen action planner. Given the active window, numbered UI controls, and visible text, "
+                "decide if you can confidently execute the user's UI task with safe steps (WITHOUT ever guessing Close/X buttons). "
+                "Return ONLY JSON: "
+                '{"confident": true, "steps": [{"type":"click_control","name":"...","rel_x":0.5,"rel_y":0.5,"fallback_ocr":"..."}], "learn_trigger": "short trigger phrase"} '
+                "OR if ambiguous/uncertain: "
+                '{"confident": false, "question": "Ask the user where to click or how to do it concisely", "candidate_indices": [1,2]}.'
+            )
+            user_p = (
+                f"Active App: {app} | Window: {win.get('title')}\n"
+                f"User Goal: {goal}\n"
+                f"UI Controls:\n{ctrl_lines or '(none detected)'}\n"
+                f"Screen OCR snippet:\n{(snap.get('ocr_text') or '')[:900]}"
+            )
+            try:
+                raw = llm_generate_fn(sys_p, user_p)
+                m = re.search(r"\{.*\}", raw or "", re.DOTALL)
+                if m:
+                    plan = json.loads(m.group(0))
+                    if plan.get("confident") and isinstance(plan.get("steps"), list) and plan["steps"]:
+                        ok, msg, _trace = self.execute_steps(plan["steps"][:4], app_hint=app, confirmed=False)
+                        if ok:
+                            try:
+                                self.store.save_procedure(
+                                    app=app,
+                                    trigger=str(plan.get("learn_trigger") or goal)[:80],
+                                    description=f"Auto-learned on {app}: {goal[:100]}",
+                                    steps=plan["steps"][:4],
+                                    source="self_discovered",
+                                )
+                            except Exception:
+                                pass
+                            return {
+                                "status": "done",
+                                "summary": f"Scanned {win.get('title') or app} and completed action: {msg}. (Saved to learned skills!)",
+                                "steps": plan["steps"][:4],
+                                "snap": snap,
+                            }
+            except Exception:
+                pass
+
+        # 3. Uncertain — prepare interactive Teach prompt + visual numbered screen rings
+        teach_payload = self.build_teach_prompt(goal=goal, snap=snap)
+        return {
+            "status": "teach",
+            "summary": f"Not completely sure where to act on '{win.get('title') or app}'. Highlighted candidates on screen for learning.",
+            "snap": snap,
+            "teach_pending": teach_payload,
+        }
+
+    def apply_teach_click(
+        self,
+        *,
+        x: int,
+        y: int,
+        goal: str,
+        label: str = "",
+        execute_now: bool = True,
+        confirmed: bool = False,
+    ) -> dict:
+        """Record a user-pointed screen click into permanent learned procedures and optionally click it."""
+        info = describe_element_at_point(x, y)
+        app = info["app"]
+        ctrl_name = label.strip() or info["control_name"] or f"Button at ({info['rel_x']}, {info['rel_y']})"
+        step = {
+            "type": "click_control",
+            "name": ctrl_name if info["control_name"] else "",
+            "fallback_ocr": label.strip() or info["control_name"] or "",
+            "rel_x": info["rel_x"],
+            "rel_y": info["rel_y"],
+            "x": int(x),
+            "y": int(y),
+        }
+        proc = self.store.save_procedure(
+            app=app,
+            trigger=goal or f"click {ctrl_name}",
+            description=f"User showed '{ctrl_name}' on {app} ({info['window_title'][:40]})",
+            steps=[step],
+            source="user_taught_click",
+        )
+        exec_msg = ""
+        if execute_now:
+            ok, msg, _ = self.execute_steps([step], app_hint=app, confirmed=confirmed)
+            exec_msg = msg if ok else f"Saved, though immediate click skipped: {msg}"
+        return {
+            "ok": True,
+            "procedure": proc.to_dict(),
+            "element": info,
+            "executed": bool(execute_now),
+            "summary": f"Learned '{ctrl_name}' for {app} ({proc.success_count}x). {exec_msg}".strip(),
+        }
+
+    def parse_verbal_teach(self, *, text: str, pending_teach: dict) -> tuple[list[dict], str] | None:
+        """Turn user's verbal/typed instructions (e.g. '#2', 'click Send', 'Ctrl+F, type Rahul, Enter') into learned steps."""
+        raw = " ".join((text or "").strip().split())
+        low = raw.lower()
+        candidates = pending_teach.get("candidates") or []
+
+        # Case 1: User picked a numbered ring (#1, 2, option 2, click 2)
+        num_m = re.match(r"^(?:option\s+|number\s+|click\s+|use\s+)?#?(\d)\b", low)
+        if num_m:
+            idx = int(num_m.group(1))
+            chosen = next((c for c in candidates if int(c.get("index", 0)) == idx), None)
+            if chosen:
+                step = {
+                    "type": "click_control",
+                    "name": chosen["label"],
+                    "fallback_ocr": chosen["label"],
+                    "rel_x": float(chosen.get("rel_x", 0.5)),
+                    "rel_y": float(chosen.get("rel_y", 0.5)),
+                    "x": int(chosen["x"]),
+                    "y": int(chosen["y"]),
+                }
+                return [step], f"candidate #{idx} ({chosen['label']})"
+
+        # Case 2: Multi-step sequence separated by comma / 'then' / 'and'
+        clauses = [c.strip() for c in re.split(r"\s*(?:,|;|->|\bthen\b|\band then\b)\s*", raw, flags=re.IGNORECASE) if c.strip()]
+        steps: list[dict] = []
+        for cl in clauses[:6]:
+            cl_low = cl.lower()
+            if cl_low in {"enter", "press enter", "hit enter"}:
+                steps.append({"type": "key", "keys": ["enter"]})
+            elif cl_low.startswith(("press ", "hotkey ")):
+                keys = [k.strip().lower() for k in re.split(r"[\s+]+", cl_low.split(" ", 1)[1]) if k.strip()]
+                if keys:
+                    steps.append({"type": "hotkey", "keys": keys})
+            elif "ctrl+" in cl_low:
+                keys = [k.strip().lower() for k in re.search(r"((?:ctrl|alt|shift)\+[a-z0-9]+)", cl_low).group(1).split("+")]
+                steps.append({"type": "hotkey", "keys": keys})
+            elif re.match(r"^(?:type|write)\s+", cl_low):
+                payload = re.sub(r"^(?:type|write)\s+", "", cl, flags=re.IGNORECASE).strip(" \"'")
+                if payload:
+                    steps.append({"type": "type_text", "text": payload})
+            else:
+                target = re.sub(r"^(?:click|tap|select|hit|choose)\s+(?:on\s+|the\s+)?", "", cl, flags=re.IGNORECASE).strip(" \"'")
+                target = re.sub(r"\b(?:button|icon|tab|box|field)\b", "", target, flags=re.IGNORECASE).strip()
+                if target:
+                    matched_cand = next((c for c in candidates if target.lower() in str(c.get("label") or "").lower()), None)
+                    step = {
+                        "type": "click_control",
+                        "name": matched_cand["label"] if matched_cand else target,
+                        "fallback_ocr": target,
+                    }
+                    if matched_cand:
+                        step["rel_x"] = float(matched_cand.get("rel_x", 0.5))
+                        step["rel_y"] = float(matched_cand.get("rel_y", 0.5))
+                    steps.append(step)
+
+        if steps:
+            return steps, raw
+        return None
+
+
+_skill_store: AdaptiveSkillStore | None = None
+_agent_lock = threading.Lock()
+
+
+def get_learned_skill_store() -> AdaptiveSkillStore:
+    global _skill_store
+    if _skill_store is None:
+        with _agent_lock:
+            if _skill_store is None:
+                _skill_store = AdaptiveSkillStore()
+    return _skill_store

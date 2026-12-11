@@ -172,8 +172,18 @@ class ToolRegistry:
             any(tok in lowered for tok in ("chat", "send", "message", "reply", "text "))
             or bool(re.search(r"\bopen\s+.+\s+on\s+whatsapp\b", lowered))
         )
+        wants_adaptive_ui = any(
+            tok in lowered
+            for tok in ("send message", "send a message", "send this message", "where do i click", "how do i send", "learn how to")
+        ) or bool(
+            re.search(
+                r"\b(?:send|reply)\s+(?:a\s+|the\s+|this\s+)?(?:message|msg|text|reply|chat)\b|\bsend\s+(?!me\b).+\s+(?:on|in)\s+(?:whatsapp|telegram|discord|slack|teams|chrome|edge|browser)\b",
+                lowered,
+            )
+        )
         wants_desktop_input = bool(
             wants_whatsapp_chat
+            or wants_adaptive_ui
             or re.search(
                 r"\b(?:type|write|paste|clipboard|backspace|click|double[\s-]?click|right[\s-]?click|middle[\s-]?click|left[\s-]?click|move\s+(?:the\s+)?mouse|scroll\s+(?:down|up|left|right)|press\s+|hit\s+|tap\s+|hotkey|shortcut|select all|undo|redo|save file|save this|find on page|zoom in|zoom out|reopen tab|next tab|previous tab|go back|go forward|alt[\s+]tab|alt[\s+]f4|delete line|delete word|clear all|delete from|last character)\b",
                 lowered,
@@ -479,7 +489,11 @@ class ToolRegistry:
 
     def _run_tool_guarded(self, tool_name: str, query: str, *, confirmed: bool = False, llm_generate_fn=None) -> ToolResult:
         tool = getattr(self, tool_name)
-        runner = (lambda q: tool.run(q, llm_generate_fn=llm_generate_fn)) if tool_name == "visual_sketch" else tool.run
+        runner = (
+            (lambda q: tool.run(q, llm_generate_fn=llm_generate_fn))
+            if tool_name in {"visual_sketch", "desktop_input_control"}
+            else tool.run
+        )
         outcome = self.executor.execute(
             ToolExecutionRequest(tool_name=tool_name, query=query),
             runner,

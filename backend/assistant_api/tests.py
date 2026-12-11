@@ -142,7 +142,7 @@ class SecurityGuardianAndAPITests(TestCase):
             health = self.client.get("/api/health/")
             self.assertEqual(health.status_code, 200)
             self.assertEqual(health.json()["status"], "ok")
-            self.assertEqual(health.json()["api_version"], 8)
+            self.assertEqual(health.json()["api_version"], 9)
 
             status_res = self.client.get("/api/security/status/")
             self.assertEqual(status_res.status_code, 200)
@@ -1563,6 +1563,303 @@ class AdvancedUpgradeTests(TestCase):
             self.assertTrue(res_send.data[0]["message_sent"])
             mk_type.assert_any_call("Rahul")
             mk_type.assert_any_call("hello")
+
+    def test_adaptive_skill_store_persistence_matching_redaction_and_safety(self) -> None:
+        from assistant_api.adaptive_screen_agent import AdaptiveSkillStore
+        from assistant_api.workspace_features import SkillLibrary
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            skill_lib = SkillLibrary(data_dir=tmp_path)
+            with patch("assistant_api.adaptive_screen_agent.get_skill_library", return_value=skill_lib):
+                store = AdaptiveSkillStore(data_dir=tmp_path)
+
+                saved = store.save_procedure(
+                    app="Slack",
+                    trigger="send quick status update",
+                    description="Send with api_key=sk-secret99999999 token inside",
+                    steps=[
+                        {"type": "click_control", "name": "Message Input"},
+                        {"type": "type_text", "text": "Deploying now"},
+                        {"type": "key", "keys": ["enter"]},
+                    ],
+                    source="user_taught_text",
+                )
+                self.assertNotIn("sk-secret", saved.description)
+                self.assertIn("[REDACTED]", saved.description)
+                self.assertTrue(any("slack send quick status update" in s.get("name", "").lower() for s in skill_lib.list_skills()))
+
+                with self.assertRaises(ValueError):
+                    store.save_procedure(
+                        app="Terminal",
+                        trigger="wipe disk",
+                        description="bad",
+                        steps=[{"type": "type_text", "text": "rm -rf /"}],
+                    )
+
+                reloaded = AdaptiveSkillStore(data_dir=tmp_path)
+                matched = reloaded.find_best_match("send quick status update", app_hint="Slack")
+                self.assertIsNotNone(matched)
+                self.assertEqual(matched.id, saved.id)
+
+                reloaded.record_outcome(saved.id, succeeded=True)
+                self.assertEqual(reloaded.list_procedures()[0]["success_count"], 2)
+                self.assertTrue(reloaded.delete_procedure(saved.id))
+                self.assertEqual(reloaded.list_procedures(), [])
+
+    def test_adaptive_screen_agent_self_discovery_and_teach_fallback(self) -> None:
+        from assistant_api.adaptive_screen_agent import AdaptiveScreenAgent, AdaptiveSkillStore
+        from assistant_api.workspace_features import SkillLibrary
+
+        fake_snap = {
+            "window": {"hwnd": 777, "title": "Slack - Engineering", "app": "Slack", "rect": [0, 0, 1600, 900]},
+            "controls": [
+                {"name": "New Message", "type": "Button", "x": 140, "y": 180, "w": 120, "h": 34, "rel_x": 0.0875, "rel_y": 0.2},
+                {"name": "Send", "type": "Button", "x": 1460, "y": 820, "w": 76, "h": 32, "rel_x": 0.9125, "rel_y": 0.9111},
+            ],
+            "ocr_words": [
+                {"text": "Engineering", "x": 100, "y": 80, "w": 95, "h": 20},
+                {"text": "Draft", "x": 310, "y": 820, "w": 55, "h": 18},
+            ],
+            "ocr_text": "Engineering\nDraft",
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            skill_lib = SkillLibrary(data_dir=tmp_path)
+            with patch("assistant_api.adaptive_screen_agent.get_skill_library", return_value=skill_lib):
+                store = AdaptiveSkillStore(data_dir=tmp_path)
+                agent = AdaptiveScreenAgent(store=store)
+
+                with (
+                    patch("assistant_api.adaptive_screen_agent.scan_actionable_screen", return_value=fake_snap),
+                    patch("assistant_api.adaptive_screen_agent.get_active_window_context", return_value=fake_snap["window"]),
+                    patch("assistant_api.adaptive_screen_agent.ctypes.windll.user32.SetCursorPos") as mk_cursor,
+                    patch.object(DesktopInputControlTool, "_mouse_click_here") as mk_click,
+                    patch.object(DesktopInputControlTool, "_find_uia_element_center", return_value=(1460, 820, "Send")),
+                    patch.object(DesktopInputControlTool, "_find_ocr_target_center", return_value=None),
+                    patch("assistant_api.adaptive_screen_agent.bring_window_to_front", return_value=(False, True)),
+                    patch("assistant_api.adaptive_screen_agent.find_matching_window", return_value={"hwnd": 777, "title": "Slack - Engineering"}),
+                ):
+                    # 1) Autonomous planner succeeds and auto-saves procedure as self_discovered
+                    llm_plan = json.dumps({
+                        "confident": True,
+                        "steps": [{"type": "click_control", "name": "Send", "rel_x": 0.9125, "rel_y": 0.9111}],
+                        "learn_trigger": "click send icon",
+                    })
+                    res_auto = agent.try_autonomous_resolve(
+                        goal="click the send icon in Slack",
+                        llm_generate_fn=lambda _sys, _usr: llm_plan,
+                    )
+                    self.assertEqual(res_auto["status"], "done")
+                    procs = store.list_procedures()
+                    self.assertEqual(len(procs), 1)
+                    self.assertEqual(procs[0]["source"], "self_discovered")
+                    mk_cursor.assert_called()
+                    mk_click.assert_called()
+
+                    # 2) Uncertain task generates clickable candidates + numbered teach prompt
+                    fresh_dir = tmp_path / "fresh"
+                    fresh_dir.mkdir(parents=True, exist_ok=True)
+                    agent_fresh = AdaptiveScreenAgent(store=AdaptiveSkillStore(data_dir=fresh_dir))
+                    res_uncertain = agent_fresh.try_autonomous_resolve(
+                        goal="approve billing invoice",
+                        llm_generate_fn=lambda _sys, _usr: json.dumps({"confident": False, "question": "Where should I click?"}),
+                    )
+                    self.assertEqual(res_uncertain["status"], "teach")
+                    teach = res_uncertain["teach_pending"]
+                    self.assertEqual(teach["app"], "Slack")
+                    self.assertEqual(len(teach["candidates"]), 4)
+                    self.assertEqual(teach["annotations"][0]["label"], "#1 New Message")
+
+                    # 3) Verbal teach parses candidate choice and compound explanation
+                    choice = agent_fresh.parse_verbal_teach(text="1", pending_teach=teach)
+                    self.assertIsNotNone(choice)
+                    self.assertEqual(choice[0][0]["name"], "New Message")
+
+                    verbal = agent_fresh.parse_verbal_teach(
+                        text="click Draft then type LGTM then press enter",
+                        pending_teach=teach,
+                    )
+                    self.assertIsNotNone(verbal)
+                    self.assertEqual([s["type"] for s in verbal[0]], ["click_control", "type_text", "key"])
+
+                    # 4) Screen-click teach stores relative + control target permanently
+                    with patch(
+                        "assistant_api.adaptive_screen_agent.describe_element_at_point",
+                        return_value={
+                            "x": 1460,
+                            "y": 820,
+                            "rel_x": 0.91,
+                            "rel_y": 0.91,
+                            "control_name": "Send",
+                            "control_type": "Button",
+                            "app": "Slack",
+                            "window_title": "Slack - Engineering",
+                        },
+                    ):
+                        res_click = agent_fresh.apply_teach_click(
+                            x=1460,
+                            y=820,
+                            goal="approve billing invoice",
+                            execute_now=True,
+                        )
+                        self.assertTrue(res_click["ok"])
+                        self.assertEqual(res_click["procedure"]["source"], "user_taught_click")
+
+    @override_settings(VORTEX_SECURITY_ENABLED=False, VORTEX_TOOLS_ENABLED=True, VORTEX_SCREEN_OBSERVER_ENABLED=True)
+    def test_passive_screen_context_and_teach_reply_in_assistant_service(self) -> None:
+        from assistant_api.adaptive_screen_agent import AdaptiveSkillStore
+        from assistant_api.services import PromptIntentProfile, ResponseLanguageProfile
+        from assistant_api.tools.base import ToolResult
+        from assistant_api.workspace_features import SkillLibrary
+
+        svc = AssistantService()
+        svc.provider = None
+
+        with (
+            patch("assistant_api.adaptive_screen_agent.get_active_window_context", return_value={"app": "Notion", "title": "Roadmap"}),
+            patch("assistant_api.adaptive_screen_agent.scan_actionable_screen", return_value={
+                "window": {"app": "Notion", "title": "Roadmap"},
+                "ocr_text": "Q4 Launch Checklist",
+                "controls": [{"name": "Share", "type": "Button"}],
+            }) as mk_scan,
+        ):
+            fast_snap = svc._collect_passive_screen_context("hello", PromptIntentProfile("greeting"), [])
+            self.assertEqual(fast_snap["ocr_text"], "")
+            mk_scan.assert_not_called()
+
+            screen_snap = svc._collect_passive_screen_context("click share button", PromptIntentProfile("general"), ["desktop_input_control"])
+            self.assertEqual(screen_snap["ocr_text"], "Q4 Launch Checklist")
+            mk_scan.assert_called_once()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            skill_lib = SkillLibrary(data_dir=tmp_path)
+            with patch("assistant_api.adaptive_screen_agent.get_skill_library", return_value=skill_lib):
+                store = AdaptiveSkillStore(data_dir=tmp_path)
+                teach_res = ToolResult(
+                    name="desktop_input_control",
+                    success=True,
+                    summary="Need help",
+                    data=[{
+                        "needs_learning": True,
+                        "teach_pending": {
+                            "goal": "send message on slack",
+                            "app": "Slack",
+                            "candidates": [{"index": 1, "label": "Send", "x": 900, "y": 700, "rel_x": 0.9, "rel_y": 0.85}],
+                            "annotations": [],
+                            "created_at": time.time(),
+                        },
+                    }],
+                )
+                captured = svc._capture_pending_teach(user_id="test-u", tool_results=[teach_res])
+                self.assertIsNotNone(captured)
+                with patch("assistant_api.adaptive_screen_agent.get_learned_skill_store", return_value=store):
+                    reply = svc._handle_teach_reply(
+                        "1",
+                        "1",
+                        user_id="test-u",
+                        language_profile=ResponseLanguageProfile("english", False),
+                    )
+                    self.assertIsNotNone(reply)
+                    # "send message on slack" must still pause at Phase1Policy confirmation before clicking Send!
+                    self.assertEqual(reply.source, "policy_confirmation")
+                    self.assertIsNotNone(reply.confirmation_pending)
+                    self.assertEqual(len(store.list_procedures()), 1)
+
+            # Cancel clears pending teach cleanly
+            svc._capture_pending_teach(
+                user_id="test-u",
+                tool_results=[ToolResult(
+                    name="desktop_input_control",
+                    success=True,
+                    summary="Need help",
+                    data=[{"needs_learning": True, "teach_pending": {"goal": "click x", "created_at": time.time()}}],
+                )],
+            )
+            cancel_reply = svc._handle_teach_reply(
+                "skip",
+                "skip",
+                user_id="test-u",
+                language_profile=ResponseLanguageProfile("english", False),
+            )
+            self.assertEqual(cancel_reply.source, "teach_cancelled")
+
+    @override_settings(VORTEX_SECURITY_ENABLED=False, VORTEX_TOOLS_ENABLED=True)
+    def test_teach_click_and_learned_procedures_api_endpoints(self) -> None:
+        from assistant_api.adaptive_screen_agent import AdaptiveSkillStore
+        from assistant_api.models import Conversation
+        from assistant_api.workspace_features import SkillLibrary
+
+        client = APIClient()
+        health = client.get("/api/health/")
+        self.assertEqual(health.status_code, 200)
+        self.assertEqual(health.data["api_version"], 9)
+
+        conv = Conversation.objects.create(title="Teach Session", user_id="local-user")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            skill_lib = SkillLibrary(data_dir=tmp_path)
+            with patch("assistant_api.adaptive_screen_agent.get_skill_library", return_value=skill_lib):
+                store = AdaptiveSkillStore(data_dir=tmp_path)
+                with (
+                    patch("assistant_api.adaptive_screen_agent.get_learned_skill_store", return_value=store),
+                    patch("assistant_api.adaptive_screen_agent.get_active_window_context", return_value={"app": "Notion", "title": "Notion - Notes", "rect": [0, 0, 1280, 840]}),
+                    patch(
+                        "assistant_api.adaptive_screen_agent.describe_element_at_point",
+                        return_value={
+                            "x": 512,
+                            "y": 420,
+                            "rel_x": 0.4,
+                            "rel_y": 0.5,
+                            "control_name": "Save Draft",
+                            "control_type": "Button",
+                            "app": "Notion",
+                            "window_title": "Notion - Notes",
+                        },
+                    ),
+                    patch("assistant_api.adaptive_screen_agent.ctypes.windll.user32.SetCursorPos"),
+                    patch.object(DesktopInputControlTool, "_mouse_click_here") as mk_click,
+                    patch.object(DesktopInputControlTool, "_find_uia_element_center", return_value=(512, 420, "Save Draft")),
+                    patch.object(DesktopInputControlTool, "_find_ocr_target_center", return_value=None),
+                    patch("assistant_api.adaptive_screen_agent.bring_window_to_front", return_value=(False, True)),
+                    patch("assistant_api.adaptive_screen_agent.find_matching_window", return_value={"hwnd": 88, "title": "Notion - Notes"}),
+                ):
+                    res = client.post(
+                        "/api/screen/teach-click/",
+                        data={"x": 512, "y": 420, "goal": "save draft note", "conversation_id": conv.id, "execute_now": True},
+                        format="json",
+                    )
+                    self.assertEqual(res.status_code, 200)
+                    self.assertTrue(res.data["ok"])
+                    self.assertEqual(res.data["procedure"]["app"], "notion")
+                    self.assertIsNotNone(res.data["assistant_message"])
+                    mk_click.assert_called()
+
+                    # Policy gate prevents auto-click when taught goal implies sending
+                    mk_click.reset_mock()
+                    res_send = client.post(
+                        "/api/screen/teach-click/",
+                        data={"x": 920, "y": 780, "goal": "send message on slack", "execute_now": True},
+                        format="json",
+                    )
+                    self.assertEqual(res_send.status_code, 200)
+                    self.assertFalse(res_send.data["executed"])
+                    mk_click.assert_not_called()
+
+                    listed = client.get("/api/procedures/")
+                    self.assertEqual(listed.status_code, 200)
+                    self.assertEqual(len(listed.data["procedures"]), 2)
+
+                    proc_id = listed.data["procedures"][0]["id"]
+                    deleted = client.delete(f"/api/procedures/?id={proc_id}")
+                    self.assertEqual(deleted.status_code, 200)
+                    self.assertTrue(deleted.data["ok"])
+
+                    deleted_again = client.delete(f"/api/procedures/?id={proc_id}")
+                    self.assertEqual(deleted_again.status_code, 404)
+
 
 
 

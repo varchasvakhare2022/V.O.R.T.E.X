@@ -139,8 +139,9 @@ Tool behavior:
 - If a tool result contains current market, web, or reference data, do not claim you lack real-time access.
 
 Desktop assistant rules:
-- Your real on-device capabilities are: opening/closing/minimizing/maximizing Windows apps, clicking/typing/scrolling/hotkeys, reading the active screen via OCR/vision, checking live battery/RAM/CPU/disk/windows, web/Wikipedia search, saving/recalling memory notes & reminders, 24/7 Face Guard auto-lock, and natural voice/text chat. Never claim capabilities you don't have (like sending emails, texts, or WhatsApp messages).
-- Do not claim you opened apps, changed files, or executed system actions unless a trusted tool result explicitly confirms it.
+- Your real on-device capabilities are: opening/closing/minimizing/maximizing Windows apps, clicking/typing/scrolling/hotkeys, scanning the active screen via OCR/UI Automation/vision, self-learning user workflows (`SKILL.md` & taught UI steps), WhatsApp chat search/messaging behind confirmation safety, checking live battery/RAM/CPU/disk/windows, web/Wikipedia search, saving/recalling memory notes & reminders, 24/7 Face Guard auto-lock, and natural voice/text chat.
+- Always check whether the ACTIVE SCREEN CONTEXT block relates to the user's request: use it naturally when relevant (errors, chats, buttons, open apps), and ignore it cleanly when unrelated.
+- Do not claim you opened apps, changed files, clicked controls, or sent messages unless a trusted tool result or user-confirmed learned procedure explicitly confirms it.
 - Distinguish clearly between what exists now and what would require implementation.
 
 Safety:
@@ -158,6 +159,7 @@ class AssistantReply:
     retrieved_memories: list[RetrievedMemory]
     tool_results: list[ToolResult]
     confirmation_pending: dict | None = None
+    teach_pending: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -372,6 +374,7 @@ class AssistantService:
         self.system_prompt = VORTEX_SYSTEM_PROMPT
         self._pending_lock = threading.Lock()
         self._pending_actions: dict[str, dict] = {}
+        self._pending_teach: dict[str, dict] = {}
 
     @staticmethod
     def _resolve_pronoun_command(normalized: str, history: Iterable[dict[str, str]]) -> str:
@@ -420,6 +423,10 @@ class AssistantService:
         if conf_reply is not None:
             return conf_reply, {}
 
+        teach_reply = self._handle_teach_reply(normalized, lowered, user_id=user_id, language_profile=language_profile)
+        if teach_reply is not None:
+            return teach_reply, {}
+
         memory_command_response = self._handle_memory_commands(normalized, lowered)
         if memory_command_response is not None:
             return memory_command_response, {}
@@ -430,6 +437,7 @@ class AssistantService:
 
         preselected_tools = self.tool_registry.choose_tools(normalized)
         is_direct_action = any(name in ACTION_DIRECT_TOOLS for name in preselected_tools)
+        screen_context = self._collect_passive_screen_context(normalized, intent_profile, preselected_tools)
 
         retrieved_memories: list[RetrievedMemory] = []
         if (
@@ -453,6 +461,7 @@ class AssistantService:
             "language_profile": language_profile,
             "intent_profile": intent_profile,
             "retrieved_memories": retrieved_memories,
+            "screen_context": screen_context,
         }
 
     def _finalize_post_tools(
@@ -480,6 +489,32 @@ class AssistantService:
                     retrieved_memories=retrieved_memories,
                     tool_results=tool_results,
                     confirmation_pending=pending_conf,
+                ),
+                {},
+            )
+
+        pending_teach = self._capture_pending_teach(user_id=user_id, tool_results=tool_results)
+        if pending_teach is not None:
+            cands = pending_teach.get("candidates") or []
+            cand_hint = (
+                " Candidates on screen: "
+                + ", ".join(f"#{c['index']} \"{c['label'][:26]}\"" for c in cands[:4])
+                + "."
+                if cands
+                else ""
+            )
+            prompt_msg = (
+                f"I scanned {pending_teach.get('app') or 'your active screen'} (`{pending_teach.get('window_title') or 'screen'}`), "
+                f"and I'd like to learn how to handle '{pending_teach.get('goal')}' accurately.{cand_hint}\n\n"
+                "Click **Teach on Screen** to point directly at the right button/field, or tell me the step (e.g., `#1`, or `Press Ctrl+F, type contact, press Enter`) and I'll save it for next time."
+            )
+            return (
+                AssistantReply(
+                    content=prompt_msg,
+                    source="teach_prompt",
+                    retrieved_memories=retrieved_memories,
+                    tool_results=tool_results,
+                    teach_pending=pending_teach,
                 ),
                 {},
             )
@@ -521,6 +556,7 @@ class AssistantService:
             intent_profile=intent_profile,
             retrieved_memories=retrieved_memories,
             tool_results=tool_results,
+            screen_context=pre.get("screen_context"),
         )
         return None, {
             "normalized": normalized,
@@ -758,6 +794,134 @@ class AssistantService:
                         self._pending_actions[user_id] = entry
                     return entry
         return None
+
+    def _collect_passive_screen_context(
+        self,
+        normalized: str,
+        intent_profile: PromptIntentProfile,
+        preselected_tools: list[str],
+    ) -> dict | None:
+        """
+        Check screen state automatically whenever a command might rely on screen context,
+        leaving trivial instant tools/greetings at <2ms overhead.
+        """
+        try:
+            from .adaptive_screen_agent import get_active_window_context, scan_actionable_screen
+
+            win = get_active_window_context(prefer_non_vortex=True)
+            fast_non_screen_intents = {"empty", "greeting", "acknowledgement", "help", "social_checkin", "identity", "windows_app_capability"}
+            fast_non_screen_tools = {"desktop_app_control", "system_health", "financial_data", "workflow_engine", "workspace_agent", "screen_observer"}
+            if intent_profile.name in fast_non_screen_intents or any(t in fast_non_screen_tools for t in preselected_tools):
+                return {"window": win, "ocr_text": "", "controls": []}
+
+            if not getattr(settings, "VORTEX_SCREEN_OBSERVER_ENABLED", True):
+                return {"window": win, "ocr_text": "", "controls": []}
+
+            snap = scan_actionable_screen(include_ocr=True, include_vision=False, max_age_sec=2.5)
+            return snap
+        except Exception:
+            return None
+
+    def _capture_pending_teach(self, *, user_id: str, tool_results: list[ToolResult]) -> dict | None:
+        for res in tool_results:
+            item = res.data[0] if res.data and isinstance(res.data[0], dict) else {}
+            if item.get("needs_learning") and isinstance(item.get("teach_pending"), dict):
+                entry = dict(item["teach_pending"])
+                entry["created_at"] = float(entry.get("created_at") or time.time())
+                with self._pending_lock:
+                    self._pending_teach[user_id] = entry
+                return entry
+        return None
+
+    def _handle_teach_reply(
+        self,
+        normalized: str,
+        lowered: str,
+        *,
+        user_id: str,
+        language_profile: ResponseLanguageProfile,
+    ) -> AssistantReply | None:
+        with self._pending_lock:
+            entry = self._pending_teach.get(user_id)
+            if entry and (time.time() - float(entry.get("created_at", 0))) > 180.0:
+                self._pending_teach.pop(user_id, None)
+                entry = None
+        if entry is None:
+            return None
+
+        clean = lowered.strip(" .,!?;:\"'")
+        if clean in {"cancel", "skip", "abort", "never mind", "nevermind", "mat karo", "nahi"}:
+            with self._pending_lock:
+                self._pending_teach.pop(user_id, None)
+            return AssistantReply(
+                content="Okay, skipped learning that step.",
+                source="teach_cancelled",
+                retrieved_memories=[],
+                tool_results=[],
+            )
+
+        from .adaptive_screen_agent import AdaptiveScreenAgent
+
+        agent = AdaptiveScreenAgent()
+        parsed = agent.parse_verbal_teach(text=normalized, pending_teach=entry)
+        if parsed is None:
+            return None
+
+        steps, learned_label = parsed
+        with self._pending_lock:
+            self._pending_teach.pop(user_id, None)
+
+        app_name = str(entry.get("app") or "active_window")
+        goal = str(entry.get("goal") or learned_label)
+        try:
+            proc = agent.store.save_procedure(
+                app=app_name,
+                trigger=goal,
+                description=f"User taught '{learned_label}' on {app_name}",
+                steps=steps,
+                source="user_taught_text",
+            )
+        except ValueError as exc:
+            return AssistantReply(
+                content=f"I blocked saving that procedure for safety: {exc}",
+                source="policy_blocked",
+                retrieved_memories=[],
+                tool_results=[],
+            )
+
+        # Gate any risky/send sequence through Phase1Policy before running Enter/send actions
+        pol = self.tool_registry.executor.policy.evaluate(query=f"{goal} {normalized}", tool_name="desktop_input_control")
+        if pol.requires_confirmation:
+            with self._pending_lock:
+                self._pending_actions[user_id] = {
+                    "tool_name": "desktop_input_control",
+                    "query": goal,
+                    "reasons": pol.reasons,
+                    "created_at": time.time(),
+                }
+            return AssistantReply(
+                content=f"Got it — I saved the procedure for '{goal}' on {app_name} (`{learned_label}`). Click Approve or say 'confirm' to execute it now.",
+                source="policy_confirmation",
+                retrieved_memories=[],
+                tool_results=[],
+                confirmation_pending={"tool_name": "desktop_input_control", "query": goal, "reasons": pol.reasons},
+            )
+
+        ok, msg, _trace = agent.execute_steps(steps, app_hint=app_name, confirmed=False)
+        return AssistantReply(
+            content=(
+                f"Learned how to '{goal}' on {app_name} (`{learned_label}`) and executed it: {msg}. Saved permanently ({proc.success_count}x)."
+                if ok
+                else f"Saved '{learned_label}' for {app_name}, though executing right now failed: {msg}."
+            ),
+            source="teach_learned",
+            retrieved_memories=[],
+            tool_results=[],
+        )
+
+    def clear_pending_teach(self, user_id: str = "local-user") -> dict | None:
+        with self._pending_lock:
+            return self._pending_teach.pop(user_id, None)
 
     def _handle_confirmation_reply(
         self,
@@ -1922,6 +2086,7 @@ class AssistantService:
         intent_profile: PromptIntentProfile,
         retrieved_memories: list[RetrievedMemory],
         tool_results: list[ToolResult],
+        screen_context: dict | None = None,
     ) -> str:
         recent_history = list(history)[-8:]
         history_lines = [
@@ -1935,6 +2100,21 @@ class AssistantService:
         tool_block = self._build_tool_context_block(tool_results)
         intent_block = self._build_intent_instruction_block(intent_profile, tool_results)
 
+        screen_lines: list[str] = []
+        if isinstance(screen_context, dict):
+            win = screen_context.get("window") or {}
+            wtitle = str(win.get("title") or "").strip()
+            wapp = str(win.get("app") or "").strip()
+            if wtitle or wapp:
+                screen_lines.append(f"- Active/Previous App: {wapp or 'unknown'} | Window: {wtitle or 'unknown'}")
+            ctrls = [str(c.get("name") or "") for c in (screen_context.get("controls") or [])[:12] if c.get("name")]
+            if ctrls:
+                screen_lines.append(f"- Interactive UI Controls: {', '.join(ctrls)}")
+            ocr_snippet = str(screen_context.get("ocr_text") or "").strip()[:900]
+            if ocr_snippet:
+                screen_lines.append(f"- Visible Screen OCR:\n{ocr_snippet}")
+        screen_block = "\n".join(screen_lines) if screen_lines else "- No screen scan needed for this turn."
+
         return f"""
 SYSTEM:
 You are answering inside the VORTEX desktop product.
@@ -1947,6 +2127,9 @@ SESSION:
 - Target response style: {language_profile.style}
 - Explicit language override present: {"yes" if language_profile.explicit else "no"}
 - Intent classification: {intent_profile.name}
+
+ACTIVE SCREEN CONTEXT (auto-checked — decide yourself if relevant to the user's request):
+{screen_block}
 
 LONG-TERM NOTES:
 {notes_block}

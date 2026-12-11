@@ -223,6 +223,7 @@ export default function DesktopChatPage() {
     retryMessage,
     clearError,
     dismissActivity,
+    submitTeachScreenClick,
     setGlobalSearchQuery,
   } = useChatStore();
 
@@ -802,6 +803,27 @@ export default function DesktopChatPage() {
     return () => unsubscribe?.();
   }, [dismissActivity]);
 
+  useEffect(() => {
+    const unsubscribe = window.vortexDesktop?.onTeachClickResult?.(async (res) => {
+      if (!res || res.cancelled) {
+        await sendPromptRef.current?.("cancel");
+        return;
+      }
+      try {
+        await submitTeachScreenClick({
+          x: res.x,
+          y: res.y,
+          goal: res.goal || "",
+          executeNow: true,
+        });
+        refreshNotes();
+      } catch {
+        // Ignore transient teach click errors
+      }
+    });
+    return () => unsubscribe?.();
+  }, [submitTeachScreenClick, refreshNotes]);
+
   const submit = async () => {
     const trimmed = commandInput.trim();
     if (!trimmed || isSending) return;
@@ -1364,6 +1386,13 @@ export default function DesktopChatPage() {
                     onSpeak={speechSupported ? speakText : null}
                     onConfirmAction={() => sendPrompt("confirm")}
                     onCancelAction={() => sendPrompt("cancel")}
+                    onSelectTeachOption={(choice) => sendPrompt(choice)}
+                    onStartScreenTeach={(pending) =>
+                      window.vortexDesktop?.startTeachPick?.({
+                        goal: pending?.goal || "",
+                        candidates: pending?.candidates || [],
+                      })
+                    }
                     onRetry={() => retryMessage(message.id)}
                   />
                 ))

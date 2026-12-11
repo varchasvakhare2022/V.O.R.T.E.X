@@ -60,6 +60,11 @@ ACTION_TOOLS = {
     "workspace_agent",
 }
 
+LEADING_SPOKEN_FILLER_RE = re.compile(
+    r"^(?:\s*(?:hey|hi|hello|vortex|listen(?:\s+up)?|excuse\s+me|sorry|please|pls|plz|kindly|ok(?:ay)?|alright|yo|bro|buddy|mate|dude|friend|sir|yaar|bhai|sun(?:o|iye)?|acha|accha|well|so|now|just|quickly|can\s+you|could\s+you|would\s+you|will\s+you|help\s+me|go\s+ahead(?:\s+and)?)\b[\s,]*)+",
+    re.IGNORECASE,
+)
+
 
 class ToolRegistry:
     def __init__(self) -> None:
@@ -96,11 +101,16 @@ class ToolRegistry:
             lowered,
         ):
             return True
-        if lowered.endswith("?") and not re.match(
-            r"^\s*(?:can|could|would|will)\s+you\s+(?:open|close|launch|focus|minimize|maximize|check|list|take|what)\b|^\s*(?:what(?:'s|\s+is)\s+on\s+(?:my\s+)?screen|what\s+windows)\b",
-            lowered,
-        ):
-            return True
+        if lowered.endswith("?"):
+            core_q = LEADING_SPOKEN_FILLER_RE.sub("", lowered).strip()
+            if not re.match(
+                r"^(?:open|close|launch|start|focus|minimize|maximize|check|list|take|what(?:'s|\s+is)\s+on\s+(?:my\s+)?screen|what\s+windows)\b",
+                core_q,
+            ) and not re.match(
+                r"^\s*(?:can|could|would|will)\s+you\s+(?:please\s+|just\s+|quickly\s+)?(?:open|close|launch|focus|minimize|maximize|check|list|take|what)\b|^\s*(?:what(?:'s|\s+is)\s+on\s+(?:my\s+)?screen|what\s+windows)\b",
+                lowered,
+            ):
+                return True
         return False
 
     def choose_tools(self, query: str) -> list[str]:
@@ -156,14 +166,15 @@ class ToolRegistry:
             "",
             lowered,
         )
+        core_for_verbs = LEADING_SPOKEN_FILLER_RE.sub("", cleaned_for_verbs).strip()
         has_imperative_open_close = bool(
             re.match(
-                r"^\s*(?:please|pls|kindly|hey(?:\s+vortex)?|ok(?:ay)?|can\s+you|could\s+you|would\s+you|will\s+you|now|just)?[\s,]*(?:open|close|launch|start|run|quit|kill|exit|stop)\b",
-                cleaned_for_verbs,
+                r"^(?:open|close|launch|start|run|quit|kill|exit|stop)\b",
+                core_for_verbs,
             )
             or re.search(
                 r"(?:^|[;,]|\band\s+(?:then\s+)?|\bthen\s+)(?:open|close|launch|start|quit|kill|exit)\b",
-                cleaned_for_verbs,
+                core_for_verbs,
             )
         )
         matches_catalog_app = any(re.search(rf"\b{re.escape(alias)}\b", cleaned_for_verbs) for alias in app_aliases)
@@ -218,8 +229,10 @@ class ToolRegistry:
                 "show open windows",
                 "focus ",
                 "switch to ",
+                "switch back to ",
                 "activate ",
                 "bring up ",
+                "pull up ",
                 "minimize",
                 "minimise",
                 "maximize",

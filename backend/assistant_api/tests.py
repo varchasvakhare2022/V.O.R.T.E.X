@@ -142,7 +142,7 @@ class SecurityGuardianAndAPITests(TestCase):
             health = self.client.get("/api/health/")
             self.assertEqual(health.status_code, 200)
             self.assertEqual(health.json()["status"], "ok")
-            self.assertEqual(health.json()["api_version"], 10)
+            self.assertEqual(health.json()["api_version"], 11)
 
             status_res = self.client.get("/api/security/status/")
             self.assertEqual(status_res.status_code, 200)
@@ -1795,7 +1795,7 @@ class AdvancedUpgradeTests(TestCase):
         client = APIClient()
         health = client.get("/api/health/")
         self.assertEqual(health.status_code, 200)
-        self.assertEqual(health.data["api_version"], 10)
+        self.assertEqual(health.data["api_version"], 11)
 
         conv = Conversation.objects.create(title="Teach Session", user_id="local-user")
         with tempfile.TemporaryDirectory() as tmp:
@@ -1939,6 +1939,60 @@ class AdvancedUpgradeTests(TestCase):
                     self.assertTrue(res_fb.success)
                     self.assertIn("Snapmint", res_fb.summary)
                     mk_click2.assert_called()
+
+    @override_settings(VORTEX_SECURITY_ENABLED=False, VORTEX_TOOLS_ENABLED=True, VORTEX_SCREEN_OBSERVER_ENABLED=True)
+    def test_spoken_filler_prefix_open_whatsapp_routes_fast_without_ocr_or_llm(self) -> None:
+        reg = ToolRegistry()
+        for phrase in (
+            "listen please open WhatsApp",
+            "hey vortex please open Chrome",
+            "can you please open Spotify?",
+            "suno open Antigravity",
+            "bro close Notepad",
+        ):
+            self.assertEqual(reg.choose_tools(phrase), ["desktop_app_control"], msg=phrase)
+
+        svc = AssistantService()
+
+        class _ExplodingProvider:
+            name = "ollama"
+
+            def generate(self, *_args, **_kwargs):
+                raise AssertionError("LLM planner/generation must not run for direct open WhatsApp commands")
+
+            def generate_stream(self, *_args, **_kwargs):
+                raise AssertionError("LLM streaming must not run for direct open WhatsApp commands")
+
+        svc.provider = _ExplodingProvider()
+        with (
+            patch("assistant_api.adaptive_screen_agent.scan_actionable_screen", side_effect=AssertionError("Screen OCR must be skipped for fast open WhatsApp")),
+            patch("assistant_api.tools.desktop_app_control.find_matching_window", return_value=None),
+            patch("assistant_api.tools.desktop_app_control.subprocess.Popen") as mk_popen,
+        ):
+            reply = svc.build_reply(
+                user_text="listen please open WhatsApp",
+                history=(),
+                user_id="local-user",
+                conversation_id=None,
+            )
+            self.assertEqual(reply.source, "tool_direct")
+            self.assertIn("whatsapp", reply.content.lower())
+            mk_popen.assert_called_once()
+
+            # Pronoun follow-up with spoken filler also skips LLM & launches fast
+            mk_popen.reset_mock()
+            with patch("assistant_api.tools.desktop_app_control.find_matching_window", return_value={"hwnd": 999, "title": "WhatsApp"}):
+                with patch("assistant_api.tools.desktop_app_control.bring_window_to_front", return_value=(True, True)) as mk_front:
+                    reply_pronoun = svc.build_reply(
+                        user_text="listen please open it",
+                        history=[{"role": "user", "content": "open WhatsApp"}],
+                        user_id="local-user",
+                        conversation_id=None,
+                    )
+                    self.assertEqual(reply_pronoun.source, "tool_direct")
+                    self.assertIn("whatsapp", reply_pronoun.content.lower())
+                    mk_front.assert_called_once()
+                    mk_popen.assert_not_called()
 
 
 

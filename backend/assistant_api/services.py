@@ -378,9 +378,9 @@ class AssistantService:
 
     @staticmethod
     def _resolve_pronoun_command(normalized: str, history: Iterable[dict[str, str]]) -> str:
-        """Resolve standalone pronoun commands like 'close it' / 'maximize it' using recent conversation."""
+        """Resolve standalone pronoun commands like 'close it' / 'listen open it' using recent conversation."""
         m = re.match(
-            r"^\s*(?P<prefix>(?:please|pls|can\s+you|could\s+you|just|now)?\s*(?:open|close|launch|start|quit|kill|exit|focus|switch\s+to|maximize|maximise|minimize|minimise|restore))\s+(?:it|that|this|this\s+app|that\s+app|that\s+window)\s*[.!?]*$",
+            r"^\s*(?:(?:hey|hi|vortex|listen(?:\s+up)?|please|pls|plz|ok(?:ay)?|bro|suno|can\s+you|could\s+you|just|now)[\s,]+)*(?P<action>open|close|launch|start|quit|kill|exit|focus|switch\s+to|maximize|maximise|minimize|minimise|restore)\s+(?:it|that|this|this\s+app|that\s+app|that\s+window)\s*[.!?]*$",
             normalized,
             re.IGNORECASE,
         )
@@ -399,7 +399,7 @@ class AssistantService:
                 continue
             for alias in app_aliases:
                 if re.search(rf"\b{re.escape(alias)}\b", txt):
-                    return f"{m.group('prefix').strip()} {alias}"
+                    return f"{m.group('action').strip()} {alias}"
         return normalized
 
     def _prepare_reply_pre_tools(

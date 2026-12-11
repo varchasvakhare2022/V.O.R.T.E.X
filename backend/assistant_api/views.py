@@ -124,7 +124,7 @@ class HealthView(APIView):
         return Response(
             {
                 "status": "ok",
-                "api_version": 10,
+                "api_version": 11,
                 "provider": provider,
                 "llm_online": llm_online,
                 "llm_model": llm_model,

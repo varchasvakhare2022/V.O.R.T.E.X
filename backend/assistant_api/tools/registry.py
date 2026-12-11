@@ -168,8 +168,13 @@ class ToolRegistry:
         )
         matches_catalog_app = any(re.search(rf"\b{re.escape(alias)}\b", cleaned_for_verbs) for alias in app_aliases)
 
+        wants_whatsapp_chat = "whatsapp" in lowered and (
+            any(tok in lowered for tok in ("chat", "send", "message", "reply", "text "))
+            or bool(re.search(r"\bopen\s+.+\s+on\s+whatsapp\b", lowered))
+        )
         wants_desktop_input = bool(
-            re.search(
+            wants_whatsapp_chat
+            or re.search(
                 r"\b(?:type|write|paste|clipboard|backspace|click|double[\s-]?click|right[\s-]?click|middle[\s-]?click|left[\s-]?click|move\s+(?:the\s+)?mouse|scroll\s+(?:down|up|left|right)|press\s+|hit\s+|tap\s+|hotkey|shortcut|select all|undo|redo|save file|save this|find on page|zoom in|zoom out|reopen tab|next tab|previous tab|go back|go forward|alt[\s+]tab|alt[\s+]f4|delete line|delete word|clear all|delete from|last character)\b",
                 lowered,
             )
@@ -356,6 +361,7 @@ class ToolRegistry:
         # Do not steal conversational complaints/questions ("I told you to close it, you open it again") or "list open windows"
         wants_desktop_app_control = (
             not is_feedback_or_meta
+            and not wants_whatsapp_chat
             and has_imperative_open_close
             and (
                 matches_catalog_app
@@ -372,6 +378,8 @@ class ToolRegistry:
         )
 
         if not is_feedback_or_meta:
+            if wants_whatsapp_chat:
+                return ["desktop_input_control"]
             if wants_visual_sketch:
                 return ["visual_sketch"]
             if wants_workspace_agent:
@@ -446,6 +454,8 @@ class ToolRegistry:
     def _split_compound_actions(self, query: str) -> list[str]:
         # Keep single queries intact unless they clearly chain 2+ distinct automation actions
         lowered = query.lower().strip()
+        if "whatsapp" in lowered:
+            return []
         if re.search(r"\s+(?:and|then)\s+(?:press|hit)\s+enter\s*$", lowered):
             return []
         if re.search(r"(?:search\s+.+\s+on\s+(?:youtube|google)|youtube\s+and\s+search)", lowered):

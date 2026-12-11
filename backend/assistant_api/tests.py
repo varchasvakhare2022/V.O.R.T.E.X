@@ -1497,6 +1497,74 @@ class AdvancedUpgradeTests(TestCase):
             self.assertFalse(out["accepted"])
             self.assertEqual(out["command"], "")
 
+    def test_click_pronoun_and_chrome_safety_plus_whatsapp_chat_send(self) -> None:
+        from assistant_api.policy import Phase1Policy
+        from assistant_api.tools.desktop_input_control import DesktopInputControlTool
+        from assistant_api.tools.registry import ToolRegistry
+
+        tool = DesktopInputControlTool()
+
+        # 1. 'click on it' / 'click that' must NEVER search UIA or hit 'AppWindow Custom Title Bar' / Close X
+        with (
+            patch.object(tool, "_find_uia_element_center") as mk_uia,
+            patch.object(tool, "_find_ocr_target_center") as mk_ocr,
+            patch.object(tool, "_mouse_click_here") as mk_click,
+        ):
+            res_it = tool.run("click on it")
+            self.assertFalse(res_it.success)
+            self.assertIn("exact button", res_it.summary.lower())
+            mk_uia.assert_not_called()
+            mk_ocr.assert_not_called()
+            mk_click.assert_not_called()
+
+        # 2. UIA search rejects window caption/title-bar JSON even if Powershell somehow returned one
+        with patch(
+            "assistant_api.tools.desktop_input_control.subprocess.run",
+            return_value=type("R", (), {"stdout": '{"name":"AppWindow Custom Title Bar","x":1833,"y":20}'})(),
+        ):
+            self.assertIsNone(tool._find_uia_element_center("Chat"))
+            self.assertIsNone(tool._find_uia_element_center("it"))
+
+        # 3. Routing & intent extraction for WhatsApp chat + send message
+        reg = ToolRegistry()
+        self.assertEqual(reg.choose_tools("open a whatsapp chat and send message"), ["desktop_input_control"])
+        self.assertEqual(reg.choose_tools("open the box diaries on WhatsApp"), ["desktop_input_control"])
+        self.assertEqual(reg._split_compound_actions("open a whatsapp chat with Rahul and send hello"), [])
+
+        self.assertEqual(tool._extract_whatsapp_intent("open a whatsapp chat and send message"), ("", ""))
+        self.assertEqual(tool._extract_whatsapp_intent("open the box diaries on WhatsApp"), ("box diaries", ""))
+        self.assertEqual(tool._extract_whatsapp_intent("open a whatsapp chat with Rahul and send hello"), ("Rahul", "hello"))
+        self.assertEqual(tool._extract_whatsapp_intent("send message hi there to Rahul on WhatsApp"), ("Rahul", "hi there"))
+
+        # Policy confirms before sending WhatsApp message, and executes search+send safely once confirmed
+        pol = Phase1Policy()
+        self.assertTrue(pol.evaluate(query="send hi to Rahul on whatsapp", tool_name="desktop_input_control").requires_confirmation)
+
+        with (
+            patch("assistant_api.tools.desktop_input_control.find_matching_window", return_value={"hwnd": 4242, "title": "WhatsApp"}),
+            patch("assistant_api.tools.desktop_input_control.bring_window_to_front", return_value=(False, True)) as mk_front,
+            patch("assistant_api.tools.desktop_input_control.send_hotkey") as mk_key,
+            patch("assistant_api.tools.desktop_input_control.send_unicode_text") as mk_type,
+            patch.object(tool, "_find_uia_element_center", return_value=None),
+        ):
+            # Missing contact & text safely focuses WhatsApp + search without clicking Close
+            res_ready = tool._handle_whatsapp_action("open a whatsapp chat and send message")
+            self.assertTrue(res_ready.success)
+            self.assertEqual(res_ready.data[0]["action"], "whatsapp_ready")
+            mk_front.assert_called()
+            mk_key.assert_called_with("ctrl", "f")
+
+            # Contact + message opens chat via Ctrl+F -> Down -> Enter -> types message -> Enter
+            mk_key.reset_mock()
+            res_send = tool._handle_whatsapp_action("open a whatsapp chat with Rahul and send hello")
+            self.assertTrue(res_send.success)
+            self.assertEqual(res_send.data[0]["contact"], "Rahul")
+            self.assertEqual(res_send.data[0]["text"], "hello")
+            self.assertTrue(res_send.data[0]["message_sent"])
+            mk_type.assert_any_call("Rahul")
+            mk_type.assert_any_call("hello")
+
+
 
 
 

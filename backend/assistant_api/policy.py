@@ -90,6 +90,9 @@ class Phase1Policy:
             for pattern in HIGH_RISK_AUTOMATION_PATTERNS
             if pattern in lowered
         ]
+        if "whatsapp" in lowered and any(tok in lowered for tok in ("send ", "reply ")):
+            if "send whatsapp" not in confirmation_reasons:
+                confirmation_reasons.append("send whatsapp message")
         if confirmation_reasons and not confirmed:
             return PolicyDecision(
                 allowed=True,

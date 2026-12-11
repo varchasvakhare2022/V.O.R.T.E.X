@@ -11,7 +11,48 @@ from django.conf import settings
 
 from ..policy import Phase1Policy
 from .base import BaseTool, ToolResult
-from .desktop_app_control import APP_CATALOG
+from .desktop_app_control import APP_CATALOG, bring_window_to_front, find_matching_window
+
+
+VAGUE_CLICK_PRONOUNS = {
+    "it",
+    "this",
+    "that",
+    "them",
+    "those",
+    "these",
+    "there",
+    "here",
+    "one",
+    "something",
+    "anything",
+}
+
+CAPTION_CHROME_TERMS = (
+    "appwindow custom title bar",
+    "title bar",
+    "titlebar",
+    "close",
+    "minimize",
+    "minimise",
+    "maximize",
+    "maximise",
+    "restore",
+    "chrome legacy window",
+)
+
+
+def _ensure_dpi_aware() -> None:
+    """Keep SetCursorPos in the same physical pixel coordinate space as UIA & screenshots."""
+    try:
+        user32 = ctypes.windll.user32
+        if hasattr(user32, "SetProcessDpiAwarenessContext"):
+            # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+            user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        else:
+            user32.SetProcessDPIAware()
+    except Exception:
+        pass
 
 
 # Win32 SendInput constants
@@ -275,9 +316,17 @@ class DesktopInputControlTool(BaseTool):
 
         lowered = query.lower().strip()
 
+        # 0. Dedicated WhatsApp chat opening / sending automation (avoids blind clicking titlebars)
+        if "whatsapp" in lowered and (
+            any(tok in lowered for tok in ("chat", "send", "message", "reply", "text "))
+            or re.search(r"\bopen\s+.+\s+on\s+whatsapp\b", lowered)
+        ):
+            return self._handle_whatsapp_action(query)
+
         # 1. Mouse move
         move_match = re.search(r"move\s+(?:the\s+)?mouse\s+(?:to|at)\s+(\d{1,5})[\s,x]+(\d{1,5})", lowered)
         if move_match:
+            _ensure_dpi_aware()
             x, y = int(move_match.group(1)), int(move_match.group(2))
             ctypes.windll.user32.SetCursorPos(x, y)
             return ToolResult(
@@ -399,6 +448,7 @@ class DesktopInputControlTool(BaseTool):
         )
 
     def _handle_click(self, query: str, lowered: str) -> ToolResult:
+        _ensure_dpi_aware()
         click_type = "double" if re.search(r"\bdouble[\s-]?click\b", lowered) else (
             "right" if re.search(r"\bright[\s-]?click\b", lowered) else (
                 "middle" if re.search(r"\bmiddle[\s-]?click\b", lowered) else "left"
@@ -425,8 +475,16 @@ class DesktopInputControlTool(BaseTool):
             query,
             re.IGNORECASE,
         )
-        target = (label_match.group("target").strip(" .,!?\"'") if label_match else "")
-        target = re.sub(r"\b(?:button|link|icon|menu|please|here|now)\b", "", target, flags=re.IGNORECASE).strip()
+        raw_target = (label_match.group("target").strip(" .,!?\"'") if label_match else "")
+        target = re.sub(r"\b(?:button|link|icon|menu|please|here|now)\b", "", raw_target, flags=re.IGNORECASE).strip()
+
+        if raw_target and (target.lower() in VAGUE_CLICK_PRONOUNS or raw_target.lower() in VAGUE_CLICK_PRONOUNS):
+            return ToolResult(
+                name=self.name,
+                success=False,
+                summary="Please tell me the exact button, chat, or text to click (for example, 'click Search' or 'click Rahul').",
+                error="Ambiguous pronoun target ignored to avoid clicking the wrong control or window close button.",
+            )
 
         if not target:
             self._mouse_click_here(click_type)
@@ -486,50 +544,76 @@ class DesktopInputControlTool(BaseTool):
                 time.sleep(0.06)
 
     def _find_uia_element_center(self, target: str) -> tuple[int, int, str] | None:
+        clean_target = (target or "").strip().lower()
+        if not clean_target or clean_target in VAGUE_CLICK_PRONOUNS:
+            return None
+        allow_chrome = any(tok in clean_target for tok in ("close", "minimize", "minimise", "maximize", "maximise", "restore", "title bar", "titlebar"))
         safe_target = target.replace("'", "''")
+        allow_chrome_ps = "$true" if allow_chrome else "$false"
         ps_script = rf"""
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
-$hwnd = [System.IntPtr]::Zero
 $code = @'
 using System;
 using System.Runtime.InteropServices;
 public class WinFg {{
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
 }}
 '@
 Add-Type -TypeDefinition $code -ErrorAction SilentlyContinue
+[WinFg]::SetProcessDPIAware() | Out-Null
 $fg = [WinFg]::GetForegroundWindow()
+$fgTop = 0.0
 $roots = @()
 if ($fg -ne [System.IntPtr]::Zero) {{
-  try {{ $roots += [System.Windows.Automation.AutomationElement]::FromHandle($fg) }} catch {{}}
+  try {{
+    $fgEl = [System.Windows.Automation.AutomationElement]::FromHandle($fg)
+    if ($fgEl) {{
+      $roots += $fgEl
+      $fgTop = $fgEl.Current.BoundingRectangle.Top
+    }}
+  }} catch {{}}
 }}
-$roots += [System.Windows.Automation.AutomationElement]::RootElement
-$needle = '{safe_target}'.ToLower()
-$found = $null
+if ($roots.Count -eq 0) {{ $roots += [System.Windows.Automation.AutomationElement]::RootElement }}
+$needle = '{safe_target}'.ToLower().Trim()
+$allowChrome = {allow_chrome_ps}
+$bestScore = 0
+$bestMatch = $null
 foreach ($root in $roots) {{
   if (-not $root) {{ continue }}
   $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
-  $count = [Math]::Min($all.Count, 500)
+  $count = [Math]::Min($all.Count, 600)
   for ($i = 0; $i -lt $count; $i++) {{
     $el = $all.Item($i)
     $name = $el.Current.Name
     if ([string]::IsNullOrWhiteSpace($name)) {{ continue }}
-    if ($name.ToLower().Contains($needle)) {{
-      $r = $el.Current.BoundingRectangle
-      if ($r.Width -gt 4 -and $r.Height -gt 4 -and -not [double]::IsInfinity($r.Left) -and -not [double]::IsInfinity($r.Top)) {{
-        $cx = [int]($r.Left + $r.Width / 2)
-        $cy = [int]($r.Top + $r.Height / 2)
-        if ($cx -ge 0 -and $cy -ge 0) {{
-          $found = @{{ name = $name; x = $cx; y = $cy }}
-          break
-        }}
-      }}
+    $nlow = $name.ToLower().Trim()
+    $r = $el.Current.BoundingRectangle
+    if ($r.Width -le 4 -or $r.Height -le 4 -or [double]::IsInfinity($r.Left) -or [double]::IsInfinity($r.Top)) {{ continue }}
+    $cx = [int]($r.Left + $r.Width / 2)
+    $cy = [int]($r.Top + $r.Height / 2)
+    if ($cx -lt 0 -or $cy -lt 0) {{ continue }}
+
+    if (-not $allowChrome) {{
+      if ($nlow -match 'title\s*bar|appwindow|chrome legacy window|^close$|^minimize$|^minimise$|^maximize$|^maximise$|^restore$|^system$') {{ continue }}
+      if ($fg -ne [System.IntPtr]::Zero -and -not [double]::IsInfinity($fgTop) -and $cy -le ($fgTop + 36)) {{ continue }}
+    }}
+
+    $score = 0
+    if ($nlow -eq $needle) {{ $score = 100 }}
+    elseif ($nlow -match ('\b' + [regex]::Escape($needle) + '\b')) {{ $score = 75 }}
+    elseif ($needle.Length -ge 3 -and $nlow.Contains($needle)) {{ $score = 45 }}
+
+    if ($score -gt $bestScore) {{
+      $bestScore = $score
+      $bestMatch = @{{ name = $name; x = $cx; y = $cy }}
+      if ($bestScore -ge 100) {{ break }}
     }}
   }}
-  if ($found) {{ break }}
+  if ($bestScore -ge 100) {{ break }}
 }}
-if ($found) {{ $found | ConvertTo-Json -Compress }}
+if ($bestMatch) {{ $bestMatch | ConvertTo-Json -Compress }}
 """
         try:
             res = subprocess.run(
@@ -543,7 +627,10 @@ if ($found) {{ $found | ConvertTo-Json -Compress }}
             if not out:
                 return None
             data = json.loads(out)
-            return int(data["x"]), int(data["y"]), str(data["name"])
+            cx, cy, name = int(data["x"]), int(data["y"]), str(data["name"])
+            if not allow_chrome and any(term in name.lower() for term in CAPTION_CHROME_TERMS):
+                return None
+            return cx, cy, name
         except Exception:
             return None
 
@@ -553,6 +640,8 @@ if ($found) {{ $found | ConvertTo-Json -Compress }}
         from PIL import ImageGrab
         from .screen_observer import run_windows_ocr
 
+        if (target or "").strip().lower() in VAGUE_CLICK_PRONOUNS:
+            return None
         tokens = [t.lower() for t in target.split() if t.strip()]
         if not tokens:
             return None
@@ -706,6 +795,153 @@ if ($found) {{ $found | ConvertTo-Json -Compress }}
             send_hotkey("backspace")
             return ToolResult(name=self.name, success=True, summary="Deleted last character.", data=[{"action": "delete_from_end"}])
         return None
+
+    @staticmethod
+    def _extract_whatsapp_intent(query: str) -> tuple[str, str]:
+        """Extract (contact, message_text) cleanly from natural WhatsApp chat/send commands."""
+        raw = " ".join((query or "").strip().split())
+        contact = ""
+        msg_text = ""
+
+        # Split optional message clause: "... and send <msg>" / "send message <msg> to <contact>" / "send <msg> to <contact>"
+        send_match = re.search(
+            r"(?:\s+(?:and|then)\s+|\s+|^)(?:send|reply)\s+(?:(?:a|the)\s+)?(?:whatsapp\s+|person\s+|personal\s+)?messages?\s*(?:to\s+(?P<to_target>[^:]+?))?(?:\s*[:\-]\s*|\s+(?:that|saying)\s+)?(?P<msg1>.+)?$",
+            raw,
+            re.IGNORECASE,
+        )
+        if send_match:
+            head = raw[: send_match.start()].strip(" ,.")
+            to_target = (send_match.group("to_target") or "").strip(" ,.'\"")
+            cand_msg = (send_match.group("msg1") or "").strip(" ,.'\"")
+            if cand_msg:
+                trailing_to = re.search(r"^(?P<body>.+?)\s+to\s+(?P<who>.+?)(?:\s+on\s+whatsapp)?$", cand_msg, re.IGNORECASE)
+                if trailing_to and not to_target:
+                    cand_msg = trailing_to.group("body").strip(" ,.'\"")
+                    to_target = trailing_to.group("who").strip(" ,.'\"")
+                if not re.match(r"^(?:to\s+.+|message|messages|a\s+message|him|her|them|it)$", cand_msg, re.IGNORECASE):
+                    msg_text = cand_msg
+            if to_target and not contact:
+                cleaned_to = re.sub(r"\s+on\s+whatsapp$", "", to_target, flags=re.IGNORECASE).strip(" ,.'\"")
+                if cleaned_to.lower() not in {"whatsapp", "chat", "person", "someone"}:
+                    contact = cleaned_to
+        else:
+            simpler_send = re.search(
+                r"\s+(?:and|then)\s+send\s+(?P<msg2>.+)$",
+                raw,
+                re.IGNORECASE,
+            )
+            if simpler_send:
+                head = raw[: simpler_send.start()].strip(" ,.")
+                cand = (simpler_send.group("msg2") or "").strip(" ,.'\"")
+                if cand and not re.match(r"^(?:a\s+)?(?:person\s+|personal\s+)?messages?$", cand, re.IGNORECASE):
+                    msg_text = cand
+            else:
+                direct_send_to = re.match(
+                    r"^(?:please\s+|can you\s+)?send\s+(?P<body2>.+?)\s+to\s+(?P<who2>.+?)(?:\s+on\s+whatsapp)?$",
+                    raw,
+                    re.IGNORECASE,
+                )
+                if direct_send_to:
+                    head = ""
+                    msg_text = direct_send_to.group("body2").strip(" ,.'\"")
+                    contact = direct_send_to.group("who2").strip(" ,.'\"")
+                else:
+                    head = raw
+
+        for pat in (
+            r"(?:with|for|to)\s+(?P<c>.+?)(?:\s+on\s+whatsapp)?$",
+            r"open\s+(?:the\s+|a\s+)?(?:whatsapp\s+chat\s+(?:of|with|for)\s+)?(?P<c>.+?)\s+on\s+whatsapp",
+            r"open\s+(?P<c>.+?)\s+chat(?:\s+on\s+whatsapp)?$",
+        ):
+            if contact:
+                break
+            m = re.search(pat, head, re.IGNORECASE)
+            if m:
+                c = re.sub(r"\b(?:whatsapp|chat|please|a|the|an|latest|new|person|someone)\b", " ", m.group("c"), flags=re.IGNORECASE)
+                c = re.sub(r"\s+", " ", c).strip(" ,.'\"")
+                if c:
+                    contact = c
+
+        return contact, msg_text
+
+    def _handle_whatsapp_action(self, query: str) -> ToolResult:
+        _ensure_dpi_aware()
+        contact, message_text = self._extract_whatsapp_intent(query)
+
+        # 1. Focus existing WhatsApp window cleanly or launch it without touching caption close controls
+        wa_cfg = APP_CATALOG["whatsapp"]
+        win = find_matching_window(
+            aliases=wa_cfg.get("aliases", []),
+            focus_titles=wa_cfg.get("focus_titles", []),
+            process_names=wa_cfg.get("process_names", []),
+            target_name="whatsapp",
+        )
+        if win:
+            bring_window_to_front(win["hwnd"], maximize=True)
+            time.sleep(0.22)
+        else:
+            subprocess.Popen(["cmd.exe", "/c", "start", "", "whatsapp:"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, shell=False)
+            for _ in range(8):
+                time.sleep(0.25)
+                win = find_matching_window(
+                    aliases=wa_cfg.get("aliases", []),
+                    focus_titles=wa_cfg.get("focus_titles", []),
+                    process_names=wa_cfg.get("process_names", []),
+                    target_name="whatsapp",
+                )
+                if win:
+                    bring_window_to_front(win["hwnd"], maximize=True)
+                    time.sleep(0.22)
+                    break
+
+        if not contact:
+            send_hotkey("ctrl", "f")
+            return ToolResult(
+                name=self.name,
+                success=True,
+                summary="Opened WhatsApp and focused chat search. Tell me which contact name to open and what message to send.",
+                data=[{"action": "whatsapp_ready", "contact": "", "message_sent": False}],
+            )
+
+        # 2. Search contact via Ctrl+F cleanly and open the matching chat item
+        send_hotkey("ctrl", "f")
+        time.sleep(0.14)
+        send_hotkey("ctrl", "a")
+        time.sleep(0.04)
+        send_hotkey("backspace")
+        time.sleep(0.05)
+        send_unicode_text(contact)
+        time.sleep(0.45)
+
+        clicked_chat = self._find_uia_element_center(contact)
+        if clicked_chat:
+            cx, cy, _el = clicked_chat
+            ctypes.windll.user32.SetCursorPos(cx, cy)
+            time.sleep(0.04)
+            self._mouse_click_here("left")
+        else:
+            send_hotkey("down")
+            time.sleep(0.08)
+            send_hotkey("enter")
+        time.sleep(0.25)
+
+        if not message_text:
+            return ToolResult(
+                name=self.name,
+                success=True,
+                summary=f"Opened WhatsApp chat for '{contact}'. Tell me what message to send when ready.",
+                data=[{"action": "whatsapp_open_chat", "contact": contact, "message_sent": False}],
+            )
+
+        send_unicode_text(message_text)
+        time.sleep(0.08)
+        send_hotkey("enter")
+        return ToolResult(
+            name=self.name,
+            success=True,
+            summary=f"Opened WhatsApp chat for '{contact}' and sent your message.",
+            data=[{"action": "whatsapp_send", "contact": contact, "text": message_text, "message_sent": True}],
+        )
 
     def _detect_target_app(self, text: str) -> str | None:
         lowered = text.lower()

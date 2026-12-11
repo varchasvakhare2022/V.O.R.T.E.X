@@ -112,7 +112,7 @@ APP_CATALOG: dict[str, dict] = {
         "aliases": ["whatsapp", "whats app"],
         "focus_titles": ["WhatsApp"],
         "launch": ["cmd.exe", "/c", "start", "", "whatsapp:"],
-        "process_names": ["WhatsApp.exe"],
+        "process_names": ["WhatsApp.exe", "WhatsApp.Root.exe"],
     },
     "telegram": {
         "aliases": ["telegram"],

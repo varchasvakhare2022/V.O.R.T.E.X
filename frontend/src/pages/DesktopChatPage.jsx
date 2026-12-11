@@ -954,6 +954,8 @@ export default function DesktopChatPage() {
       latestReplyId: latestLiveReply?.id || null,
       latestDiagram: latestLiveReply?.diagram || null,
       screenAnnotations: latestLiveReply?.screenAnnotations || [],
+      teachPending: latestLiveReply?.teachPending || null,
+      confirmationPending: latestLiveReply?.confirmationPending || null,
     });
   }, [
     isSecurityLocked,
@@ -974,6 +976,8 @@ export default function DesktopChatPage() {
     latestLiveReply?.content,
     latestLiveReply?.diagram,
     latestLiveReply?.screenAnnotations,
+    latestLiveReply?.teachPending,
+    latestLiveReply?.confirmationPending,
   ]);
 
   return (

@@ -181,9 +181,22 @@ class ToolRegistry:
                 lowered,
             )
         )
+        in_app_ui_target = bool(
+            not is_feedback_or_meta
+            and not matches_catalog_app
+            and "file" not in lowered
+            and "folder" not in lowered
+            and "repo" not in lowered
+            and not re.search(r"\b[a-z]\s*drive\b", lowered)
+            and re.search(
+                r"\b(?:open|select|choose|tap|hit|check)\s+(?:the\s+|this\s+|that\s+|a\s+|an\s+|my\s+)?(?:(?:first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|top|latest|last|unread)\b|\b(?:chat|chats|message|messages|thread|threads|conversation|conversations|dm|dms|channel|email|mail|notification|notifications|item|items|row|rows|result|results|link|links|card|cards|menu|option|button|dropdown|icon|checkbox|field|box|profile|reply)\b)",
+                lowered,
+            )
+        )
         wants_desktop_input = bool(
             wants_whatsapp_chat
             or wants_adaptive_ui
+            or in_app_ui_target
             or re.search(
                 r"\b(?:type|write|paste|clipboard|backspace|click|double[\s-]?click|right[\s-]?click|middle[\s-]?click|left[\s-]?click|move\s+(?:the\s+)?mouse|scroll\s+(?:down|up|left|right)|press\s+|hit\s+|tap\s+|hotkey|shortcut|select all|undo|redo|save file|save this|find on page|zoom in|zoom out|reopen tab|next tab|previous tab|go back|go forward|alt[\s+]tab|alt[\s+]f4|delete line|delete word|clear all|delete from|last character)\b",
                 lowered,
@@ -499,6 +512,28 @@ class ToolRegistry:
             runner,
             confirmed=confirmed,
         )
+        if (
+            tool_name == "desktop_app_control"
+            and not outcome.result.success
+            and re.search(r"\b(?:open|launch|start)\b", query.lower())
+            and "no matching app" in f"{outcome.result.summary} {outcome.result.error or ''}".lower()
+        ):
+            try:
+                from ..adaptive_screen_agent import get_active_window_context
+
+                win = get_active_window_context(prefer_non_vortex=True)
+                if int(win.get("hwnd") or 0) > 0:
+                    fb_outcome = self.executor.execute(
+                        ToolExecutionRequest(tool_name="desktop_input_control", query=query),
+                        lambda q: self.desktop_input_control._run_adaptive_fallback(q, llm_generate_fn=llm_generate_fn),
+                        confirmed=confirmed,
+                    )
+                    if fb_outcome.result.success or any(
+                        isinstance(d, dict) and d.get("needs_learning") for d in (fb_outcome.result.data or [])
+                    ):
+                        return fb_outcome.result
+            except Exception:
+                pass
         return outcome.result
 
     def execute_confirmed(self, *, tool_name: str, query: str) -> ToolResult:
@@ -651,6 +686,7 @@ class ToolRegistry:
                     error=str(exc),
                 )
             results.append(result)
+            needs_learning = any(isinstance(d, dict) and d.get("needs_learning") for d in (result.data or []))
             yield {
                 "type": "activity",
                 "phase": "tool_done",
@@ -658,6 +694,7 @@ class ToolRegistry:
                 "total": total,
                 "tool": tool_name,
                 "success": bool(result.success),
+                "needs_learning": needs_learning,
                 "summary": (result.summary or result.error or "")[:180],
                 "sources": self._extract_sources(result),
                 "form": form,

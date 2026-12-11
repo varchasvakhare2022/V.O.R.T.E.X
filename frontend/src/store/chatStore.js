@@ -155,7 +155,7 @@ function reduceActivityEvent(prev, ev) {
     if (steps[idx]) {
       steps[idx] = {
         ...steps[idx],
-        state: ev.success === false ? "bad" : "ok",
+        state: ev.needs_learning ? "ok" : ev.success === false ? "bad" : "ok",
         summary: ev.summary || "",
       };
     }
@@ -461,7 +461,11 @@ export const useChatStore = create(
             const finalizedSteps = (finalActDone?.steps || []).map((s) =>
               s.state === "now" || s.state === "pending" ? { ...s, state: "ok" } : s,
             );
-            const hasStepError = finalizedSteps.some((s) => s.state === "bad");
+            const resolvedTeachPending =
+              finalAssistant.teachPending || finalAssistant.metadata?.teach_pending || null;
+            const resolvedConfirmationPending =
+              finalAssistant.confirmationPending || finalAssistant.metadata?.confirmation_pending || null;
+            const hasStepError = !resolvedTeachPending && finalizedSteps.some((s) => s.state === "bad");
             if (finalActDone) {
               liveActivityClearTimer = setTimeout(() => {
                 const cur = get().liveActivity;
@@ -480,16 +484,20 @@ export const useChatStore = create(
                     ...finalActDone,
                     phase: hasStepError ? "error" : "complete",
                     form: "sphere",
-                    label: hasStepError
-                      ? "Action could not complete"
-                      : finalActDone.label === "Composing reply"
-                        ? "Completed"
-                        : finalActDone.label,
+                    label: resolvedTeachPending
+                      ? "Need your guidance to learn"
+                      : hasStepError
+                        ? "Action could not complete"
+                        : finalActDone.label === "Composing reply"
+                          ? "Completed"
+                          : finalActDone.label,
                     glyph: hasStepError
                       ? "excl"
-                      : (result.assistantMessage?.toolResults || []).length > 0
-                        ? "check"
-                        : finalActDone.glyph,
+                      : resolvedTeachPending
+                        ? "reticle"
+                        : (result.assistantMessage?.toolResults || []).length > 0
+                          ? "check"
+                          : finalActDone.glyph,
                     doneAt: Date.now(),
                     steps: finalizedSteps,
                   }
@@ -506,6 +514,8 @@ export const useChatStore = create(
                 streamedViaId: streamInserted ? streamKey : null,
                 diagram: finalAssistant.metadata?.diagram || null,
                 screenAnnotations: finalAssistant.metadata?.screen_annotations || [],
+                teachPending: resolvedTeachPending,
+                confirmationPending: resolvedConfirmationPending,
               },
               sessions: state.sessions.map((session) =>
                 session.id === activeSessionId
@@ -644,6 +654,8 @@ export const useChatStore = create(
             streamedViaId: null,
             diagram: null,
             screenAnnotations: [],
+            teachPending: null,
+            confirmationPending: null,
           },
           messagesBySession: {
             ...state.messagesBySession,

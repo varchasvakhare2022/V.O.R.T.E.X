@@ -142,7 +142,7 @@ class SecurityGuardianAndAPITests(TestCase):
             health = self.client.get("/api/health/")
             self.assertEqual(health.status_code, 200)
             self.assertEqual(health.json()["status"], "ok")
-            self.assertEqual(health.json()["api_version"], 9)
+            self.assertEqual(health.json()["api_version"], 10)
 
             status_res = self.client.get("/api/security/status/")
             self.assertEqual(status_res.status_code, 200)
@@ -1795,7 +1795,7 @@ class AdvancedUpgradeTests(TestCase):
         client = APIClient()
         health = client.get("/api/health/")
         self.assertEqual(health.status_code, 200)
-        self.assertEqual(health.data["api_version"], 9)
+        self.assertEqual(health.data["api_version"], 10)
 
         conv = Conversation.objects.create(title="Teach Session", user_id="local-user")
         with tempfile.TemporaryDirectory() as tmp:
@@ -1859,6 +1859,86 @@ class AdvancedUpgradeTests(TestCase):
 
                     deleted_again = client.delete(f"/api/procedures/?id={proc_id}")
                     self.assertEqual(deleted_again.status_code, 404)
+
+    def test_in_app_open_first_chat_routing_and_grouped_ocr_rows(self) -> None:
+        from assistant_api.adaptive_screen_agent import (
+            AdaptiveScreenAgent,
+            AdaptiveSkillStore,
+            _collect_list_row_candidates,
+            _group_ocr_lines,
+        )
+        from assistant_api.workspace_features import SkillLibrary
+
+        reg = ToolRegistry()
+        self.assertEqual(reg.choose_tools("Open the first chat"), ["desktop_input_control"])
+        self.assertEqual(reg.choose_tools("open the second message"), ["desktop_input_control"])
+        self.assertEqual(reg.choose_tools("open unread chat"), ["desktop_input_control"])
+        self.assertEqual(reg.choose_tools("open Chrome"), ["desktop_app_control"])
+        self.assertEqual(reg.choose_tools("open settings"), ["desktop_app_control"])
+
+        wa_snap = {
+            "window": {"hwnd": 555, "title": "WhatsApp", "app": "whatsapp", "rect": [0, 0, 1920, 1080]},
+            "controls": [],
+            "ocr_words": [
+                {"text": "Chats", "x": 85, "y": 90, "w": 55, "h": 22},
+                {"text": "All", "x": 92, "y": 205, "w": 24, "h": 18},
+                {"text": "Unread", "x": 140, "y": 205, "w": 48, "h": 18},
+                {"text": "The", "x": 120, "y": 270, "w": 28, "h": 18},
+                {"text": "Hostel", "x": 152, "y": 270, "w": 48, "h": 18},
+                {"text": "Co", "x": 205, "y": 270, "w": 22, "h": 18},
+                {"text": "30s", "x": 120, "y": 298, "w": 28, "h": 14},
+                {"text": "now", "x": 152, "y": 298, "w": 30, "h": 14},
+                {"text": "Snapmint", "x": 120, "y": 445, "w": 72, "h": 18},
+                {"text": "AVOID", "x": 120, "y": 472, "w": 46, "h": 14},
+            ],
+            "ocr_text": "Chats\nThe Hostel Co\nSnapmint",
+        }
+        grouped = _group_ocr_lines(wa_snap["ocr_words"], win_rect=wa_snap["window"]["rect"])
+        self.assertTrue(any(ln["text"] == "The Hostel Co" for ln in grouped))
+
+        rows = _collect_list_row_candidates(wa_snap, pane="left_list")
+        self.assertEqual([r["label"] for r in rows], ["The Hostel Co", "Snapmint"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            skill_lib = SkillLibrary(data_dir=tmp_path)
+            with patch("assistant_api.adaptive_screen_agent.get_skill_library", return_value=skill_lib):
+                store = AdaptiveSkillStore(data_dir=tmp_path)
+                agent = AdaptiveScreenAgent(store=store)
+                with (
+                    patch("assistant_api.adaptive_screen_agent.scan_actionable_screen", return_value=wa_snap),
+                    patch("assistant_api.adaptive_screen_agent.get_active_window_context", return_value=wa_snap["window"]),
+                    patch("assistant_api.adaptive_screen_agent.ctypes.windll.user32.SetCursorPos") as mk_cursor,
+                    patch.object(DesktopInputControlTool, "_mouse_click_here") as mk_click,
+                    patch.object(DesktopInputControlTool, "_find_uia_element_center", return_value=None),
+                    patch.object(DesktopInputControlTool, "_find_ocr_target_center", return_value=None),
+                    patch("assistant_api.adaptive_screen_agent.bring_window_to_front", return_value=(False, True)),
+                    patch("assistant_api.adaptive_screen_agent.find_matching_window", return_value={"hwnd": 555, "title": "WhatsApp"}),
+                ):
+                    res = agent.try_autonomous_resolve(goal="Open the first chat", llm_generate_fn=None)
+                    self.assertEqual(res["status"], "done")
+                    self.assertIn("The Hostel Co", res["summary"])
+                    mk_cursor.assert_called_with(rows[0]["x"], rows[0]["y"])
+                    mk_click.assert_called()
+
+                # Unknown dynamic app name falls back from desktop_app_control to screen target when WhatsApp is open
+                with (
+                    patch("assistant_api.adaptive_screen_agent.get_learned_skill_store", return_value=AdaptiveSkillStore(data_dir=tmp_path / "fb")),
+                    patch("assistant_api.adaptive_screen_agent.scan_actionable_screen", return_value=wa_snap),
+                    patch("assistant_api.adaptive_screen_agent.get_active_window_context", return_value=wa_snap["window"]),
+                    patch("assistant_api.tools.desktop_app_control.find_matching_window", return_value=None),
+                    patch("assistant_api.tools.desktop_app_control._get_start_menu_shortcuts", return_value=[]),
+                    patch("assistant_api.adaptive_screen_agent.ctypes.windll.user32.SetCursorPos"),
+                    patch.object(DesktopInputControlTool, "_mouse_click_here") as mk_click2,
+                    patch.object(DesktopInputControlTool, "_find_uia_element_center", return_value=None),
+                    patch.object(DesktopInputControlTool, "_find_ocr_target_center", side_effect=lambda txt: (156, 454, txt) if "snapmint" in txt.lower() else None),
+                    patch("assistant_api.adaptive_screen_agent.bring_window_to_front", return_value=(False, True)),
+                    patch("assistant_api.adaptive_screen_agent.find_matching_window", return_value={"hwnd": 555, "title": "WhatsApp"}),
+                ):
+                    res_fb = reg._run_tool_guarded("desktop_app_control", "open Snapmint")
+                    self.assertTrue(res_fb.success)
+                    self.assertIn("Snapmint", res_fb.summary)
+                    mk_click2.assert_called()
 
 
 

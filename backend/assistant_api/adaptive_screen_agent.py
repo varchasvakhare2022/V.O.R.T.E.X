@@ -327,6 +327,154 @@ def scan_actionable_screen(
     return snap
 
 
+def _group_ocr_lines(ocr_words: list[dict], *, win_rect: list[int] | None = None) -> list[dict]:
+    """Merge same-row adjacent OCR tokens into readable UI phrases with bounding boxes."""
+    wL, wT, wR, wB = win_rect or [0, 0, 1920, 1080]
+    filtered = [
+        w
+        for w in (ocr_words or [])
+        if str(w.get("text") or "").strip()
+        and int(w.get("y", 0)) > (wT + 38)
+        and int(w.get("x", 0)) >= wL - 4
+        and int(w.get("x", 0)) <= wR
+    ]
+    if not filtered:
+        return []
+    filtered.sort(key=lambda w: (int(w.get("y", 0)), int(w.get("x", 0))))
+
+    lines: list[list[dict]] = []
+    for w in filtered:
+        wy = int(w["y"]) + int(w.get("h") or 18) // 2
+        wx = int(w["x"])
+        wh = max(14, int(w.get("h") or 18))
+        placed = False
+        for line in reversed(lines[-12:]):
+            last = line[-1]
+            ly = int(last["y"]) + int(last.get("h") or 18) // 2
+            lx2 = int(last["x"]) + int(last.get("w") or 20)
+            if abs(wy - ly) <= max(11, int(wh * 0.7)) and (wx - lx2) <= max(46, wh * 2.5) and wx >= int(last["x"]) - 8:
+                line.append(w)
+                placed = True
+                break
+        if not placed:
+            lines.append([w])
+
+    grouped: list[dict] = []
+    for line in lines:
+        line.sort(key=lambda t: int(t["x"]))
+        text = " ".join(str(t.get("text") or "").strip() for t in line if str(t.get("text") or "").strip())
+        if len(text) < 2:
+            continue
+        left = min(int(t["x"]) for t in line)
+        top = min(int(t["y"]) for t in line)
+        right = max(int(t["x"]) + int(t.get("w") or 24) for t in line)
+        bottom = max(int(t["y"]) + int(t.get("h") or 18) for t in line)
+        grouped.append(
+            {
+                "text": text,
+                "left": left,
+                "top": top,
+                "x": (left + right) // 2,
+                "y": (top + bottom) // 2,
+                "w": max(24, right - left),
+                "h": max(18, bottom - top),
+            }
+        )
+    grouped.sort(key=lambda item: (item["top"], item["left"]))
+    return grouped
+
+
+_ORDINAL_MAP = {
+    "first": 0,
+    "1st": 0,
+    "top": 0,
+    "second": 1,
+    "2nd": 1,
+    "third": 2,
+    "3rd": 2,
+    "fourth": 3,
+    "4th": 3,
+    "fifth": 4,
+    "5th": 4,
+    "last": -1,
+    "bottom": -1,
+}
+
+
+def _collect_list_row_candidates(snap: dict, *, pane: str = "any") -> list[dict]:
+    """Identify visual list items (UIA ListItems or clustered OCR rows) ordered top-to-bottom."""
+    win = snap.get("window") or {}
+    wL, wT, wR, wB = win.get("rect") or [0, 0, 1920, 1080]
+    wW = max(1, wR - wL)
+    controls = snap.get("controls") or []
+
+    # 1. Prefer genuine UIA list/tree/tab items inside the scrollable content region
+    uia_rows = [
+        {
+            "label": str(c.get("name") or "").strip(),
+            "x": int(c["x"]),
+            "y": int(c["y"]),
+            "w": max(40, int(c.get("w") or 180)),
+            "h": max(24, int(c.get("h") or 36)),
+            "rel_x": float(c.get("rel_x") or ((int(c["x"]) - wL) / wW)),
+            "rel_y": float(c.get("rel_y") or 0.3),
+            "source": "uia_list",
+        }
+        for c in controls
+        if str(c.get("type") or "") in {"ListItem", "TreeItem", "DataItem"}
+        and str(c.get("name") or "").strip()
+        and int(c.get("y", 0)) > (wT + 145)
+        and (pane != "left_list" or int(c.get("x", 0)) <= wL + int(wW * 0.45))
+    ]
+    if len(uia_rows) >= 2:
+        uia_rows.sort(key=lambda r: (r["y"], r["x"]))
+        return uia_rows
+
+    # 2. Cluster grouped OCR lines cleanly into card rows (e.g. WhatsApp/Slack/Discord sidebar chats)
+    lines = _group_ocr_lines(snap.get("ocr_words") or [], win_rect=[wL, wT, wR, wB])
+    min_y = wT + (225 if pane == "left_list" else 135)
+    max_x = wL + int(wW * (0.42 if pane == "left_list" else 0.96))
+    noise_re = re.compile(
+        r"^(?:\d{1,2}:\d{2}|yesterday|today|all|unread(?:\s+\d+)?|favourites|favorites|chats|search.*|\+?\d[\d\s-]{2,6}|✓+|w)$",
+        re.IGNORECASE,
+    )
+    eligible = [
+        ln
+        for ln in lines
+        if ln["y"] >= min_y
+        and ln["x"] <= max_x
+        and not noise_re.match(ln["text"].strip())
+        and len(ln["text"].strip()) >= 2
+    ]
+    if not eligible:
+        return []
+
+    clusters: list[list[dict]] = []
+    for ln in eligible:
+        if clusters and abs(ln["top"] - clusters[-1][0]["top"]) <= 56:
+            clusters[-1].append(ln)
+        else:
+            clusters.append([ln])
+
+    rows: list[dict] = []
+    for cl in clusters:
+        cl.sort(key=lambda r: (r["top"], r["left"]))
+        primary = cl[0]
+        rows.append(
+            {
+                "label": primary["text"][:48],
+                "x": primary["x"],
+                "y": primary["y"],
+                "w": primary["w"],
+                "h": primary["h"],
+                "rel_x": round((primary["x"] - wL) / wW, 4),
+                "rel_y": round((primary["y"] - wT) / max(1, wB - wT), 4),
+                "source": "ocr_row",
+            }
+        )
+    return rows
+
+
 class AdaptiveSkillStore:
     """Self-growing persistent playbook memory stored locally per app & intent (plus synced to SKILL.md)."""
 
@@ -535,23 +683,28 @@ class AdaptiveScreenAgent:
             if len(candidates) >= 4:
                 break
 
-        # Top up with distinct OCR text tokens if fewer UIA controls exposed
+        # Top up with grouped OCR phrases (falling back to single OCR tokens) if fewer UIA controls exposed
         if len(candidates) < 4:
             seen_labels = {c["label"].lower() for c in candidates}
-            for w in ocr_words:
+            grouped_lines = _group_ocr_lines(ocr_words, win_rect=win.get("rect"))
+            fallback_items = grouped_lines or ocr_words
+            for w in fallback_items:
                 txt = str(w.get("text") or "").strip()
                 if len(txt) < 3 or txt.lower() in seen_labels or int(w.get("y", 0)) <= 40:
                     continue
                 seen_labels.add(txt.lower())
-                wx, wy = int(w["x"]), int(w["y"])
+                wx = int(w.get("left") if "left" in w else w["x"])
+                wy = int(w.get("top") if "top" in w else w["y"])
                 ww, wh = max(24, int(w.get("w") or 40)), max(18, int(w.get("h") or 20))
+                cx = int(w["x"]) if "left" in w else (wx + ww // 2)
+                cy = int(w["y"]) if "top" in w else (wy + wh // 2)
                 candidates.append(
                     {
                         "index": len(candidates) + 1,
-                        "label": txt,
-                        "type": "OCRText",
-                        "x": wx + ww // 2,
-                        "y": wy + wh // 2,
+                        "label": txt[:42],
+                        "type": "OCRLine" if "left" in w else "OCRText",
+                        "x": cx,
+                        "y": cy,
                         "w": ww,
                         "h": wh,
                         "rel_x": 0.5,
@@ -665,6 +818,21 @@ class AdaptiveScreenAgent:
                 input_tool._mouse_click_here("left")
                 time.sleep(0.15)
                 trace.append(f"clicked '{el_lbl}' at ({cx}, {cy})")
+            elif stype == "click_ordinal_row":
+                snap_now = scan_actionable_screen(include_ocr=True, include_vision=False, max_age_sec=1.5)
+                rows = _collect_list_row_candidates(snap_now, pane=str(step.get("pane") or "any"))
+                ord_idx = int(step.get("ordinal") or 0)
+                if not rows or abs(ord_idx) >= len(rows) and ord_idx != -1:
+                    return False, f"Could not find row #{ord_idx + 1 if ord_idx >= 0 else 'last'} on screen.", trace
+                chosen = rows[-1] if ord_idx == -1 else rows[ord_idx]
+                cx, cy = int(chosen["x"]), int(chosen["y"])
+                if cy <= wT + 38:
+                    return False, "Skipped clicking top window title bar for safety.", trace
+                ctypes.windll.user32.SetCursorPos(cx, cy)
+                time.sleep(0.04)
+                input_tool._mouse_click_here("left")
+                time.sleep(0.15)
+                trace.append(f"clicked '{chosen['label']}' at ({cx}, {cy})")
             elif stype in {"hotkey", "key"}:
                 keys = [str(k).lower() for k in (step.get("keys") or []) if str(k).strip()]
                 if keys:
@@ -714,18 +882,46 @@ class AdaptiveScreenAgent:
                     "learned_used": learned.to_dict(),
                 }
 
-        # 2. Ask LLM Planner to ground action directly in scanned UIA boxes + OCR
+        # 1.5 Deterministic ordinal list/chat row OR exact on-screen label lookup
+        ord_step = self._resolve_ordinal_or_named_step(goal=goal, snap=snap)
+        if ord_step is not None:
+            ok, msg, _trace = self.execute_steps([ord_step], app_hint=app, confirmed=False)
+            if ok:
+                if ord_step.get("save_trigger"):
+                    try:
+                        self.store.save_procedure(
+                            app=app,
+                            trigger=str(ord_step["save_trigger"]),
+                            description=f"Auto-learned ordinal screen action on {app}",
+                            steps=[ord_step],
+                            source="self_discovered",
+                        )
+                    except Exception:
+                        pass
+                return {
+                    "status": "done",
+                    "summary": f"Scanned {win.get('title') or app} and completed action: {msg}.",
+                    "steps": [ord_step],
+                    "snap": snap,
+                }
+
+        # 2. Ask LLM Planner to ground action directly in scanned UIA boxes + grouped OCR coordinates
         controls = snap.get("controls") or []
-        if llm_generate_fn is not None and (controls or snap.get("ocr_text")):
+        grouped_ocr = _group_ocr_lines(snap.get("ocr_words") or [], win_rect=win.get("rect"))
+        if llm_generate_fn is not None and (controls or grouped_ocr or snap.get("ocr_text")):
             ctrl_lines = "\n".join(
                 f"{idx + 1}. [{c['type']}] \"{c['name']}\" at ({c['x']},{c['y']})"
                 for idx, c in enumerate(controls[:25])
             )
+            ocr_coord_lines = "\n".join(
+                f"- [OCR] \"{ln['text']}\" at ({ln['x']},{ln['y']})"
+                for ln in grouped_ocr[:35]
+            )
             sys_p = (
-                "You are VORTEX's screen action planner. Given the active window, numbered UI controls, and visible text, "
+                "You are VORTEX's screen action planner. Given the active window, UI controls, and grouped OCR text lines with (x, y) coordinates, "
                 "decide if you can confidently execute the user's UI task with safe steps (WITHOUT ever guessing Close/X buttons). "
                 "Return ONLY JSON: "
-                '{"confident": true, "steps": [{"type":"click_control","name":"...","rel_x":0.5,"rel_y":0.5,"fallback_ocr":"..."}], "learn_trigger": "short trigger phrase"} '
+                '{"confident": true, "steps": [{"type":"click_control","name":"...","x":150,"y":280,"rel_x":0.5,"rel_y":0.5,"fallback_ocr":"..."}], "learn_trigger": "short trigger phrase"} '
                 "OR if ambiguous/uncertain: "
                 '{"confident": false, "question": "Ask the user where to click or how to do it concisely", "candidate_indices": [1,2]}.'
             )
@@ -733,7 +929,7 @@ class AdaptiveScreenAgent:
                 f"Active App: {app} | Window: {win.get('title')}\n"
                 f"User Goal: {goal}\n"
                 f"UI Controls:\n{ctrl_lines or '(none detected)'}\n"
-                f"Screen OCR snippet:\n{(snap.get('ocr_text') or '')[:900]}"
+                f"OCR Elements with (x, y) coords:\n{ocr_coord_lines or (snap.get('ocr_text') or '')[:900]}"
             )
             try:
                 raw = llm_generate_fn(sys_p, user_p)
@@ -770,6 +966,73 @@ class AdaptiveScreenAgent:
             "snap": snap,
             "teach_pending": teach_payload,
         }
+
+    @staticmethod
+    def _resolve_ordinal_or_named_step(*, goal: str, snap: dict) -> dict | None:
+        low = (goal or "").lower().strip()
+        win = snap.get("window") or {}
+        app = (win.get("app") or "").lower()
+
+        # Check ordinal references ("open the first chat", "click 2nd item", "top result")
+        ord_m = re.search(
+            r"\b(?:the\s+)?(?P<ord>first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|top|last|bottom)\s+(?P<noun>chat|chats|message|messages|thread|conversation|dm|item|row|result|email|mail|notification|one)\b",
+            low,
+        )
+        if ord_m:
+            noun = ord_m.group("noun")
+            idx = _ORDINAL_MAP.get(ord_m.group("ord"), 0)
+            is_chat_pane = noun in {"chat", "chats", "message", "messages", "thread", "conversation", "dm"} or app in {"whatsapp", "telegram", "slack", "discord", "teams"}
+            pane = "left_list" if is_chat_pane else "any"
+            rows = _collect_list_row_candidates(snap, pane=pane)
+            if rows and (idx == -1 or idx < len(rows)):
+                chosen = rows[-1] if idx == -1 else rows[idx]
+                return {
+                    "type": "click_ordinal_row",
+                    "ordinal": idx,
+                    "pane": pane,
+                    "label": chosen["label"],
+                    "x": chosen["x"],
+                    "y": chosen["y"],
+                    "rel_x": chosen["rel_x"],
+                    "rel_y": chosen["rel_y"],
+                    "save_trigger": f"{ord_m.group('ord')} {noun}",
+                }
+
+        # Check direct exact/high-overlap match against visible grouped OCR phrases or UIA controls
+        cleaned_target = re.sub(
+            r"^\s*(?:please\s+|can\s+you\s+)?(?:open|select|click|tap|hit|choose)\s+(?:the\s+|on\s+)?",
+            "",
+            low,
+        ).strip(" \"'.?!")
+        cleaned_target = re.sub(r"\b(?:chat|button|tab|link|menu|icon|row|item|profile)\b$", "", cleaned_target).strip()
+        if len(cleaned_target) >= 3 and cleaned_target not in {"first", "second", "third", "it", "this", "that", "one"}:
+            wL, wT, wR, wB = win.get("rect") or [0, 0, 1920, 1080]
+            wW, wH = max(1, wR - wL), max(1, wB - wT)
+            for c in snap.get("controls") or []:
+                cname = str(c.get("name") or "").strip()
+                if cname and (cleaned_target == cname.lower() or cleaned_target in cname.lower()):
+                    return {
+                        "type": "click_control",
+                        "name": cname,
+                        "fallback_ocr": cname,
+                        "x": int(c["x"]),
+                        "y": int(c["y"]),
+                        "rel_x": float(c.get("rel_x") or ((int(c["x"]) - wL) / wW)),
+                        "rel_y": float(c.get("rel_y") or ((int(c["y"]) - wT) / wH)),
+                    }
+            for ln in _group_ocr_lines(snap.get("ocr_words") or [], win_rect=[wL, wT, wR, wB]):
+                ltxt = ln["text"].lower()
+                if cleaned_target == ltxt or (len(cleaned_target) >= 4 and cleaned_target in ltxt):
+                    return {
+                        "type": "click_control",
+                        "name": ln["text"],
+                        "fallback_ocr": ln["text"],
+                        "x": ln["x"],
+                        "y": ln["y"],
+                        "rel_x": round((ln["x"] - wL) / wW, 4),
+                        "rel_y": round((ln["y"] - wT) / wH, 4),
+                    }
+        return None
 
     def apply_teach_click(
         self,

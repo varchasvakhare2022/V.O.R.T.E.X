@@ -811,7 +811,16 @@ class AssistantService:
             win = get_active_window_context(prefer_non_vortex=True)
             fast_non_screen_intents = {"empty", "greeting", "acknowledgement", "help", "social_checkin", "identity", "windows_app_capability"}
             fast_non_screen_tools = {"desktop_app_control", "system_health", "financial_data", "workflow_engine", "workspace_agent", "screen_observer"}
-            if intent_profile.name in fast_non_screen_intents or any(t in fast_non_screen_tools for t in preselected_tools):
+            in_app_ui_hint = bool(
+                re.search(
+                    r"\b(?:first|1st|second|2nd|third|3rd|chat|chats|message|thread|unread|click|select|tap|this|that)\b",
+                    normalized.lower(),
+                )
+            )
+            if not in_app_ui_hint and (
+                intent_profile.name in fast_non_screen_intents
+                or any(t in fast_non_screen_tools for t in preselected_tools)
+            ):
                 return {"window": win, "ocr_text": "", "controls": []}
 
             if not getattr(settings, "VORTEX_SCREEN_OBSERVER_ENABLED", True):

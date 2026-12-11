@@ -440,7 +440,10 @@ class DesktopInputControlTool(BaseTool):
             if edit_result is not None:
                 return edit_result
 
-        if llm_generate_fn is not None or any(tok in lowered for tok in ("send ", "reply", "open chat", "teach", "where do i click")):
+        if llm_generate_fn is not None or re.search(
+            r"\b(?:open|select|choose|tap|hit|check|click|send|reply|chat|message|thread|first|1st|second|2nd|third|3rd|top|unread|teach|where\s+do\s+i)\b",
+            lowered,
+        ):
             return self._run_adaptive_fallback(query, llm_generate_fn=llm_generate_fn)
 
         return ToolResult(

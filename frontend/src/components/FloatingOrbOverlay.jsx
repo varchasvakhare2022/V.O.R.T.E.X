@@ -53,6 +53,8 @@ export default function FloatingOrbOverlay() {
     latestReplyText: null,
     latestReplyId: null,
     latestDiagram: null,
+    teachPending: null,
+    confirmationPending: null,
   });
 
   const initialPos = useMemo(() => loadSavedOrbPos(), []);
@@ -288,12 +290,21 @@ export default function FloatingOrbOverlay() {
     }
   }, [replyOpen, orbState.streamingText, orbState.latestReplyText]);
 
-  // Auto-dismiss reply card after dwell when idle & not hovered
+  // Auto-dismiss reply card after dwell when idle & not hovered & not waiting for teach/confirm
   useEffect(() => {
-    if (!replyOpen || orbState.streamingText || orbState.isSpeaking || replyHovered) return undefined;
+    if (
+      !replyOpen ||
+      orbState.streamingText ||
+      orbState.isSpeaking ||
+      replyHovered ||
+      orbState.teachPending ||
+      orbState.confirmationPending
+    ) {
+      return undefined;
+    }
     const timer = setTimeout(() => setReplyOpen(false), 12000);
     return () => clearTimeout(timer);
-  }, [replyOpen, orbState.streamingText, orbState.isSpeaking, replyHovered]);
+  }, [replyOpen, orbState.streamingText, orbState.isSpeaking, replyHovered, orbState.teachPending, orbState.confirmationPending]);
 
   // Smooth spring drag handling
   useEffect(() => {
@@ -864,6 +875,80 @@ export default function FloatingOrbOverlay() {
                     ) : null}
                     {shownDiagram ? <VisualDiagramCard diagram={shownDiagram} compact /> : null}
                   </div>
+                  {!isStreaming && orbState.confirmationPending ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-dashed border-[#3f2f12] bg-[#1b1407]/95 px-3 py-2 text-[11px]">
+                      <span className="truncate text-[#ffd480]">
+                        Confirm {orbState.confirmationPending.tool_name || "action"}?
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => window.vortexDesktop?.sendOrbCommand?.({ type: "submit_prompt", text: "confirm" })}
+                          className="px px-sm px-btn px-btn-primary px-2.5 py-0.5 text-[10px]"
+                        >
+                          Approve
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => window.vortexDesktop?.sendOrbCommand?.({ type: "submit_prompt", text: "cancel" })}
+                          className="px px-sm px-btn px-btn-danger px-2.5 py-0.5 text-[10px]"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
+                  {!isStreaming && orbState.teachPending ? (
+                    <div className="space-y-1.5 border-t border-dashed border-[#1d4a48] bg-[#041819]/95 px-3 py-2">
+                      <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-[0.06em] text-[#78ffe2]">
+                        <span>Teach VORTEX · {orbState.teachPending.app || "Screen"}</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setReplyOpen(false);
+                            window.vortexDesktop?.sendOrbCommand?.({ type: "submit_prompt", text: "cancel" });
+                          }}
+                          className="text-[#8ab8b0] hover:text-[#ffb4a8]"
+                        >
+                          Skip
+                        </button>
+                      </div>
+                      {Array.isArray(orbState.teachPending.candidates) && orbState.teachPending.candidates.length > 0 ? (
+                        <div className="flex flex-wrap gap-1">
+                          {orbState.teachPending.candidates.slice(0, 4).map((cand, idx) => (
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() =>
+                                window.vortexDesktop?.sendOrbCommand?.({
+                                  type: "submit_prompt",
+                                  text: String(idx + 1),
+                                })
+                              }
+                              className="px px-sm px-btn px-2 py-0.5 text-[10px] text-[#e8fffa]"
+                            >
+                              #{idx + 1} {cand.label || cand.name || "Target"}
+                            </button>
+                          ))}
+                        </div>
+                      ) : null}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const tp = orbState.teachPending;
+                          setReplyOpen(false);
+                          window.vortexDesktop?.startTeachPick?.({
+                            goal: tp?.goal || "",
+                            candidates: tp?.candidates || [],
+                          });
+                        }}
+                        className="px px-sm px-btn px-btn-primary inline-flex w-full items-center justify-center gap-1.5 px-2.5 py-1 text-[10.5px]"
+                      >
+                        <Crosshair className="h-3 w-3" />
+                        Teach by Clicking on Screen
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
               </motion.section>
             ) : null}
